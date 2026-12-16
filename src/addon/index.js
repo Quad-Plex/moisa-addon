@@ -7,11 +7,19 @@ const {
   validInfoHash,
   validType
 } = require('../utils/validation');
-const { selectStreamCandidates } = require('../services/streamSelector');
+const {
+  detectAudioLanguages,
+  selectStreamCandidates
+} = require('../services/streamSelector');
 
 const MAX_FILE_INDEX = 100000;
 const PREFETCH_TTL_MS = 20_000;
 const PREFETCH_CACHE_LIMIT = 100;
+const FLAG_CHAR_REGEX = /[\u{1F1E6}-\u{1F1FF}]{2}/u;
+const AUDIO_LANGUAGE_LABELS = Object.freeze([
+  ['ger', '🇩🇪 German'],
+  ['eng', '🇬🇧 English']
+]);
 
 const MANIFEST = Object.freeze({
   id: 'org.stremio.moisa.addon',
@@ -34,6 +42,36 @@ function toNonNegativeInteger(value, max = MAX_FILE_INDEX) {
   return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= max
     ? parsed
     : undefined;
+}
+
+function formatAudioLine(candidate) {
+  const detected = detectAudioLanguages(candidate);
+  const labels = [];
+  for (const [language, label] of AUDIO_LANGUAGE_LABELS) {
+    if (detected.languages.has(language)) labels.push(label);
+  }
+  if (labels.length > 0) return `Audio: ${labels.join(' / ')}`;
+  return detected.hasSignal ? 'Audio: 🌐 Other' : 'Audio: ❓ Unknown';
+}
+
+function formatStreamTitle(candidate, fallbackTitle) {
+  const rawTitle = String(candidate?.title || fallbackTitle || 'Moisa stream');
+  const audioLine = formatAudioLine(candidate);
+  const lines = rawTitle.split(/\r?\n/);
+  const output = [];
+  let placed = false;
+  for (const line of lines) {
+    if (FLAG_CHAR_REGEX.test(line)) {
+      if (!placed) {
+        output.push(audioLine);
+        placed = true;
+      }
+      continue;
+    }
+    output.push(line);
+  }
+  if (!placed) output.push(audioLine);
+  return output.join('\n');
 }
 
 function buildPlayProxyUrl({
@@ -125,8 +163,10 @@ function buildStremioStreams({
     const filename =
       rawFilename && validFilename(rawFilename) ? rawFilename : '';
 
-    const title =
-      candidate.title || filename || candidate.name || 'Moisa stream';
+    const title = formatStreamTitle(
+      candidate,
+      candidate.title || filename || candidate.name || 'Moisa stream'
+    );
     const name =
       candidate.name || (filename ? `Moisa • ${filename}` : 'Moisa');
 

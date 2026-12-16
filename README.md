@@ -60,6 +60,12 @@ This is the `Quad-Plex/moisa-addon` fork of
   markers and explicitly foreign-language releases are excluded; releases with
   no recognizable language marker are excluded by default and can be appended
   after known languages with `STREAM_ALLOW_UNKNOWN_LANGUAGES=true`.
+- Rewrites each stream's Torrentio language-flag line to an explicit audio-only
+  line derived from the same dub/audio detector used for filtering, e.g.
+  `Audio: 🇩🇪 German / 🇬🇧 English` or `Audio: 🇬🇧 English`. Subtitle-only
+  language flags are removed from that display line (release titles and other
+  Torrentio metadata are kept), and streams with no recognizable audio
+  evidence show `Audio: ❓ Unknown`.
 - Prefetches metadata for the top `STREAM_PREFETCH_COUNT` selected streams
   asynchronously (default `1`, set `0` to disable; skipped for `HEAD`). Errors
   are logged at debug level and never delay or fail `/stream`; repeated

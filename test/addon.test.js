@@ -143,14 +143,62 @@ test('buildStremioStreams filters invalid candidates and respects maxStreams', (
 
   assert.equal(streams.length, 2);
   assert.equal(streams[0].name, 'Good');
-  assert.equal(streams[0].title, 'Good title');
+  assert.equal(streams[0].title, 'Good title\nAudio: ❓ Unknown');
   const firstUrl = new URL(streams[0].url);
   assert.equal(firstUrl.searchParams.get('infoHash'), HASH);
   assert.equal(firstUrl.searchParams.get('season'), '1');
   assert.equal(firstUrl.searchParams.get('episode'), '2');
   assert.equal(firstUrl.searchParams.get('fileIndex'), '1');
   assert.equal(streams[1].name, 'Moisa • Other.mkv');
-  assert.equal(streams[1].title, 'Other.mkv');
+  assert.equal(streams[1].title, 'Other.mkv\nAudio: ❓ Unknown');
+});
+
+
+test('stream titles replace Torrentio flags with detected audio-only status', () => {
+  const streams = buildStremioStreams({
+    candidates: [
+      {
+        infoHash: HASH,
+        name: 'Torrentio\n4k DV | HDR',
+        title:
+          'Сумерки. Сага. Рассвет: Часть 1 / The Twilight Saga: Breaking Dawn - Part 1 [2011 UHD BDRemux 2160p HDR10 Dolby Vision] Dub (Пифагор) + Dub Ukr + Sub Rus Ukr Deu Pol Eng + Original Eng\n👤 44 💾 72.32 GB ⚙️ Rutracker\n🇬🇧 / 🇷🇺 / 🇩🇪 / 🇵🇱 / 🇺🇦',
+        fileIdx: 0,
+        behaviorHints: { filename: 'Twilight.mkv' }
+      },
+      {
+        infoHash: 'b'.repeat(40),
+        name: 'Torrentio\n4k DV | HDR',
+        title:
+          'Movie.2024.2160p.BluRay.Remux.Eng.Fre.Ger.Ita\n👤 15 💾 20 GB ⚙️ Example\n🇬🇧 / 🇩🇪 / 🇮🇹',
+        fileIdx: 0,
+        behaviorHints: { filename: 'Multi.mkv' }
+      },
+      {
+        infoHash: 'c'.repeat(40),
+        name: 'Torrentio\n1080p',
+        title: 'Movie.2024.1080p.WEB-DL\n👤 30 💾 5 GB\n🇩🇪',
+        fileIdx: 0,
+        behaviorHints: { filename: 'German.mkv' }
+      }
+    ],
+    type: 'movie',
+    id: 'tt1324999',
+    selfBase: 'http://addon.local',
+    maxStreams: 10,
+    logger: silentLogger()
+  });
+
+  assert.equal(streams.length, 3);
+  assert.equal(
+    streams[0].title,
+    'Сумерки. Сага. Рассвет: Часть 1 / The Twilight Saga: Breaking Dawn - Part 1 [2011 UHD BDRemux 2160p HDR10 Dolby Vision] Dub (Пифагор) + Dub Ukr + Sub Rus Ukr Deu Pol Eng + Original Eng\n👤 44 💾 72.32 GB ⚙️ Rutracker\nAudio: 🇬🇧 English'
+  );
+  assert.equal(streams[0].title.includes('🇩🇪'), false);
+  assert.match(streams[0].title, /Audio: 🇬🇧 English$/);
+
+  assert.match(streams[1].title, /Audio: 🇩🇪 German \/ 🇬🇧 English$/);
+  assert.match(streams[2].title, /Audio: 🇩🇪 German$/);
+  assert.equal(streams[0].name, 'Torrentio\n4k DV | HDR');
 });
 
 test('buildStremioStreams drops overly long filenames and huge file indices', () => {
