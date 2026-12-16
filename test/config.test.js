@@ -30,6 +30,7 @@ test('loadConfig returns validated defaults', () => {
     streamHeavyRemuxMinSeeders: 0,
     streamSortKeys: ['quality', 'seeders'],
     streamPrefetchCount: 1,
+    streamPrefetchBytes: 0,
     maxStreams: 10,
     logLevel: 'info'
   });
@@ -61,6 +62,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
     STREAM_HEAVY_REMUX_MIN_SEEDERS: '15',
     STREAM_SORT_KEYS: ' seeders , quality ',
     STREAM_PREFETCH_COUNT: '3',
+    STREAM_PREFETCH_BYTES: '262144',
     STREAM_MAX_RESULTS: '10',
     LOG_LEVEL: ' DEBUG '
   });
@@ -92,6 +94,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.deepEqual(config.streamSortKeys, ['seeders', 'quality']);
   assert.equal(config.torrServerPollIntervalMs, 250);
   assert.equal(config.streamPrefetchCount, 3);
+  assert.equal(config.streamPrefetchBytes, 262144);
   assert.equal(config.maxStreams, 10);
   assert.equal(config.logLevel, 'debug');
 });
@@ -168,6 +171,11 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ TORRSERVER_POLL_INTERVAL_MS: '6000' }, /TORRSERVER_POLL_INTERVAL_MS must be between/],
     [{ STREAM_PREFETCH_COUNT: '-1' }, /STREAM_PREFETCH_COUNT must be (an integer|between)/],
     [{ STREAM_PREFETCH_COUNT: '11' }, /STREAM_PREFETCH_COUNT must be between/],
+    [{ STREAM_PREFETCH_BYTES: '-1' }, /STREAM_PREFETCH_BYTES must be (an integer|between)/],
+    [{ STREAM_PREFETCH_BYTES: '16777217' }, /STREAM_PREFETCH_BYTES must be between/],
+    [{ STREAM_PREFETCH_BYTES: 'abc' }, /STREAM_PREFETCH_BYTES must be an integer/],
+    [{ STREAM_PREFETCH_BYTES: '-1' }, /STREAM_PREFETCH_BYTES must be (an integer|between)/],
+    [{ STREAM_PREFETCH_BYTES: '16777217' }, /STREAM_PREFETCH_BYTES must be between/],
     [{ MAX_STREAMS: '101' }, /MAX_STREAMS must be between/],
     [{ STREAM_MAX_RESULTS: '0' }, /STREAM_MAX_RESULTS must be between/],
     [{ STREAM_LANGUAGES: '' }, /at least one language/],

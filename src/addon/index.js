@@ -205,6 +205,7 @@ function createAddon({
   config,
   torrentio,
   torrServer,
+  streamWarmup,
   logger,
   now = Date.now
 }) {
@@ -484,7 +485,7 @@ function createAddon({
       const queued = enqueuePrefetch(key, timestamp, () =>
         Promise.resolve()
           .then(() => resolveFileWithHealth(infoHash, filename))
-          .then((result) => {
+          .then(async (result) => {
             const message =
               result.healthy === true
                 ? 'Swarm health check passed'
@@ -499,6 +500,36 @@ function createAddon({
               totalPeers: result.totalPeers,
               connectedSeeders: result.connectedSeeders
             });
+
+            const warmBytes = Number(config.streamPrefetchBytes) || 0;
+            if (
+              result.id !== null &&
+              result.id !== undefined &&
+              warmBytes > 0 &&
+              streamWarmup &&
+              typeof streamWarmup.warm === 'function'
+            ) {
+              try {
+                const warmed = await streamWarmup.warm({
+                  infoHash,
+                  filename,
+                  index: result.id,
+                  bytes: warmBytes
+                });
+                logger?.debug?.(
+                  warmed
+                    ? 'Stream prefetch warmup completed'
+                    : 'Stream prefetch warmup failed',
+                  { type: context.type, id: context.id }
+                );
+              } catch (err) {
+                logger?.debug?.('Stream prefetch warmup failed', {
+                  type: context.type,
+                  id: context.id,
+                  message: err?.message || String(err)
+                });
+              }
+            }
           })
           .catch((err) => {
             if (prefetchedAt.get(key) === timestamp) prefetchedAt.delete(key);

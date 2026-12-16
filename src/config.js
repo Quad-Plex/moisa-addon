@@ -310,6 +310,10 @@ function loadConfig(env = process.env) {
       min: 0,
       max: 10
     }),
+    streamPrefetchBytes: parseInteger(env, 'STREAM_PREFETCH_BYTES', 0, {
+      min: 0,
+      max: 16777216
+    }),
     maxStreams: parseStreamMaxResults(env),
     logLevel: parseLogLevel(env)
   });

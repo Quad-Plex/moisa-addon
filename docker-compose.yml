@@ -40,6 +40,7 @@ services:
       - STREAM_SORT_KEYS=${STREAM_SORT_KEYS:-quality,seeders}
       - STREAM_MAX_RESULTS=${STREAM_MAX_RESULTS-}
       - STREAM_PREFETCH_COUNT=${STREAM_PREFETCH_COUNT:-1}
+      - STREAM_PREFETCH_BYTES=${STREAM_PREFETCH_BYTES:-0}
       # Legacy alias; only used when STREAM_MAX_RESULTS is empty/unset.
       - MAX_STREAMS=${MAX_STREAMS-}
       - SELF_BASE_URL=${SELF_BASE_URL-}

@@ -4,6 +4,7 @@ const { loadConfig } = require('./config');
 const { createLogger } = require('./utils/logger');
 const { createTorrentioService } = require('./services/torrentio');
 const { createTorrServerResolver } = require('./services/torrserver');
+const { createStreamWarmup } = require('./services/streamWarmup');
 const { createAddon } = require('./addon');
 const { createMoisaHandler } = require('./http/handler');
 const { createKeepAliveFetch } = require('./utils/keepaliveFetch');
@@ -46,7 +47,19 @@ function createApp({
     sleep
   });
 
-  const addon = createAddon({ config, torrentio, torrServer, logger, now });
+  const streamWarmup = createStreamWarmup({
+    baseUrl: config.torrServerInternalUrl,
+    fetchImpl: requestFetch
+  });
+
+  const addon = createAddon({
+    config,
+    torrentio,
+    torrServer,
+    streamWarmup,
+    logger,
+    now
+  });
   const handler = createMoisaHandler({ addon, logger });
 
   return {

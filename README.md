@@ -41,10 +41,13 @@ This is the `Quad-Plex/moisa-addon` fork of
   warms TorrServer metadata for the top selected candidate(s)
   (`STREAM_PREFETCH_COUNT`) and polls new metadata every 100 ms by default, so
   `/play` can resolve from a warm torrent instead of waiting for DHT/tracker
-  metadata after the click. Prefetch/play checks also record whether metadata
-  arrived and how many peers connected; confirmed dead no-peer swarms are
-  removed from subsequent stream results so the next healthy candidate fills
-  the slot.
+  metadata after the click. With `STREAM_PREFETCH_BYTES` set, it also fetches
+  the first bytes of each prefetched stream into TorrServer's cache after
+  metadata arrives (a small bounded Range request), so the player's first
+  Range request is served from cache instead of waiting for the first pieces
+  from the swarm. Prefetch/play checks also record whether metadata arrived
+  and how many peers connected; confirmed dead no-peer swarms are removed from
+  subsequent stream results so the next healthy candidate fills the slot.
 
 ### Features
 
@@ -84,8 +87,11 @@ This is the `Quad-Plex/moisa-addon` fork of
 - Prefetches metadata for the top `STREAM_PREFETCH_COUNT` selected streams
   asynchronously (default `1`, set `0` to disable; skipped for `HEAD`, bounded
   to 2 concurrent prefetch tasks and a 64-entry queue; duplicate queued/active
-  keys are coalesced and stale queued entries are dropped). Live metadata/peer
-  results are retained for 5 minutes: a single metadata timeout is
+  keys are coalesced and stale queued entries are dropped). When
+  `STREAM_PREFETCH_BYTES` is non-zero, the same background task sends a bounded
+  server-to-server Range request for the first bytes to internal TorrServer
+  after metadata resolves, warming the initial pieces for the player's click.
+  Live metadata/peer results are retained for 5 minutes: a single metadata timeout is
   inconclusive and never overrides a healthy result; two consecutive metadata
   timeouts with no connected peers mark a swarm unhealthy and remove it from
   subsequent `/stream` results, backfilling from the next eligible candidate
@@ -141,6 +147,7 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_SORT_KEYS` | `quality,seeders` | Ordered sort keys within each language preference group; supported keys are `quality` and `seeders` (e.g. `seeders,quality` to prioritize healthy torrents first) |
 | `STREAM_MAX_RESULTS` | `10` | Maximum streams returned per request (`1-100`); legacy `MAX_STREAMS` is accepted as an alias when `STREAM_MAX_RESULTS` is empty/unset (the bundled Compose file forwards both) |
 | `STREAM_PREFETCH_COUNT` | `1` | Number of top selected streams whose torrent metadata is warmed in TorrServer after `/stream` returns (`0-10`; `0` disables; never runs for `HEAD`) |
+| `STREAM_PREFETCH_BYTES` | `0` | After metadata for a prefetched stream resolves, fetch up to this many initial bytes from TorrServer into its cache in the background (`0` disables, max `16777216`; worst-case wait 5 s per stream) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`, or `silent` |
 
 `TORRSERVER_URL` is sent to the Stremio client, while
