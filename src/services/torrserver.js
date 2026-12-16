@@ -144,10 +144,14 @@ function createTorrServerResolver({
     const afterGetRemaining = deadline - now();
     if (afterGetRemaining <= 0) return { id: null, status };
 
-    await post(
-      { action: 'add', link: infoHash },
-      Math.max(1, Math.min(requestTimeoutMs, afterGetRemaining))
-    );
+    // A 2xx response with no file_stats yet means the torrent already exists
+    // and is still fetching metadata; only add when it was actually missing.
+    if (status === null) {
+      await post(
+        { action: 'add', link: infoHash },
+        Math.max(1, Math.min(requestTimeoutMs, afterGetRemaining))
+      );
+    }
 
     while (true) {
       const remaining = deadline - now();

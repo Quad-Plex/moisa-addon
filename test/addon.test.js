@@ -774,6 +774,7 @@ test('handleStream applies quality seed floors and demotes dead prefetched swarm
     }
   ];
   const statusCalls = [];
+  let clock = 1000;
   const addon = createAddon({
     config: baseConfig({
       maxStreams: 2,
@@ -806,7 +807,8 @@ test('handleStream applies quality seed floors and demotes dead prefetched swarm
         };
       }
     },
-    logger: silentLogger()
+    logger: silentLogger(),
+    now: () => clock
   });
   const extra = { _base: 'http://host' };
 
@@ -817,10 +819,76 @@ test('handleStream applies quality seed floors and demotes dead prefetched swarm
   );
   await new Promise((resolve) => setTimeout(resolve, 0));
 
+  // One metadata timeout is inconclusive and must not demote the stream.
+  clock += 20_001;
   const second = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
   assert.deepEqual(
     second.streams.map((stream) => stream.name),
+    ['GER-4K-dead', 'GER-1080p-healthy']
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const third = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.deepEqual(
+    third.streams.map((stream) => stream.name),
     ['GER-1080p-healthy', 'GER-4K-low']
   );
-  assert.equal(statusCalls[0].infoHash, hashes.deadFourK);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(
+    statusCalls.map((call) => call.infoHash),
+    [hashes.deadFourK, hashes.deadFourK, hashes.healthyHd]
+  );
+});
+
+test('handleStream bounds concurrent metadata prefetch work', async () => {
+  const candidates = ['a', 'b', 'c', 'd'].map((char) => ({
+    infoHash: char.repeat(40),
+    name: char,
+    title: 'Movie.2024.2160p.WEB-DL\n👤 10\n🇩🇪',
+    behaviorHints: { filename: `${char}.mkv` }
+  }));
+  let active = 0;
+  let maxActive = 0;
+  const releases = [];
+  const addon = createAddon({
+    config: baseConfig({ maxStreams: 4, streamPrefetchCount: 4 }),
+    torrentio: { getStreams: async () => candidates },
+    torrServer: {
+      resolveFileIdWithStatus() {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        return new Promise((resolve) => {
+          releases.push(() => {
+            active -= 1;
+            resolve({
+              id: 1,
+              status: {
+                file_stats: [{ id: 1, path: 'x.mkv', length: 1 }],
+                active_peers: 1,
+                connected_seeders: 1,
+                total_peers: 2
+              }
+            });
+          });
+        });
+      }
+    },
+    logger: silentLogger()
+  });
+  await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(maxActive, 2);
+  assert.equal(releases.length, 2);
+  releases.shift()();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(releases.length, 2);
+  while (releases.length > 0) {
+    releases.shift()();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(maxActive, 2);
 });

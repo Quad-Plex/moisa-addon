@@ -82,9 +82,91 @@ test('createTorrentioService caches results until TTL expiry', async () => {
   assert.deepEqual(first, second);
 
   time += 101;
-  const third = await service.getStreams({ type: 'movie', id: 'tt1' });
+  // Expired entries are served stale immediately while refreshing in the background.
+  const stale = await service.getStreams({ type: 'movie', id: 'tt1' });
+  assert.deepEqual(stale, [{ n: 1 }]);
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(calls, 2);
-  assert.deepEqual(third, [{ n: 2 }]);
+
+  const fresh = await service.getStreams({ type: 'movie', id: 'tt1' });
+  assert.equal(calls, 2);
+  assert.deepEqual(fresh, [{ n: 2 }]);
+});
+
+test('createTorrentioService serves stale results when background refresh fails', async () => {
+  let time = 1000;
+  let calls = 0;
+  const logger = silentLogger();
+  const service = createTorrentioService({
+    baseUrl: 'https://torrentio.strem.fun',
+    pathPrefix: '',
+    timeoutMs: 1000,
+    cacheTtlMs: 100,
+    now: () => time,
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls === 1) return jsonResponse({ streams: [{ n: 1 }] });
+      return jsonResponse('down', { status: 503 });
+    },
+    logger
+  });
+
+  await service.getStreams({ type: 'movie', id: 'tt1' });
+  time += 101;
+  assert.deepEqual(await service.getStreams({ type: 'movie', id: 'tt1' }), [{ n: 1 }]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.ok(
+    logger.entries.some((entry) => entry[1] === 'Torrentio stale refresh failed')
+  );
+  // Stale data remains available for subsequent requests until the stale window ends.
+  assert.deepEqual(await service.getStreams({ type: 'movie', id: 'tt1' }), [{ n: 1 }]);
+});
+
+test('createTorrentioService blocks after the stale window expires', async () => {
+  let time = 1000;
+  let calls = 0;
+  const service = createTorrentioService({
+    baseUrl: 'https://torrentio.strem.fun',
+    pathPrefix: '',
+    timeoutMs: 1000,
+    cacheTtlMs: 100,
+    staleTtlMs: 200,
+    now: () => time,
+    fetchImpl: async () => {
+      calls += 1;
+      return jsonResponse({ streams: [{ n: calls }] });
+    },
+    logger: silentLogger()
+  });
+  await service.getStreams({ type: 'movie', id: 'tt1' });
+  time += 301;
+  const result = await service.getStreams({ type: 'movie', id: 'tt1' });
+  assert.equal(calls, 2);
+  assert.deepEqual(result, [{ n: 2 }]);
+});
+
+test('createTorrentioService keeps blocking TTL behavior when stale window is disabled', async () => {
+  let time = 1000;
+  let calls = 0;
+  const service = createTorrentioService({
+    baseUrl: 'https://torrentio.strem.fun',
+    pathPrefix: '',
+    timeoutMs: 1000,
+    cacheTtlMs: 100,
+    staleTtlMs: 0,
+    now: () => time,
+    fetchImpl: async () => {
+      calls += 1;
+      return jsonResponse({ streams: [{ n: calls }] });
+    },
+    logger: silentLogger()
+  });
+  await service.getStreams({ type: 'movie', id: 'tt1' });
+  time += 101;
+  const result = await service.getStreams({ type: 'movie', id: 'tt1' });
+  assert.equal(calls, 2);
+  assert.deepEqual(result, [{ n: 2 }]);
 });
 
 test('createTorrentioService does not cache malformed response shapes', async () => {

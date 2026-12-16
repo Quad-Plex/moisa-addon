@@ -286,8 +286,6 @@ function selectStreamCandidates(
   let invalidHashCount = 0;
   let languageFilteredCount = 0;
   let seederFilteredCount = 0;
-  let seedFloorDemotedCount = 0;
-  let unhealthyDemotedCount = 0;
 
   for (let index = 0; index < candidates.length; index += 1) {
     const candidate = candidates[index];
@@ -327,7 +325,6 @@ function selectStreamCandidates(
     const { qualityScore, resolutionTier } = parseQualityBreakdown(candidate);
     const floor = Number(qualitySeedFloors?.[resolutionTier] || 0);
     const seedFloorFailed = floor > 0 && seeders < floor;
-    if (seedFloorFailed) seedFloorDemotedCount += 1;
     const filename =
       candidate.behaviorHints &&
       typeof candidate.behaviorHints.filename === 'string'
@@ -337,7 +334,6 @@ function selectStreamCandidates(
       typeof isUnhealthy === 'function'
         ? Boolean(isUnhealthy(candidate, infoHash, filename))
         : false;
-    if (unhealthy) unhealthyDemotedCount += 1;
 
     entries.push({
       candidate,
@@ -390,6 +386,12 @@ function selectStreamCandidates(
   });
 
   const selected = consideredEntries.slice(0, maxResults);
+  const seedFloorDemotedCount = selected.filter(
+    (entry) => !entry.unhealthy && entry.seedFloorFailed
+  ).length;
+  const unhealthyDemotedCount = selected.filter(
+    (entry) => entry.unhealthy
+  ).length;
   const summary = {
     ...context,
     total: candidates.length,

@@ -41,8 +41,8 @@ This is the `Quad-Plex/moisa-addon` fork of
   (`STREAM_PREFETCH_COUNT`) and polls new metadata every 100 ms by default, so
   `/play` can resolve from a warm torrent instead of waiting for DHT/tracker
   metadata after the click. Prefetch/play checks also record whether metadata
-  arrived and how many peers connected, demoting confirmed dead swarms within
-  the same language group on subsequent requests.
+  arrived and how many peers connected, demoting repeatedly unreachable
+  no-peer swarms within the same language group on subsequent requests.
 
 ### Features
 
@@ -51,8 +51,11 @@ This is the `Quad-Plex/moisa-addon` fork of
   avoiding subtitle/readme mix-ups in multi-file torrents.
 - Caches valid Torrentio responses in memory for 5 minutes by default, bounded
   by entry count (200), byte budget (32 MiB), and concurrent upstream requests
-  (32 per process). Concurrent requests for the same title are coalesced, and
-  derived stream selection is memoized per cached candidate array.
+  (32 per process). Expired entries are served stale for up to 30 minutes while
+  a single background refresh runs; if that refresh fails, the stale result
+  keeps being served until the window ends. Concurrent requests for the same
+  title are coalesced, and derived stream selection is memoized per cached
+  candidate array.
 - Reuses persistent HTTP(S) connections for Torrentio and TorrServer through a
   built-in keep-alive transport (gzip/deflate/brotli decoding, streaming byte
   limits, timeout aborts, redirect handling).
@@ -72,11 +75,13 @@ This is the `Quad-Plex/moisa-addon` fork of
   Torrentio metadata are kept), and streams with no recognizable audio
   evidence show `Audio: ❓ Unknown`.
 - Prefetches metadata for the top `STREAM_PREFETCH_COUNT` selected streams
-  asynchronously (default `1`, set `0` to disable; skipped for `HEAD`). Live
-  metadata/peer results are retained for 5 minutes: a prefetched or played
-  stream that never produced metadata is demoted below healthy candidates in
-  the same language group on subsequent requests (never dropped, so it remains
-  a last-resort fallback). Errors are logged at debug level and never delay or
+  asynchronously (default `1`, set `0` to disable; skipped for `HEAD`, bounded
+  to 2 concurrent prefetch tasks). Live metadata/peer results are retained for
+  5 minutes: a single metadata timeout is inconclusive and never overrides a
+  healthy result; two consecutive metadata timeouts with no connected peers
+  mark a swarm unhealthy and demote it below healthy candidates in the same
+  language group on subsequent requests (never dropped, so it remains a
+  last-resort fallback). Errors are logged at debug level and never delay or
   fail `/stream`; repeated prefetch requests for the same hash/filename are
   deduplicated for 20 seconds.
 - Validates all inputs, enforces byte limits while reading responses, applies
@@ -120,7 +125,7 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_ALLOW_UNKNOWN_LANGUAGES` | `false` | Whether candidates with no language evidence are included after known languages (explicitly foreign-language candidates are still excluded) |
 | `STREAM_LANGUAGE_FALLBACK_ONLY` | `false` | When `true`, lower-priority languages are only returned if no higher-priority language has candidates left after filtering (e.g. German-only unless no German stream survives, then English as fallback). When `false`, lower-priority languages fill remaining result slots up to `STREAM_MAX_RESULTS`. |
 | `STREAM_MIN_SEEDERS` | `0` | Minimum parsed seeder count required to include a stream (`0-1000000000`) |
-| `STREAM_QUALITY_SEED_FLOORS` | empty (disabled) | Optional comma-separated `<resolution>:<minimumSeeders>` floors, e.g. `2160:5,1440:3,1080:2,720:1` (aliases: `4k`/`uhd` = 2160, `sd`/`480` = SD, `unknown`/`other` = unknown tier). Candidates below their tier's floor are demoted below healthy streams in the same language group, not dropped. |
+| `STREAM_QUALITY_SEED_FLOORS` | empty (disabled) | Optional comma-separated `<resolution>:<minimumSeeders>` floors, e.g. `2160:5,1440:3,1080:2,720:1` (aliases: `2160`/`2160p`/`4k`/`uhd`, `1440`/`1440p`, `1080`/`1080p`, `720`/`720p`, `sd`/`480`/`480p`, `unknown`/`other`). Candidates below their tier's floor are demoted below healthy streams in the same language group, not dropped. |
 | `STREAM_SORT_KEYS` | `quality,seeders` | Ordered sort keys within each language preference group; supported keys are `quality` and `seeders` (e.g. `seeders,quality` to prioritize healthy torrents first) |
 | `STREAM_MAX_RESULTS` | `10` | Maximum streams returned per request (`1-100`); legacy `MAX_STREAMS` is accepted as an alias when `STREAM_MAX_RESULTS` is empty/unset (the bundled Compose file forwards both) |
 | `STREAM_PREFETCH_COUNT` | `1` | Number of top selected streams whose torrent metadata is warmed in TorrServer after `/stream` returns (`0-10`; `0` disables; never runs for `HEAD`) |
@@ -162,8 +167,8 @@ Stream selection is deterministic and language-first. By default:
    `quality,seeders`; set `seeders,quality` to prioritize healthy torrents.
 4. Within each language group, candidates are also ordered by health tier:
    healthy streams first, then streams below their configured
-   `STREAM_QUALITY_SEED_FLOORS` tier floor, then swarms confirmed dead by a
-   recent TorrServer check. The tier floor only demotes; it never removes a
+   `STREAM_QUALITY_SEED_FLOORS` tier floor, then swarms with repeated
+   no-peer metadata timeouts in a recent TorrServer check. The tier floor only demotes; it never removes a
    candidate, so a low-seed 4K release can still appear lower down as a
    fallback. Example: `STREAM_QUALITY_SEED_FLOORS=2160:5,1440:3,1080:2,720:1`
    lets a 1080p 50-seed stream outrank a 3-seed 2160p stream in the same
@@ -205,13 +210,15 @@ whose title contains a language word).
 - Prefetch and `/play` lookups also return TorrServer's peer/status fields
   (`active_peers`, `total_peers`, `connected_seeders`). Moisa records a
   bounded 5-minute health cache per `infoHash:filename`: successful metadata
-  resolution marks the swarm healthy with its observed peer counts, while a
-  metadata timeout marks it unhealthy. Unhealthy candidates are demoted below
-  other candidates in the same language group on the next `/stream` request
-  (the selection cache is invalidated when health changes), rather than
-  trusting Torrentio's stale seeder count forever. Transport errors are not
-  treated as dead swarms. Health entries expire after 5 minutes and are capped
-  at 300 entries.
+  resolution marks the swarm healthy with its observed peer counts. A single
+  metadata timeout is treated as inconclusive and cannot overwrite a healthy
+  entry; two consecutive timeouts with no connected peers mark it unhealthy.
+  Unhealthy candidates are demoted below other candidates in the same language
+  group on the next `/stream` request (the selection cache is invalidated only
+  when a candidate's unhealthy state changes), rather than trusting
+  Torrentio's stale seeder count forever. Transport errors are not treated as
+  dead swarms. Health entries expire after 5 minutes and are capped at 300
+  entries.
 - Torrentio's `fileIdx` is 0-based in the scraper's torrent order, while
   TorrServer exposes 1-based IDs sorted by path. On `/play`, Moisa calls
   `TORRSERVER_INTERNAL_URL` (`POST /torrents` with `action: "get"`/`"add"`),
@@ -299,7 +306,9 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `STREAM_ALLOW_UNKNOWN_LANGUAGES`, `STREAM_LANGUAGE_FALLBACK_ONLY`,
 `STREAM_MIN_SEEDERS`, `STREAM_QUALITY_SEED_FLOORS`, `STREAM_SORT_KEYS`,
 `STREAM_MAX_RESULTS` (plus legacy `MAX_STREAMS` when `STREAM_MAX_RESULTS` is
-empty), `STREAM_PREFETCH_COUNT`, and `LOG_LEVEL`.
+empty), `STREAM_PREFETCH_COUNT`, and `LOG_LEVEL`. The 30-minute stale window
+for expired Torrentio cache entries is fixed; the TTL itself is controlled by
+`TORRENTIO_CACHE_TTL_MS`.
 
 A standalone image can also be built directly:
 

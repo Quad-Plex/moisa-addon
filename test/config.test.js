@@ -136,7 +136,10 @@ test('loadConfig allows clearing the Torrentio path prefix and optional self bas
   assert.equal(config.torrentioPathPrefix, '');
   assert.equal(config.selfBaseUrl, undefined);
   assert.deepEqual(loadConfig({ STREAM_QUALITY_SEED_FLOORS: '' }).streamQualitySeedFloors, {});
-  assert.deepEqual(loadConfig({ STREAM_QUALITY_SEED_FLOORS: '4k:5' }).streamQualitySeedFloors, { 5: 5 });
+  assert.deepEqual(
+    loadConfig({ STREAM_QUALITY_SEED_FLOORS: '4k:5,1080p:2' }).streamQualitySeedFloors,
+    { 3: 2, 5: 5 }
+  );
 });
 
 test('loadConfig rejects invalid values with ConfigError', () => {

@@ -112,6 +112,9 @@ test('resolveFileId adds a missing torrent and polls until metadata appears', as
         return jsonResponse({ status: 'ok' });
       }
       getCount += 1;
+      if (getCount === 1) {
+        return jsonResponse({ error: 'not found' }, { status: 404 });
+      }
       if (getCount < 3) {
         return jsonResponse({ file_stats: [] });
       }
@@ -161,6 +164,9 @@ test('resolveFileId returns null when metadata never becomes ready', async () =>
     async (_url, init) => {
       const payload = JSON.parse(init.body);
       actions.push(payload.action);
+      if (payload.action === 'get' && actions.length === 1) {
+        return jsonResponse({ error: 'not found' }, { status: 404 });
+      }
       return jsonResponse({ file_stats: [] });
     },
     {
@@ -238,7 +244,7 @@ test('resolveFileId stops at the wall-clock deadline even with slow responses', 
       actions.push(payload.action);
       if (payload.action === 'get') {
         time += 30;
-        return jsonResponse({ file_stats: [] });
+        return jsonResponse({ error: 'not found' }, { status: 404 });
       }
       time += 30;
       return jsonResponse('', { status: 204 });
@@ -352,4 +358,23 @@ test('resolveFileId and resolveFileIdWithStatus coalesce the same in-flight look
 
   assert.equal(await byId, 2);
   assert.equal((await byStatus).status.active_peers, 3);
+});
+
+test('resolveFileId polls an existing pending torrent without posting add again', async () => {
+  const actions = [];
+  let getCount = 0;
+  const resolver = makeResolver(async (_url, init) => {
+    const payload = JSON.parse(init.body);
+    actions.push(payload.action);
+    if (payload.action === 'add') {
+      return jsonResponse({ error: 'already exists' }, { status: 400 });
+    }
+    getCount += 1;
+    if (getCount === 1) return jsonResponse({ file_stats: [], stat_string: 'Torrent getting info' });
+    return jsonResponse({ file_stats: FILES });
+  });
+
+  const id = await resolver.resolveFileId('a'.repeat(40), 'missing.mkv');
+  assert.equal(id, 2);
+  assert.deepEqual(actions, ['get', 'get']);
 });

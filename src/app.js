@@ -46,7 +46,7 @@ function createApp({
     sleep
   });
 
-  const addon = createAddon({ config, torrentio, torrServer, logger });
+  const addon = createAddon({ config, torrentio, torrServer, logger, now });
   const handler = createMoisaHandler({ addon, logger });
 
   return {

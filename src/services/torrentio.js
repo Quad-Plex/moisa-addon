@@ -5,12 +5,14 @@ const { fetchJson } = require('../utils/http');
 const MAX_TORRENTIO_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_INFLIGHT = 32;
 const DEFAULT_MAX_CACHE_BYTES = 32 * 1024 * 1024;
+const DEFAULT_STALE_TTL_MS = 30 * 60 * 1000;
 
 function createTorrentioService({
   baseUrl,
   pathPrefix,
   timeoutMs,
   cacheTtlMs = 300000,
+  staleTtlMs = DEFAULT_STALE_TTL_MS,
   cacheMaxEntries = 200,
   cacheMaxBytes = DEFAULT_MAX_CACHE_BYTES,
   maxInflight = DEFAULT_MAX_INFLIGHT,
@@ -36,11 +38,15 @@ function createTorrentioService({
     cache.delete(key);
   }
 
+  function staleExpiresAt(entry) {
+    return entry.expiresAt + staleTtlMs;
+  }
+
   function pruneExpired() {
     if (cacheTtlMs <= 0) return;
     const current = now();
     for (const [key, entry] of cache) {
-      if (entry.expiresAt <= current) deleteCacheEntry(key);
+      if (staleExpiresAt(entry) <= current) deleteCacheEntry(key);
     }
   }
 
@@ -48,14 +54,18 @@ function createTorrentioService({
     if (cacheTtlMs <= 0) return null;
     const entry = cache.get(key);
     if (!entry) return null;
-    if (entry.expiresAt <= now()) {
+    const current = now();
+    if (staleExpiresAt(entry) <= current) {
       deleteCacheEntry(key);
       return null;
     }
     // Refresh recency for bounded-LRU eviction.
     cache.delete(key);
     cache.set(key, entry);
-    return entry.streams;
+    return {
+      streams: entry.streams,
+      stale: entry.expiresAt <= current
+    };
   }
 
   function cacheSet(key, streams) {
@@ -94,24 +104,7 @@ function createTorrentioService({
     cacheBytes += sizeBytes;
   }
 
-  async function getStreams({ type, id }) {
-    const key = `${type}:${id}`;
-    const cached = cacheGet(key);
-    if (cached) {
-      logger?.debug?.('Torrentio cache hit', { type, id });
-      return cached;
-    }
-
-    const pending = inflight.get(key);
-    if (pending) {
-      logger?.debug?.('Torrentio request coalesced', { type, id });
-      return pending;
-    }
-
-    if (inflight.size >= maxInflight) {
-      throw new Error('Torrentio concurrency limit reached');
-    }
-
+  function startFetch({ type, id, key }) {
     const request = (async () => {
       const url = buildUrl(type, id);
       logger?.info?.('fetchTorrentioStreams request', { type, id });
@@ -144,11 +137,48 @@ function createTorrentioService({
     })();
 
     inflight.set(key, request);
-    try {
-      return await request;
-    } finally {
+    const cleanup = () => {
       if (inflight.get(key) === request) inflight.delete(key);
+    };
+    request.then(cleanup, cleanup);
+    return request;
+  }
+
+  async function getStreams({ type, id }) {
+    const key = `${type}:${id}`;
+    const cached = cacheGet(key);
+
+    if (cached && !cached.stale) {
+      logger?.debug?.('Torrentio cache hit', { type, id });
+      return cached.streams;
     }
+
+    if (cached && cached.stale) {
+      logger?.debug?.('Torrentio stale cache hit', { type, id });
+      if (!inflight.has(key) && inflight.size < maxInflight) {
+        const refresh = startFetch({ type, id, key });
+        refresh.catch((err) => {
+          logger?.warn?.('Torrentio stale refresh failed', {
+            type,
+            id,
+            message: err?.message || String(err)
+          });
+        });
+      }
+      return cached.streams;
+    }
+
+    const pending = inflight.get(key);
+    if (pending) {
+      logger?.debug?.('Torrentio request coalesced', { type, id });
+      return pending;
+    }
+
+    if (inflight.size >= maxInflight) {
+      throw new Error('Torrentio concurrency limit reached');
+    }
+
+    return startFetch({ type, id, key });
   }
 
   return {

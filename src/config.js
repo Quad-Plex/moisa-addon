@@ -6,11 +6,15 @@ const LOG_LEVELS = new Set(['debug', 'info', 'warn', 'error', 'silent']);
 const SORT_KEYS = new Set(['quality', 'seeders']);
 const QUALITY_TIER_ALIASES = new Map([
   ['2160', 5],
+  ['2160p', 5],
   ['4k', 5],
   ['uhd', 5],
   ['1440', 4],
+  ['1440p', 4],
   ['1080', 3],
+  ['1080p', 3],
   ['720', 2],
+  ['720p', 2],
   ['sd', 1],
   ['480', 1],
   ['480p', 1],
