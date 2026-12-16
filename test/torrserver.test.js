@@ -436,3 +436,33 @@ test('resolveFileId backs off TorrServer polling after the first 1.5 seconds', a
   assert.ok(sleeps.includes(250));
   assert.ok(sleeps.every((ms) => ms === 100 || ms === 250));
 });
+
+test('resolveFileId re-adds a pending torrent that disappears during polling', async () => {
+  let time = 0;
+  const actions = [];
+  let getCount = 0;
+  const resolver = makeResolver(
+    async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      actions.push(payload.action);
+      if (payload.action === 'add') return jsonResponse({ status: 'ok' });
+      getCount += 1;
+      if (getCount === 1) return jsonResponse({ file_stats: [] });
+      if (getCount === 2) {
+        return jsonResponse({ error: 'missing' }, { status: 404 });
+      }
+      return jsonResponse({ file_stats: FILES });
+    },
+    {
+      pollIntervalMs: 10,
+      resolveTimeoutMs: 100,
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      }
+    }
+  );
+  const id = await resolver.resolveFileId('a'.repeat(40), 'missing.mkv');
+  assert.equal(id, 2);
+  assert.deepEqual(actions, ['get', 'get', 'add', 'get']);
+});
