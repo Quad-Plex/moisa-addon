@@ -265,6 +265,7 @@ function createAddon({
           {
             languages: config.streamLanguages,
             allowUnknownLanguages: config.streamAllowUnknownLanguages,
+            languageFallbackOnly: Boolean(config.streamLanguageFallbackOnly),
             minSeeders: config.streamMinSeeders,
             sortKeys: config.streamSortKeys,
             maxResults: config.maxStreams,

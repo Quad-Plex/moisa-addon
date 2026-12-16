@@ -31,8 +31,9 @@ This is the `Quad-Plex/moisa-addon` fork of
   TorrServer's 1-based, path-sorted file IDs, plus a bounded Torrentio cache
   with request coalescing.
 - **Configurable stream selection:** language filtering/preference (default
-  German before English), quality and seeder parsing, deterministic sorting,
-  minimum-seeder filtering, and a capped result list (default 10).
+  German before English), strict preferred-language fallback
+  (`STREAM_LANGUAGE_FALLBACK_ONLY`), quality and seeder parsing, deterministic
+  sorting, minimum-seeder filtering, and a capped result list (default 10).
 - **Faster first playback:** after `/stream`, Moisa warms TorrServer metadata
   for the top selected candidate(s) (`STREAM_PREFETCH_COUNT`) and polls new
   metadata every 100 ms by default, so `/play` can resolve from a warm torrent
@@ -102,6 +103,7 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `SELF_BASE_URL` | request `Host` | Optional public base URL for manifest logo and generated `/play` links (e.g. behind a path prefix) |
 | `STREAM_LANGUAGES` | `ger,eng` | Ordered language preference; streams must contain at least one of these audio languages, and the first matching language is always preferred over later ones. Aliases like `german`, `de`, `english`, `en` are accepted and normalized to `ger`/`eng`. |
 | `STREAM_ALLOW_UNKNOWN_LANGUAGES` | `false` | Whether candidates with no language evidence are included after known languages (explicitly foreign-language candidates are still excluded) |
+| `STREAM_LANGUAGE_FALLBACK_ONLY` | `false` | When `true`, lower-priority languages are only returned if no higher-priority language has candidates left after filtering (e.g. German-only unless no German stream survives, then English as fallback). When `false`, lower-priority languages fill remaining result slots up to `STREAM_MAX_RESULTS`. |
 | `STREAM_MIN_SEEDERS` | `0` | Minimum parsed seeder count required to include a stream (`0-1000000000`) |
 | `STREAM_SORT_KEYS` | `quality,seeders` | Ordered sort keys within each language preference group; supported keys are `quality` and `seeders` (e.g. `seeders,quality` to prioritize healthy torrents first) |
 | `STREAM_MAX_RESULTS` | `10` | Maximum streams returned per request (`1-100`); legacy `MAX_STREAMS` is accepted as an alias when `STREAM_MAX_RESULTS` is empty/unset (the bundled Compose file forwards both) |
@@ -130,7 +132,13 @@ Stream selection is deterministic and language-first. By default:
 2. Groups follow `STREAM_LANGUAGES` order (`ger` before `eng` by default).
    Streams containing the first preferred language, even when they also contain
    English or other tracks, rank ahead of streams that only contain later
-   languages.
+   languages. By default lower-priority languages fill remaining slots (up to
+   the result cap) when fewer preferred-language streams exist; set
+   `STREAM_LANGUAGE_FALLBACK_ONLY=true` to return only the first language group
+   that has candidates after filtering — e.g. only German streams whenever any
+   German stream survives `STREAM_MIN_SEEDERS`, with English appearing only as
+   a fallback when no German candidate remains. Unknown languages (when
+   `STREAM_ALLOW_UNKNOWN_LANGUAGES=true`) follow the same fallback-only rule.
 3. Within a language group, `STREAM_SORT_KEYS` controls sorting. `quality`
    ranks resolution (4K/2160p > 1440p > 1080p > 720p > SD), then source
    (REMUX > BluRay > WEB > HDTV/DVD) and HDR/Dolby Vision; `seeders` uses the
@@ -252,9 +260,10 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `TORRENTIO_CACHE_MAX_BYTES`, `TORRSERVER_URL`,
 `TORRSERVER_INTERNAL_URL` (defaults to `http://torrserver:8090`),
 `TORRSERVER_POLL_INTERVAL_MS`, `SELF_BASE_URL`, `STREAM_LANGUAGES`,
-`STREAM_ALLOW_UNKNOWN_LANGUAGES`, `STREAM_MIN_SEEDERS`, `STREAM_SORT_KEYS`,
-`STREAM_MAX_RESULTS` (plus legacy `MAX_STREAMS` when `STREAM_MAX_RESULTS` is
-empty), `STREAM_PREFETCH_COUNT`, and `LOG_LEVEL`.
+`STREAM_ALLOW_UNKNOWN_LANGUAGES`, `STREAM_LANGUAGE_FALLBACK_ONLY`,
+`STREAM_MIN_SEEDERS`, `STREAM_SORT_KEYS`, `STREAM_MAX_RESULTS` (plus legacy
+`MAX_STREAMS` when `STREAM_MAX_RESULTS` is empty), `STREAM_PREFETCH_COUNT`,
+and `LOG_LEVEL`.
 
 A standalone image can also be built directly:
 

@@ -515,6 +515,71 @@ test('selectStreamCandidates filters languages, prefers GER over ENG, sorts and 
       'Unknown-language'
     ]
   );
+
+  assert.deepEqual(
+    select({ languageFallbackOnly: true }).map((item) => item.name),
+    ['GER-4K-50', 'GER-4K-10', 'GER-1080p-100', 'GER-CAM']
+  );
+});
+
+test('selectStreamCandidates languageFallbackOnly uses lower languages only when none survive', () => {
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'ENG-4K-500',
+      title: 'Movie.2024.2160p.WEB-DL\n👤 500\n🇬🇧'
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'GER-4K-20',
+      title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 20\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('3'),
+      name: 'GER-1080p-5',
+      title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 5\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('4'),
+      name: 'UNKNOWN-600',
+      title: 'Movie.2024.1080p.WEB-DL\n👤 600'
+    })
+  ];
+  const select = (options = {}) =>
+    selectStreamCandidates(candidates, {
+      languages: ['ger', 'eng'],
+      allowUnknownLanguages: true,
+      languageFallbackOnly: true,
+      minSeeders: 0,
+      sortKeys: ['quality', 'seeders'],
+      maxResults: 10,
+      ...options
+    });
+
+  assert.deepEqual(
+    select().map((item) => item.name),
+    ['GER-4K-20', 'GER-1080p-5']
+  );
+  assert.deepEqual(
+    select({ minSeeders: 10 }).map((item) => item.name),
+    ['GER-4K-20']
+  );
+  assert.deepEqual(
+    select({ minSeeders: 30 }).map((item) => item.name),
+    ['ENG-4K-500']
+  );
+  assert.deepEqual(
+    select({ minSeeders: 550 }).map((item) => item.name),
+    ['UNKNOWN-600']
+  );
+  assert.deepEqual(
+    select({ languages: ['eng', 'ger'] }).map((item) => item.name),
+    ['ENG-4K-500']
+  );
+  assert.deepEqual(
+    select({ maxResults: 1 }).map((item) => item.name),
+    ['GER-4K-20']
+  );
 });
 
 test('selectStreamCandidates skips invalid infoHashes and uses stable tie-breaking', () => {

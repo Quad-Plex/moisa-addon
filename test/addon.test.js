@@ -30,6 +30,7 @@ function baseConfig(overrides = {}) {
     selfBaseUrl: undefined,
     streamLanguages: ['ger', 'eng'],
     streamAllowUnknownLanguages: false,
+    streamLanguageFallbackOnly: false,
     streamMinSeeders: 0,
     streamSortKeys: ['quality', 'seeders'],
     streamPrefetchCount: 0,
@@ -414,6 +415,44 @@ test('handleStream wires language order, sort keys, seeder floor, unknown policy
   );
 });
 
+
+
+test('handleStream wires language fallback-only preference', async () => {
+  const candidates = [
+    {
+      infoHash: 'a'.repeat(40),
+      name: 'ENG-4K',
+      title: 'Movie.2024.2160p.WEB-DL\n👤 500\n🇬🇧',
+      fileIdx: 0
+    },
+    {
+      infoHash: 'b'.repeat(40),
+      name: 'GER-1080p',
+      title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 50\n🇩🇪',
+      fileIdx: 0
+    }
+  ];
+  const make = (fallbackOnly) =>
+    createAddon({
+      config: baseConfig({ streamLanguageFallbackOnly: fallbackOnly }),
+      torrentio: { getStreams: async () => candidates },
+      torrServer: { resolveFileId: async () => 1 },
+      logger: silentLogger()
+    }).handleStream({
+      type: 'movie',
+      id: 'tt1',
+      extra: { _base: 'http://host' }
+    });
+
+  assert.deepEqual(
+    (await make(true)).streams.map((stream) => stream.name),
+    ['GER-1080p']
+  );
+  assert.deepEqual(
+    (await make(false)).streams.map((stream) => stream.name),
+    ['GER-1080p', 'ENG-4K']
+  );
+});
 
 test('handleStream memoizes selection for reused Torrentio arrays', async () => {
   const logger = silentLogger();

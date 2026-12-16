@@ -265,6 +265,7 @@ function selectStreamCandidates(
   {
     languages,
     allowUnknownLanguages = false,
+    languageFallbackOnly = false,
     minSeeders = 0,
     sortKeys,
     maxResults,
@@ -321,7 +322,22 @@ function selectStreamCandidates(
     });
   }
 
-  entries.sort((a, b) => {
+  let consideredEntries = entries;
+  let fallbackOnlyFilteredCount = 0;
+  if (languageFallbackOnly && entries.length > 0) {
+    let bestLanguageRank = entries[0].languageRank;
+    for (const entry of entries) {
+      if (entry.languageRank < bestLanguageRank) {
+        bestLanguageRank = entry.languageRank;
+      }
+    }
+    consideredEntries = entries.filter(
+      (entry) => entry.languageRank === bestLanguageRank
+    );
+    fallbackOnlyFilteredCount = entries.length - consideredEntries.length;
+  }
+
+  consideredEntries.sort((a, b) => {
     if (a.languageRank !== b.languageRank) {
       return a.languageRank - b.languageRank;
     }
@@ -337,14 +353,15 @@ function selectStreamCandidates(
     return a.originalIndex - b.originalIndex;
   });
 
-  const selected = entries.slice(0, maxResults);
+  const selected = consideredEntries.slice(0, maxResults);
   const summary = {
     ...context,
     total: candidates.length,
     selected: selected.length,
     invalidHashCount,
     languageFilteredCount,
-    seederFilteredCount
+    seederFilteredCount,
+    fallbackOnlyFilteredCount
   };
   if (selected.length === 0) {
     logger?.warn?.('Stream selection returned no candidates', summary);

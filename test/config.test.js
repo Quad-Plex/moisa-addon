@@ -24,6 +24,7 @@ test('loadConfig returns validated defaults', () => {
     selfBaseUrl: undefined,
     streamLanguages: ['ger', 'eng'],
     streamAllowUnknownLanguages: false,
+    streamLanguageFallbackOnly: false,
     streamMinSeeders: 0,
     streamSortKeys: ['quality', 'seeders'],
     streamPrefetchCount: 1,
@@ -51,6 +52,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
     SELF_BASE_URL: 'https://addon.example/moisa/',
     STREAM_LANGUAGES: 'ger, eng',
     STREAM_ALLOW_UNKNOWN_LANGUAGES: 'false',
+    STREAM_LANGUAGE_FALLBACK_ONLY: 'true',
     STREAM_MIN_SEEDERS: '3',
     STREAM_SORT_KEYS: ' seeders , quality ',
     STREAM_PREFETCH_COUNT: '3',
@@ -71,6 +73,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.equal(config.selfBaseUrl, 'https://addon.example/moisa');
   assert.deepEqual(config.streamLanguages, ['ger', 'eng']);
   assert.equal(config.streamAllowUnknownLanguages, false);
+  assert.equal(config.streamLanguageFallbackOnly, true);
   assert.equal(config.streamMinSeeders, 3);
   assert.deepEqual(config.streamSortKeys, ['seeders', 'quality']);
   assert.equal(config.torrServerPollIntervalMs, 250);
@@ -104,6 +107,8 @@ test('loadConfig normalizes language aliases and supports legacy MAX_STREAMS ali
 
   assert.equal(loadConfig({ STREAM_ALLOW_UNKNOWN_LANGUAGES: '0' }).streamAllowUnknownLanguages, false);
   assert.equal(loadConfig({ STREAM_ALLOW_UNKNOWN_LANGUAGES: 'on' }).streamAllowUnknownLanguages, true);
+  assert.equal(loadConfig({ STREAM_LANGUAGE_FALLBACK_ONLY: '1' }).streamLanguageFallbackOnly, true);
+  assert.equal(loadConfig({}).streamLanguageFallbackOnly, false);
 });
 
 test('loadConfig accepts root-relative TORRSERVER_URL paths', () => {
@@ -153,6 +158,7 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ STREAM_SORT_KEYS: 'quality,quality' }, /duplicate quality/],
     [{ STREAM_SORT_KEYS: ' , ' }, /STREAM_SORT_KEYS must list/],
     [{ STREAM_ALLOW_UNKNOWN_LANGUAGES: 'maybe' }, /must be a boolean/],
+    [{ STREAM_LANGUAGE_FALLBACK_ONLY: 'maybe' }, /must be a boolean/],
     [{ STREAM_MIN_SEEDERS: '-1' }, /STREAM_MIN_SEEDERS/],
     [{ LOG_LEVEL: 'verbose' }, /LOG_LEVEL must be one of/]
   ];

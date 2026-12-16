@@ -227,6 +227,11 @@ function loadConfig(env = process.env) {
       'STREAM_ALLOW_UNKNOWN_LANGUAGES',
       false
     ),
+    streamLanguageFallbackOnly: parseBoolean(
+      env,
+      'STREAM_LANGUAGE_FALLBACK_ONLY',
+      false
+    ),
     streamMinSeeders: parseInteger(env, 'STREAM_MIN_SEEDERS', 0, {
       min: 0,
       max: 1000000000
