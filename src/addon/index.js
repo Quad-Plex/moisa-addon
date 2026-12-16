@@ -19,6 +19,7 @@ const SWARM_HEALTH_TTL_MS = 5 * 60_000;
 const SWARM_HEALTH_CACHE_LIMIT = 300;
 const SWARM_TIMEOUT_THRESHOLD = 2;
 const PREFETCH_MAX_CONCURRENCY = 2;
+const PREFETCH_QUEUE_LIMIT = 64;
 const FLAG_CHAR_REGEX = /[\u{1F1E6}-\u{1F1FF}]{2}/u;
 const AUDIO_LANGUAGE_LABELS = Object.freeze([
   ['ger', '🇩🇪 German'],
@@ -210,6 +211,8 @@ function createAddon({
   const selectedCandidatesCache = new WeakMap();
   const prefetchedAt = new Map();
   const prefetchQueue = [];
+  const prefetchKeysInFlight = new Set();
+  const processedHealthResults = new WeakSet();
   const swarmHealth = new Map();
   let activePrefetches = 0;
   let healthVersion = 0;
@@ -219,21 +222,34 @@ function createAddon({
       activePrefetches < PREFETCH_MAX_CONCURRENCY &&
       prefetchQueue.length > 0
     ) {
-      const task = prefetchQueue.shift();
+      const item = prefetchQueue.shift();
+      if (!item) break;
+      if (now() - item.timestamp >= PREFETCH_TTL_MS) {
+        prefetchKeysInFlight.delete(item.key);
+        if (prefetchedAt.get(item.key) === item.timestamp) {
+          prefetchedAt.delete(item.key);
+        }
+        continue;
+      }
       activePrefetches += 1;
       Promise.resolve()
-        .then(task)
+        .then(item.task)
         .catch(() => {})
         .then(() => {
           activePrefetches -= 1;
+          prefetchKeysInFlight.delete(item.key);
           drainPrefetchQueue();
         });
     }
   }
 
-  function enqueuePrefetch(task) {
-    prefetchQueue.push(task);
+  function enqueuePrefetch(key, timestamp, task) {
+    if (prefetchKeysInFlight.has(key)) return false;
+    if (prefetchQueue.length >= PREFETCH_QUEUE_LIMIT) return false;
+    prefetchKeysInFlight.add(key);
+    prefetchQueue.push({ key, timestamp, task });
     drainPrefetchQueue();
+    return true;
   }
 
   function candidateFilename(candidate) {
@@ -276,14 +292,12 @@ function createAddon({
       };
     }
 
-    // A single metadata timeout must not erase a previously healthy result.
-    if (existing && existing.healthy === true) {
-      return { ...existing, lastTimeoutAt: timestamp };
-    }
-
     if (!status) {
-      if (existing && existing.healthy === false) {
-        return { ...existing, ...peers };
+      if (existing && existing.reason && String(existing.reason).startsWith('metadata_timeout')) {
+        return { ...existing, lastTimeoutAt: timestamp };
+      }
+      if (existing && (existing.healthy === true || existing.healthy === false)) {
+        return { ...existing, lastTimeoutAt: timestamp };
       }
       return {
         healthy: null,
@@ -294,10 +308,16 @@ function createAddon({
     }
 
     // Metadata can be slow on a small but live swarm; connected peers are not
-    // evidence of a dead torrent.
+    // evidence of a dead torrent. Connected peers can also clear a previous
+    // dead latch so a recovered swarm becomes selectable again.
     if (activePeers > 0 || connectedSeeders > 0) {
-      if (existing && existing.healthy === false) {
-        return { ...existing, ...peers };
+      if (existing && existing.healthy === true) {
+        return {
+          ...existing,
+          reason: 'metadata_timeout_peers_connected',
+          timeoutCount: 0,
+          ...peers
+        };
       }
       return {
         healthy: null,
@@ -321,6 +341,14 @@ function createAddon({
       return {
         healthy: false,
         reason: 'metadata_timeout_no_peers',
+        timeoutCount,
+        ...peers
+      };
+    }
+    if (existing && existing.healthy === true) {
+      return {
+        ...existing,
+        reason: 'metadata_timeout_after_healthy',
         timeoutCount,
         ...peers
       };
@@ -391,7 +419,22 @@ function createAddon({
       result && typeof result === 'object' && result.status
         ? result.status
         : null;
-    const health = setSwarmHealth(infoHash, filename, { id, status });
+    // coalesced resolver callers share the same result object; apply one
+    // health update per underlying lookup so one timeout cannot count twice.
+    const sharedResult = result && typeof result === 'object';
+    let health;
+    if (sharedResult && processedHealthResults.has(result)) {
+      health = swarmHealth.get(healthKey(infoHash, filename)) || {
+        healthy: null,
+        reason: 'metadata_pending',
+        activePeers: 0,
+        totalPeers: 0,
+        connectedSeeders: 0
+      };
+    } else {
+      if (sharedResult) processedHealthResults.add(result);
+      health = setSwarmHealth(infoHash, filename, { id, status });
+    }
     return {
       id,
       healthy: health.healthy,
@@ -419,6 +462,7 @@ function createAddon({
       if (!validInfoHash(infoHash)) continue;
       const filename = candidateFilename(candidate);
       const key = `${infoHash}:${filename}`;
+      if (prefetchKeysInFlight.has(key)) continue;
       const previous = prefetchedAt.get(key);
       if (previous !== undefined && timestamp - previous < PREFETCH_TTL_MS) {
         continue;
@@ -437,7 +481,7 @@ function createAddon({
         }
       }
 
-      enqueuePrefetch(() =>
+      const queued = enqueuePrefetch(key, timestamp, () =>
         Promise.resolve()
           .then(() => resolveFileWithHealth(infoHash, filename))
           .then((result) => {
@@ -465,6 +509,13 @@ function createAddon({
             });
           })
       );
+      if (!queued) {
+        if (prefetchedAt.get(key) === timestamp) prefetchedAt.delete(key);
+        logger?.debug?.('Stream metadata prefetch skipped (queue full)', {
+          type: context.type,
+          id: context.id
+        });
+      }
     }
   }
 

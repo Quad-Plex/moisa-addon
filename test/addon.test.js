@@ -893,3 +893,123 @@ test('handleStream bounds concurrent metadata prefetch work', async () => {
   }
   assert.equal(maxActive, 2);
 });
+
+test('coalesced prefetch and play lookup counts one metadata timeout once', async () => {
+  const deadResult = {
+    id: null,
+    status: {
+      file_stats: [],
+      active_peers: 0,
+      total_peers: 21,
+      connected_seeders: 0
+    }
+  };
+  let release;
+  const shared = new Promise((resolve) => {
+    release = resolve;
+  });
+  let calls = 0;
+  const candidate = {
+    infoHash: HASH,
+    name: 'GER-4K',
+    title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 20\n🇩🇪',
+    behaviorHints: { filename: 'Movie.mkv' }
+  };
+  const addon = createAddon({
+    config: baseConfig({ maxStreams: 10, streamPrefetchCount: 1 }),
+    torrentio: { getStreams: async () => [candidate] },
+    torrServer: {
+      resolveFileIdWithStatus() {
+        calls += 1;
+        return shared;
+      }
+    },
+    logger: silentLogger()
+  });
+  const extra = { _base: 'http://host' };
+
+  const firstPromise = addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  await new Promise((resolve) => setImmediate(resolve));
+  const playPromise = addon.resolvePlayUrl({
+    type: 'movie',
+    id: 'tt1',
+    infoHash: HASH,
+    filename: 'Movie.mkv',
+    fileIndex: 0,
+    requestBaseUrl: 'http://host'
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 2);
+
+  release(deadResult);
+  const first = await firstPromise;
+  assert.ok(await playPromise);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(first.streams.length, 1);
+
+  // One coalesced timeout is inconclusive; a second request must still list it.
+  const second = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.equal(second.streams.length, 1);
+});
+
+test('healthy stream survives one timeout and is filtered after two consecutive no-peer timeouts', async () => {
+  let clock = 1000;
+  let mode = 'healthy';
+  let calls = 0;
+  const candidate = {
+    infoHash: HASH,
+    name: 'GER-4K',
+    title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 20\n🇩🇪',
+    behaviorHints: { filename: 'Movie.mkv' }
+  };
+  const addon = createAddon({
+    config: baseConfig({ maxStreams: 10, streamPrefetchCount: 1 }),
+    torrentio: { getStreams: async () => [candidate] },
+    torrServer: {
+      async resolveFileIdWithStatus() {
+        calls += 1;
+        if (mode === 'healthy') {
+          return {
+            id: 1,
+            status: {
+              file_stats: [{ id: 1, path: 'Movie.mkv', length: 1000 }],
+              active_peers: 3,
+              total_peers: 10,
+              connected_seeders: 2
+            }
+          };
+        }
+        return {
+          id: null,
+          status: {
+            file_stats: [],
+            active_peers: 0,
+            total_peers: 10,
+            connected_seeders: 0
+          }
+        };
+      }
+    },
+    logger: silentLogger(),
+    now: () => clock
+  });
+  const extra = { _base: 'http://host' };
+
+  await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  mode = 'dead';
+
+  clock += 20_001;
+  const second = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.equal(second.streams.length, 1);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  clock += 20_001;
+  const third = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.equal(third.streams.length, 1);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const fourth = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.equal(fourth.streams.length, 0);
+  assert.equal(calls, 3);
+});

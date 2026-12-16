@@ -209,13 +209,12 @@ function createTorrServerResolver({
 
     // A 2xx response with no file_stats yet means the torrent already exists
     // and is still fetching metadata; only add when it was actually missing.
-    let added = false;
+    let readded = false;
     if (status === null) {
       await post(
         { action: 'add', link: infoHash },
         Math.max(1, Math.min(requestTimeoutMs, afterGetRemaining))
       );
-      added = true;
     }
 
     const pollStartedAt = now();
@@ -225,7 +224,7 @@ function createTorrServerResolver({
       const elapsed = now() - pollStartedAt;
       const interval =
         elapsed >= POLL_BACKOFF_AFTER_MS
-          ? Math.max(pollIntervalMs, POLL_BACKOFF_INTERVAL_MS)
+          ? Math.max(pollIntervalMs * 2, POLL_BACKOFF_INTERVAL_MS)
           : pollIntervalMs;
       await sleep(Math.max(1, Math.min(interval, remaining)));
 
@@ -242,14 +241,14 @@ function createTorrServerResolver({
       // The pending torrent may have been dropped by TorrServer while we
       // were polling (for example between metadata timeout cycles); re-add it
       // once so the next polls have a live TorrServer document again.
-      if (status === null && !added) {
+      if (status === null && !readded) {
         const addRemaining = deadline - now();
         if (addRemaining <= 0) return { id: null, status };
         await post(
           { action: 'add', link: infoHash },
           Math.max(1, Math.min(requestTimeoutMs, addRemaining))
         );
-        added = true;
+        readded = true;
       }
     }
   }

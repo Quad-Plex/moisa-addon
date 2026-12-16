@@ -93,7 +93,7 @@ test('createTorrentioService caches results until TTL expiry', async () => {
   assert.deepEqual(fresh, [{ n: 2 }]);
 });
 
-test('createTorrentioService serves stale results when background refresh fails', async () => {
+test('createTorrentioService serves stale results and cools down failed refreshes', async () => {
   let time = 1000;
   let calls = 0;
   const logger = silentLogger();
@@ -119,8 +119,48 @@ test('createTorrentioService serves stale results when background refresh fails'
   assert.ok(
     logger.entries.some((entry) => entry[1] === 'Torrentio stale refresh failed')
   );
-  // Stale data remains available for subsequent requests until the stale window ends.
+  // Within the cooldown stale data is returned without another upstream attempt.
   assert.deepEqual(await service.getStreams({ type: 'movie', id: 'tt1' }), [{ n: 1 }]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 2);
+  // After the cooldown a new refresh is attempted.
+  time += 30_001;
+  assert.deepEqual(await service.getStreams({ type: 'movie', id: 'tt1' }), [{ n: 1 }]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 3);
+});
+
+test('createTorrentioService reserves capacity for foreground requests', async () => {
+  let time = 1000;
+  let staleCalls = 0;
+  let freshCalls = 0;
+  const service = createTorrentioService({
+    baseUrl: 'https://torrentio.strem.fun',
+    pathPrefix: '',
+    timeoutMs: 1000,
+    cacheTtlMs: 100,
+    maxInflight: 1,
+    now: () => time,
+    fetchImpl: async (url) => {
+      if (url.includes('ttStale')) {
+        staleCalls += 1;
+        return jsonResponse({ streams: [{ id: 'stale' }] });
+      }
+      freshCalls += 1;
+      return jsonResponse({ streams: [{ id: 'fresh' }] });
+    },
+    logger: silentLogger()
+  });
+  await service.getStreams({ type: 'movie', id: 'ttStale' });
+  time += 101;
+  assert.deepEqual(await service.getStreams({ type: 'movie', id: 'ttStale' }), [
+    { id: 'stale' }
+  ]);
+  assert.equal(staleCalls, 1);
+  assert.deepEqual(await service.getStreams({ type: 'movie', id: 'ttFresh' }), [
+    { id: 'fresh' }
+  ]);
+  assert.equal(freshCalls, 1);
 });
 
 test('createTorrentioService blocks after the stale window expires', async () => {

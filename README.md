@@ -58,10 +58,11 @@ This is the `Quad-Plex/moisa-addon` fork of
 - Caches valid Torrentio responses in memory for 5 minutes by default, bounded
   by entry count (200), byte budget (32 MiB), and concurrent upstream requests
   (32 per process). Expired entries are served stale for up to 30 minutes while
-  a single background refresh runs; if that refresh fails, the stale result
-  keeps being served until the window ends. Concurrent requests for the same
-  title are coalesced, and derived stream selection is memoized per cached
-  candidate array.
+  one background refresh runs (capped at 4 concurrent background refreshes and
+  always reserving at least one foreground upstream slot); a failed refresh
+  enters a 30-second per-title cooldown while stale data keeps being served.
+  Concurrent requests for the same title are coalesced, and derived stream
+  selection is memoized per cached candidate array.
 - Reuses persistent HTTP(S) connections for Torrentio and TorrServer through a
   built-in keep-alive transport (gzip/deflate/brotli decoding, streaming byte
   limits, timeout aborts, redirect handling).
@@ -82,14 +83,18 @@ This is the `Quad-Plex/moisa-addon` fork of
   evidence show `Audio: ❓ Unknown`.
 - Prefetches metadata for the top `STREAM_PREFETCH_COUNT` selected streams
   asynchronously (default `1`, set `0` to disable; skipped for `HEAD`, bounded
-  to 2 concurrent prefetch tasks). Live metadata/peer results are retained for
-  5 minutes: a single metadata timeout is inconclusive and never overrides a
-  healthy result; two consecutive metadata timeouts with no connected peers
-  mark a swarm unhealthy and remove it from subsequent `/stream` results,
-  backfilling from the next eligible candidate (including German streams, so
-  dead German entries do not take slots or block English fallback). Errors are
-  logged at debug level and never delay or fail `/stream`; repeated prefetch
-  requests for the same hash/filename are deduplicated for 20 seconds.
+  to 2 concurrent prefetch tasks and a 64-entry queue; duplicate queued/active
+  keys are coalesced and stale queued entries are dropped). Live metadata/peer
+  results are retained for 5 minutes: a single metadata timeout is
+  inconclusive and never overrides a healthy result; two consecutive metadata
+  timeouts with no connected peers mark a swarm unhealthy and remove it from
+  subsequent `/stream` results, backfilling from the next eligible candidate
+  (including German streams, so dead German entries do not take slots or block
+  English fallback). Coalesced prefetch/`/play` callers sharing one lookup
+  apply only one health update. Connected peers clear a previous dead latch,
+  and errors are logged at debug level and never delay or fail `/stream`;
+  repeated prefetch requests for the same hash/filename are deduplicated for
+  20 seconds.
 - Validates all inputs, enforces byte limits while reading responses, applies
   HTTP timeouts, streams static assets instead of buffering them, and serves
   assets only from the bundled `assets/` directory.
@@ -225,26 +230,29 @@ whose title contains a language word).
   (`active_peers`, `total_peers`, `connected_seeders`). Moisa records a
   bounded 5-minute health cache per `infoHash:filename`: successful metadata
   resolution marks the swarm healthy with its observed peer counts. A single
-  metadata timeout is treated as inconclusive and cannot overwrite a healthy
-  entry; two consecutive timeouts with no connected peers mark it unhealthy.
-  Confirmed unhealthy candidates are removed from the next `/stream` response,
-  with the next eligible candidate backfilling the result list (the selection
-  cache is invalidated only when a candidate's unhealthy state changes),
-  rather than trusting Torrentio's stale seeder count forever. Transport
-  errors are not treated as dead swarms. Health entries expire after 5 minutes
-  (so a later successful check can restore a torrent) and are capped at 300
-  entries.
+  metadata timeout is inconclusive: a healthy entry stays healthy (while
+  counting the timeout), and a second consecutive no-peer timeout then marks it
+  unhealthy; connected peers clear that dead latch. Coalesced prefetch/`/play`
+  lookups apply one health update per underlying TorrServer lookup. Confirmed
+  unhealthy candidates are removed from the next `/stream` response, with the
+  next eligible candidate backfilling the result list (the selection cache is
+  invalidated only when a candidate's unhealthy state changes), rather than
+  trusting Torrentio's stale seeder count forever. Transport errors are not
+  treated as dead swarms. Health entries expire after 5 minutes (so hidden dead
+  entries can reappear after expiry and require two fresh timeouts again) and
+  are capped at 300 entries.
 - Torrentio's `fileIdx` is 0-based in the scraper's torrent order, while
   TorrServer exposes 1-based IDs sorted by path. On `/play`, Moisa calls
   `TORRSERVER_INTERNAL_URL` (`POST /torrents` with `action: "get"`/`"add"`),
   matches Torrentio's `behaviorHints.filename` against TorrServer `file_stats`
   video paths, and redirects with the matching ID. If metadata is not loaded
   yet, it polls an existing pending torrent or adds it only when genuinely
-  missing; polling starts at `TORRSERVER_POLL_INTERVAL_MS` (default 100 ms) and
-  backs off to 250 ms after the first 1.5 seconds for up to 8 seconds total
-  (bounded by the overall deadline). If the API is unavailable or metadata does
-  not arrive in time it falls back to the old `fileIdx + 1` guess with a
-  warning. Empty/plain-text 2xx TorrServer responses are tolerated;
+  missing, and re-adds it once if TorrServer drops it during polling. Polling
+  starts at `TORRSERVER_POLL_INTERVAL_MS` (default 100 ms) and after the first
+  1.5 seconds backs off to `max(2 × interval, 250 ms)` for up to 8 seconds
+  total (bounded by the overall deadline). If the API is unavailable or
+  metadata does not arrive in time it falls back to the old `fileIdx + 1` guess
+  with a warning. Empty/plain-text 2xx TorrServer responses are tolerated;
   401/429/5xx responses fail fast to the fallback. After `/stream`, metadata
   for the top selected candidate(s) is prefetched in the background (see
   above) and `/play` coalesces with an in-flight prefetch for the same

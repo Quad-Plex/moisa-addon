@@ -6,6 +6,7 @@ const MAX_TORRENTIO_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_INFLIGHT = 32;
 const DEFAULT_MAX_CACHE_BYTES = 32 * 1024 * 1024;
 const DEFAULT_STALE_TTL_MS = 30 * 60 * 1000;
+const DEFAULT_STALE_REFRESH_COOLDOWN_MS = 30 * 1000;
 
 function createTorrentioService({
   baseUrl,
@@ -13,6 +14,7 @@ function createTorrentioService({
   timeoutMs,
   cacheTtlMs = 300000,
   staleTtlMs = DEFAULT_STALE_TTL_MS,
+  staleRefreshCooldownMs = DEFAULT_STALE_REFRESH_COOLDOWN_MS,
   cacheMaxEntries = 200,
   cacheMaxBytes = DEFAULT_MAX_CACHE_BYTES,
   maxInflight = DEFAULT_MAX_INFLIGHT,
@@ -20,6 +22,8 @@ function createTorrentioService({
   logger,
   now = Date.now
 }) {
+  const maxBackgroundInflight = Math.min(4, Math.max(0, maxInflight - 1));
+  let backgroundInflight = 0;
   const base = String(baseUrl).replace(/\/+$/, '');
   const prefix = pathPrefix ? `${pathPrefix.replace(/^\/+|\/+$/g, '')}/` : '';
   const cache = new Map();
@@ -64,7 +68,8 @@ function createTorrentioService({
     cache.set(key, entry);
     return {
       streams: entry.streams,
-      stale: entry.expiresAt <= current
+      stale: entry.expiresAt <= current,
+      nextRefreshAt: entry.nextRefreshAt || 0
     };
   }
 
@@ -155,15 +160,32 @@ function createTorrentioService({
 
     if (cached && cached.stale) {
       logger?.debug?.('Torrentio stale cache hit', { type, id });
-      if (!inflight.has(key) && inflight.size < maxInflight) {
+      const current = now();
+      const canRefresh =
+        !inflight.has(key) &&
+        current >= cached.nextRefreshAt &&
+        backgroundInflight < maxBackgroundInflight &&
+        inflight.size < maxInflight;
+      if (canRefresh) {
+        backgroundInflight += 1;
         const refresh = startFetch({ type, id, key });
-        refresh.catch((err) => {
-          logger?.warn?.('Torrentio stale refresh failed', {
-            type,
-            id,
-            message: err?.message || String(err)
-          });
-        });
+        refresh.then(
+          () => {
+            backgroundInflight -= 1;
+          },
+          (err) => {
+            backgroundInflight -= 1;
+            const entry = cache.get(key);
+            if (entry) {
+              entry.nextRefreshAt = now() + staleRefreshCooldownMs;
+            }
+            logger?.warn?.('Torrentio stale refresh failed', {
+              type,
+              id,
+              message: err?.message || String(err)
+            });
+          }
+        );
       }
       return cached.streams;
     }
