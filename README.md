@@ -33,11 +33,16 @@ This is the `Quad-Plex/moisa-addon` fork of
 - **Configurable stream selection:** language filtering/preference (default
   German before English), strict preferred-language fallback
   (`STREAM_LANGUAGE_FALLBACK_ONLY`), quality and seeder parsing, deterministic
-  sorting, minimum-seeder filtering, and a capped result list (default 10).
-- **Faster first playback:** after `/stream`, Moisa warms TorrServer metadata
-  for the top selected candidate(s) (`STREAM_PREFETCH_COUNT`) and polls new
-  metadata every 100 ms by default, so `/play` can resolve from a warm torrent
-  instead of waiting for DHT/tracker metadata after the click.
+  sorting, minimum-seeder filtering, optional per-resolution seeder floors
+  (`STREAM_QUALITY_SEED_FLOORS`) that demote low-seed high-resolution streams
+  below healthy ones, and a capped result list (default 10).
+- **Faster first playback and live swarm health:** after `/stream`, Moisa
+  warms TorrServer metadata for the top selected candidate(s)
+  (`STREAM_PREFETCH_COUNT`) and polls new metadata every 100 ms by default, so
+  `/play` can resolve from a warm torrent instead of waiting for DHT/tracker
+  metadata after the click. Prefetch/play checks also record whether metadata
+  arrived and how many peers connected, demoting confirmed dead swarms within
+  the same language group on subsequent requests.
 
 ### Features
 
@@ -67,9 +72,13 @@ This is the `Quad-Plex/moisa-addon` fork of
   Torrentio metadata are kept), and streams with no recognizable audio
   evidence show `Audio: ❓ Unknown`.
 - Prefetches metadata for the top `STREAM_PREFETCH_COUNT` selected streams
-  asynchronously (default `1`, set `0` to disable; skipped for `HEAD`). Errors
-  are logged at debug level and never delay or fail `/stream`; repeated
-  prefetch requests for the same hash/filename are deduplicated for 20 seconds.
+  asynchronously (default `1`, set `0` to disable; skipped for `HEAD`). Live
+  metadata/peer results are retained for 5 minutes: a prefetched or played
+  stream that never produced metadata is demoted below healthy candidates in
+  the same language group on subsequent requests (never dropped, so it remains
+  a last-resort fallback). Errors are logged at debug level and never delay or
+  fail `/stream`; repeated prefetch requests for the same hash/filename are
+  deduplicated for 20 seconds.
 - Validates all inputs, enforces byte limits while reading responses, applies
   HTTP timeouts, streams static assets instead of buffering them, and serves
   assets only from the bundled `assets/` directory.
@@ -111,6 +120,7 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_ALLOW_UNKNOWN_LANGUAGES` | `false` | Whether candidates with no language evidence are included after known languages (explicitly foreign-language candidates are still excluded) |
 | `STREAM_LANGUAGE_FALLBACK_ONLY` | `false` | When `true`, lower-priority languages are only returned if no higher-priority language has candidates left after filtering (e.g. German-only unless no German stream survives, then English as fallback). When `false`, lower-priority languages fill remaining result slots up to `STREAM_MAX_RESULTS`. |
 | `STREAM_MIN_SEEDERS` | `0` | Minimum parsed seeder count required to include a stream (`0-1000000000`) |
+| `STREAM_QUALITY_SEED_FLOORS` | empty (disabled) | Optional comma-separated `<resolution>:<minimumSeeders>` floors, e.g. `2160:5,1440:3,1080:2,720:1` (aliases: `4k`/`uhd` = 2160, `sd`/`480` = SD, `unknown`/`other` = unknown tier). Candidates below their tier's floor are demoted below healthy streams in the same language group, not dropped. |
 | `STREAM_SORT_KEYS` | `quality,seeders` | Ordered sort keys within each language preference group; supported keys are `quality` and `seeders` (e.g. `seeders,quality` to prioritize healthy torrents first) |
 | `STREAM_MAX_RESULTS` | `10` | Maximum streams returned per request (`1-100`); legacy `MAX_STREAMS` is accepted as an alias when `STREAM_MAX_RESULTS` is empty/unset (the bundled Compose file forwards both) |
 | `STREAM_PREFETCH_COUNT` | `1` | Number of top selected streams whose torrent metadata is warmed in TorrServer after `/stream` returns (`0-10`; `0` disables; never runs for `HEAD`) |
@@ -150,12 +160,22 @@ Stream selection is deterministic and language-first. By default:
    (REMUX > BluRay > WEB > HDTV/DVD) and HDR/Dolby Vision; `seeders` uses the
    `👤 N` count from Torrentio metadata (missing counts as `0`). Default is
    `quality,seeders`; set `seeders,quality` to prioritize healthy torrents.
-4. Streams below `STREAM_MIN_SEEDERS` are dropped, then the list is capped to
+4. Within each language group, candidates are also ordered by health tier:
+   healthy streams first, then streams below their configured
+   `STREAM_QUALITY_SEED_FLOORS` tier floor, then swarms confirmed dead by a
+   recent TorrServer check. The tier floor only demotes; it never removes a
+   candidate, so a low-seed 4K release can still appear lower down as a
+   fallback. Example: `STREAM_QUALITY_SEED_FLOORS=2160:5,1440:3,1080:2,720:1`
+   lets a 1080p 50-seed stream outrank a 3-seed 2160p stream in the same
+   language group. Language preference still comes first, so German streams
+   remain ahead of English ones.
+5. Streams below `STREAM_MIN_SEEDERS` are dropped, then the list is capped to
    `STREAM_MAX_RESULTS` (default `10`). The cap is global after GER-first
    grouping, so if at least 10 German candidates qualify, no English candidates
    appear in the result list. The default seeder floor is `0`; a dead 2160p
    remux can therefore outrank a healthy 1080p stream — set
-   `STREAM_MIN_SEEDERS=1` (or higher) and/or `STREAM_SORT_KEYS=seeders,quality`
+   `STREAM_MIN_SEEDERS=1` (or higher), configure
+   `STREAM_QUALITY_SEED_FLOORS`, and/or use `STREAM_SORT_KEYS=seeders,quality`
    if you prefer playable results over strict quality-first ordering.
 
 Language markers come from Torrentio's flags and release-title/filename tokens.
@@ -182,6 +202,16 @@ whose title contains a language word).
   its disconnect timeout. The prefetch is deduplicated per `infoHash:filename`
   for 20 s, does not block `/stream`, is skipped for `HEAD`, and errors are
   logged at debug level. Set `STREAM_PREFETCH_COUNT=0` to disable it.
+- Prefetch and `/play` lookups also return TorrServer's peer/status fields
+  (`active_peers`, `total_peers`, `connected_seeders`). Moisa records a
+  bounded 5-minute health cache per `infoHash:filename`: successful metadata
+  resolution marks the swarm healthy with its observed peer counts, while a
+  metadata timeout marks it unhealthy. Unhealthy candidates are demoted below
+  other candidates in the same language group on the next `/stream` request
+  (the selection cache is invalidated when health changes), rather than
+  trusting Torrentio's stale seeder count forever. Transport errors are not
+  treated as dead swarms. Health entries expire after 5 minutes and are capped
+  at 300 entries.
 - Torrentio's `fileIdx` is 0-based in the scraper's torrent order, while
   TorrServer exposes 1-based IDs sorted by path. On `/play`, Moisa calls
   `TORRSERVER_INTERNAL_URL` (`POST /torrents` with `action: "get"`/`"add"`),
@@ -267,9 +297,9 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `TORRSERVER_INTERNAL_URL` (defaults to `http://torrserver:8090`),
 `TORRSERVER_POLL_INTERVAL_MS`, `SELF_BASE_URL`, `STREAM_LANGUAGES`,
 `STREAM_ALLOW_UNKNOWN_LANGUAGES`, `STREAM_LANGUAGE_FALLBACK_ONLY`,
-`STREAM_MIN_SEEDERS`, `STREAM_SORT_KEYS`, `STREAM_MAX_RESULTS` (plus legacy
-`MAX_STREAMS` when `STREAM_MAX_RESULTS` is empty), `STREAM_PREFETCH_COUNT`,
-and `LOG_LEVEL`.
+`STREAM_MIN_SEEDERS`, `STREAM_QUALITY_SEED_FLOORS`, `STREAM_SORT_KEYS`,
+`STREAM_MAX_RESULTS` (plus legacy `MAX_STREAMS` when `STREAM_MAX_RESULTS` is
+empty), `STREAM_PREFETCH_COUNT`, and `LOG_LEVEL`.
 
 A standalone image can also be built directly:
 

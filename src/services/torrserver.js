@@ -103,7 +103,18 @@ function createTorrServerResolver({
     return data && typeof data === 'object' ? data : null;
   }
 
-  async function getFiles(infoHash, filename, timeoutMs) {
+  function fileIdFromStatus(status, filename) {
+    if (
+      status &&
+      Array.isArray(status.file_stats) &&
+      status.file_stats.length > 0
+    ) {
+      return selectFileId(status.file_stats, filename);
+    }
+    return null;
+  }
+
+  async function getStatus(infoHash, timeoutMs) {
     let status;
     try {
       status = await post({ action: 'get', hash: infoHash }, timeoutMs);
@@ -118,26 +129,20 @@ function createTorrServerResolver({
       }
       throw err;
     }
-    if (
-      status &&
-      Array.isArray(status.file_stats) &&
-      status.file_stats.length > 0
-    ) {
-      return selectFileId(status.file_stats, filename);
-    }
-    return null;
+    return status && typeof status === 'object' ? status : null;
   }
 
-  async function resolveFileIdOnce(infoHash, filename) {
+  async function resolveFileOnce(infoHash, filename) {
     const startedAt = now();
     const deadline = startedAt + resolveTimeoutMs;
 
     const initialTimeout = Math.max(1, Math.min(requestTimeoutMs, resolveTimeoutMs));
-    let id = await getFiles(infoHash, filename, initialTimeout);
-    if (id) return id;
+    let status = await getStatus(infoHash, initialTimeout);
+    let id = fileIdFromStatus(status, filename);
+    if (id) return { id, status };
 
     const afterGetRemaining = deadline - now();
-    if (afterGetRemaining <= 0) return null;
+    if (afterGetRemaining <= 0) return { id: null, status };
 
     await post(
       { action: 'add', link: infoHash },
@@ -146,27 +151,27 @@ function createTorrServerResolver({
 
     while (true) {
       const remaining = deadline - now();
-      if (remaining <= 0) return null;
+      if (remaining <= 0) return { id: null, status };
       await sleep(Math.max(1, Math.min(pollIntervalMs, remaining)));
 
       const left = deadline - now();
-      if (left <= 0) return null;
+      if (left <= 0) return { id: null, status };
 
-      id = await getFiles(
+      status = await getStatus(
         infoHash,
-        filename,
         Math.max(1, Math.min(requestTimeoutMs, left))
       );
-      if (id) return id;
+      id = fileIdFromStatus(status, filename);
+      if (id) return { id, status };
     }
   }
 
-  async function resolveFileId(infoHash, filename) {
+  async function resolveFileIdWithStatus(infoHash, filename) {
     const key = `${infoHash}:${filename || ''}`;
     const pending = inflight.get(key);
     if (pending) return pending;
 
-    const job = resolveFileIdOnce(infoHash, filename);
+    const job = resolveFileOnce(infoHash, filename);
     inflight.set(key, job);
     try {
       return await job;
@@ -175,8 +180,14 @@ function createTorrServerResolver({
     }
   }
 
+  async function resolveFileId(infoHash, filename) {
+    const result = await resolveFileIdWithStatus(infoHash, filename);
+    return result ? result.id : null;
+  }
+
   return {
-    resolveFileId
+    resolveFileId,
+    resolveFileIdWithStatus
   };
 }
 

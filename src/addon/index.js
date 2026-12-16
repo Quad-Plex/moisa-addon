@@ -15,6 +15,8 @@ const {
 const MAX_FILE_INDEX = 100000;
 const PREFETCH_TTL_MS = 20_000;
 const PREFETCH_CACHE_LIMIT = 100;
+const SWARM_HEALTH_TTL_MS = 5 * 60_000;
+const SWARM_HEALTH_CACHE_LIMIT = 300;
 const FLAG_CHAR_REGEX = /[\u{1F1E6}-\u{1F1FF}]{2}/u;
 const AUDIO_LANGUAGE_LABELS = Object.freeze([
   ['ger', '🇩🇪 German'],
@@ -205,6 +207,8 @@ function createAddon({
 }) {
   const selectedCandidatesCache = new WeakMap();
   const prefetchedAt = new Map();
+  const swarmHealth = new Map();
+  let healthVersion = 0;
 
   function candidateFilename(candidate) {
     const rawFilename =
@@ -214,6 +218,76 @@ function createAddon({
         ? candidate.behaviorHints.filename
         : '';
     return rawFilename && validFilename(rawFilename) ? rawFilename : '';
+  }
+
+  function healthKey(infoHash, filename) {
+    const normalizedFilename =
+      filename && validFilename(filename) ? filename : '';
+    return `${infoHash}:${normalizedFilename}`;
+  }
+
+  function pruneHealth(timestamp) {
+    for (const [key, entry] of swarmHealth) {
+      if (timestamp - entry.checkedAt >= SWARM_HEALTH_TTL_MS) {
+        swarmHealth.delete(key);
+        healthVersion += 1;
+      }
+    }
+  }
+
+  function setSwarmHealth(infoHash, filename, health) {
+    const key = healthKey(infoHash, filename);
+    const timestamp = now();
+    pruneHealth(timestamp);
+    if (!swarmHealth.has(key) && swarmHealth.size >= SWARM_HEALTH_CACHE_LIMIT) {
+      const oldestKey = swarmHealth.keys().next().value;
+      if (oldestKey !== undefined) swarmHealth.delete(oldestKey);
+    }
+    swarmHealth.delete(key);
+    swarmHealth.set(key, { ...health, checkedAt: timestamp });
+    healthVersion += 1;
+  }
+
+  function isUnhealthySwarm(infoHash, filename) {
+    const key = healthKey(infoHash, filename);
+    const entry = swarmHealth.get(key);
+    if (!entry) return false;
+    if (now() - entry.checkedAt >= SWARM_HEALTH_TTL_MS) {
+      swarmHealth.delete(key);
+      healthVersion += 1;
+      return false;
+    }
+    return entry.healthy === false;
+  }
+
+  async function resolveFileWithHealth(infoHash, filename) {
+    let result;
+    if (typeof torrServer.resolveFileIdWithStatus === 'function') {
+      result = await torrServer.resolveFileIdWithStatus(infoHash, filename);
+    } else {
+      const id = await torrServer.resolveFileId(infoHash, filename);
+      result = { id, status: null };
+    }
+
+    const id =
+      result && typeof result === 'object' && Object.hasOwn(result, 'id')
+        ? result.id
+        : result;
+    const status =
+      result && typeof result === 'object' && result.status
+        ? result.status
+        : null;
+    const healthy = id !== null && id !== undefined;
+    const activePeers = Number(status?.active_peers) || 0;
+    const totalPeers = Number(status?.total_peers) || 0;
+    const connectedSeeders = Number(status?.connected_seeders) || 0;
+    setSwarmHealth(infoHash, filename, {
+      healthy,
+      activePeers,
+      totalPeers,
+      connectedSeeders
+    });
+    return { id, healthy, activePeers, totalPeers, connectedSeeders };
   }
 
   function prefetchSelected(selectedCandidates, context, enabled) {
@@ -252,7 +326,21 @@ function createAddon({
       }
 
       Promise.resolve()
-        .then(() => torrServer.resolveFileId(infoHash, filename))
+        .then(() => resolveFileWithHealth(infoHash, filename))
+        .then((result) => {
+          logger?.debug?.(
+            result.healthy
+              ? 'Swarm health check passed'
+              : 'Swarm health check found dead swarm',
+            {
+              type: context.type,
+              id: context.id,
+              activePeers: result.activePeers,
+              totalPeers: result.totalPeers,
+              connectedSeeders: result.connectedSeeders
+            }
+          );
+        })
         .catch((err) => {
           if (prefetchedAt.get(key) === timestamp) prefetchedAt.delete(key);
           logger?.debug?.('Stream metadata prefetch failed', {
@@ -298,8 +386,12 @@ function createAddon({
         return { streams: [] };
       }
 
-      let selectedCandidates = selectedCandidatesCache.get(candidates);
-      if (!selectedCandidates) {
+      pruneHealth(now());
+      let cachedSelection = selectedCandidatesCache.get(candidates);
+      let selectedCandidates;
+      if (cachedSelection && cachedSelection.version === healthVersion) {
+        selectedCandidates = cachedSelection.selectedCandidates;
+      } else {
         selectedCandidates = selectStreamCandidates(
           candidates,
           {
@@ -307,13 +399,17 @@ function createAddon({
             allowUnknownLanguages: config.streamAllowUnknownLanguages,
             languageFallbackOnly: Boolean(config.streamLanguageFallbackOnly),
             minSeeders: config.streamMinSeeders,
+            qualitySeedFloors: config.streamQualitySeedFloors || {},
+            isUnhealthy: (candidate, infoHash, filename) =>
+              isUnhealthySwarm(infoHash, filename),
             sortKeys: config.streamSortKeys,
             maxResults: config.maxStreams,
             context: { type, id }
           },
           logger
         );
-        selectedCandidatesCache.set(candidates, selectedCandidates);
+        cachedSelection = { version: healthVersion, selectedCandidates };
+        selectedCandidatesCache.set(candidates, cachedSelection);
       }
       if (!selectedCandidates.length) {
         return { streams: [] };
@@ -389,7 +485,8 @@ function createAddon({
     // fileIdx is 0-based in the scraper's file order and is only a fallback.
     let index = null;
     try {
-      index = await torrServer.resolveFileId(infoHash, filename);
+      const resolved = await resolveFileWithHealth(infoHash, filename);
+      index = resolved.id;
     } catch (err) {
       logger?.warn?.('TorrServer file id lookup failed', {
         type,

@@ -4,6 +4,19 @@ const { normalizeConfiguredLanguage } = require('./utils/languages');
 
 const LOG_LEVELS = new Set(['debug', 'info', 'warn', 'error', 'silent']);
 const SORT_KEYS = new Set(['quality', 'seeders']);
+const QUALITY_TIER_ALIASES = new Map([
+  ['2160', 5],
+  ['4k', 5],
+  ['uhd', 5],
+  ['1440', 4],
+  ['1080', 3],
+  ['720', 2],
+  ['sd', 1],
+  ['480', 1],
+  ['480p', 1],
+  ['unknown', 0],
+  ['other', 0]
+]);
 
 class ConfigError extends Error {
   constructor(message) {
@@ -164,6 +177,51 @@ function parseStreamSortKeys(env) {
   return Object.freeze(keys);
 }
 
+function parseStreamQualitySeedFloors(env) {
+  const raw = env.STREAM_QUALITY_SEED_FLOORS;
+  if (raw === undefined || String(raw).trim() === '') {
+    return Object.freeze({});
+  }
+  const floors = {};
+  const parts = String(raw)
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new ConfigError(
+      'STREAM_QUALITY_SEED_FLOORS must list <resolution>:<seeders> pairs'
+    );
+  }
+  for (const part of parts) {
+    const match = /^([a-z0-9]+)\s*:\s*(\d+)$/i.exec(part);
+    if (!match) {
+      throw new ConfigError(
+        `STREAM_QUALITY_SEED_FLOORS has invalid entry "${part}" (expected <resolution>:<seeders>)`
+      );
+    }
+    const alias = match[1].toLowerCase();
+    const tier = QUALITY_TIER_ALIASES.get(alias);
+    if (tier === undefined) {
+      throw new ConfigError(
+        `STREAM_QUALITY_SEED_FLOORS has unsupported resolution "${match[1]}"`
+      );
+    }
+    if (Object.hasOwn(floors, tier)) {
+      throw new ConfigError(
+        `STREAM_QUALITY_SEED_FLOORS duplicates the same quality tier via "${match[1]}"`
+      );
+    }
+    const value = Number(match[2]);
+    if (!Number.isSafeInteger(value) || value < 0 || value > 1000000000) {
+      throw new ConfigError(
+        'STREAM_QUALITY_SEED_FLOORS values must be between 0 and 1000000000'
+      );
+    }
+    floors[tier] = value;
+  }
+  return Object.freeze(floors);
+}
+
 function parseStreamMaxResults(env) {
   const hasValue = (name) =>
     env[name] !== undefined && String(env[name]).trim() !== '';
@@ -236,6 +294,7 @@ function loadConfig(env = process.env) {
       min: 0,
       max: 1000000000
     }),
+    streamQualitySeedFloors: parseStreamQualitySeedFloors(env),
     streamSortKeys: parseStreamSortKeys(env),
     streamPrefetchCount: parseInteger(env, 'STREAM_PREFETCH_COUNT', 1, {
       min: 0,

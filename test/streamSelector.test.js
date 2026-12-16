@@ -8,6 +8,7 @@ const {
   parseSeeders,
   selectStreamCandidates
 } = require('../src/services/streamSelector');
+const { silentLogger } = require('./helpers');
 
 const HASH = (char) => char.repeat(40);
 
@@ -609,5 +610,96 @@ test('selectStreamCandidates skips invalid infoHashes and uses stable tie-breaki
   assert.deepEqual(
     result.map((item) => item.name),
     ['first-tie', 'second-tie']
+  );
+});
+
+test('quality seed floors demote low-seed high-resolution streams below healthy lower tiers', () => {
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'GER-4K-3',
+      title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 3\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'GER-1080p-50',
+      title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 50\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('3'),
+      name: 'ENG-4K-2',
+      title: 'Movie.2024.2160p.WEB-DL\n👤 2\n🇬🇧'
+    }),
+    candidate({
+      infoHash: HASH('4'),
+      name: 'ENG-1080p-100',
+      title: 'Movie.2024.1080p.WEB-DL\n👤 100\n🇬🇧'
+    })
+  ];
+  const select = (options = {}) =>
+    selectStreamCandidates(candidates, {
+      languages: ['ger', 'eng'],
+      sortKeys: ['quality', 'seeders'],
+      maxResults: 10,
+      qualitySeedFloors: { 5: 5, 3: 2 },
+      ...options
+    });
+
+  assert.deepEqual(
+    select().map((item) => item.name),
+    ['GER-1080p-50', 'GER-4K-3', 'ENG-1080p-100', 'ENG-4K-2']
+  );
+  assert.deepEqual(
+    select({ maxResults: 2 }).map((item) => item.name),
+    ['GER-1080p-50', 'GER-4K-3']
+  );
+  assert.deepEqual(
+    select({ qualitySeedFloors: {} }).map((item) => item.name),
+    ['GER-4K-3', 'GER-1080p-50', 'ENG-4K-2', 'ENG-1080p-100']
+  );
+});
+
+test('selectStreamCandidates demotes live-verified unhealthy swarms last', () => {
+  const logger = silentLogger();
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'GER-4K-3',
+      title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 3\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'GER-1080p-50',
+      title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 50\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('3'),
+      name: 'GER-4K-dead',
+      title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 500\n🇩🇪'
+    })
+  ];
+  const result = selectStreamCandidates(
+    candidates,
+    {
+      languages: ['ger'],
+      sortKeys: ['quality', 'seeders'],
+      maxResults: 10,
+      qualitySeedFloors: { 5: 5 },
+      isUnhealthy: (_candidate, infoHash) => infoHash === HASH('3'),
+      context: { type: 'movie', id: 'tt1' }
+    },
+    logger
+  );
+  assert.deepEqual(
+    result.map((item) => item.name),
+    ['GER-1080p-50', 'GER-4K-3', 'GER-4K-dead']
+  );
+  assert.ok(
+    logger.entries.some(
+      (entry) =>
+        entry[0] === 'debug' &&
+        entry[2].seedFloorDemotedCount === 1 &&
+        entry[2].unhealthyDemotedCount === 1
+    )
   );
 });

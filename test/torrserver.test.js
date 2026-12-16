@@ -289,3 +289,67 @@ test('resolveFileId propagates network failures for caller fallback', async () =
     /Request failed: fetch failed/
   );
 });
+
+test('resolveFileIdWithStatus returns the resolved id plus live peer status', async () => {
+  const resolver = makeResolver(async () =>
+    jsonResponse({
+      file_stats: FILES,
+      active_peers: 7,
+      total_peers: 40,
+      connected_seeders: 5
+    })
+  );
+  const result = await resolver.resolveFileIdWithStatus(
+    'd2f01619075ae960729b61c0445c97f62630fcd4',
+    'Harry.Potter.und.der.Halbblutprinz.2009.2160p.HDR.mkv'
+  );
+  assert.equal(result.id, 2);
+  assert.equal(result.status.active_peers, 7);
+  assert.equal(result.status.total_peers, 40);
+  assert.equal(result.status.connected_seeders, 5);
+});
+
+test('resolveFileIdWithStatus returns null id and last status when metadata times out', async () => {
+  let time = 0;
+  const resolver = makeResolver(
+    async () =>
+      jsonResponse({
+        file_stats: [],
+        active_peers: 0,
+        total_peers: 21,
+        connected_seeders: 0
+      }),
+    {
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      }
+    }
+  );
+  const result = await resolver.resolveFileIdWithStatus('a'.repeat(40), '');
+  assert.equal(result.id, null);
+  assert.equal(result.status.active_peers, 0);
+  assert.equal(result.status.total_peers, 21);
+});
+
+test('resolveFileId and resolveFileIdWithStatus coalesce the same in-flight lookup', async () => {
+  let calls = 0;
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const resolver = makeResolver(async () => {
+    calls += 1;
+    await gate;
+    return jsonResponse({ file_stats: FILES, active_peers: 3 });
+  });
+
+  const byId = resolver.resolveFileId('a'.repeat(40), 'missing.mkv');
+  const byStatus = resolver.resolveFileIdWithStatus('a'.repeat(40), 'missing.mkv');
+  await Promise.resolve();
+  assert.equal(calls, 1);
+  release();
+
+  assert.equal(await byId, 2);
+  assert.equal((await byStatus).status.active_peers, 3);
+});

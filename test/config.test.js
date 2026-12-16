@@ -26,6 +26,7 @@ test('loadConfig returns validated defaults', () => {
     streamAllowUnknownLanguages: false,
     streamLanguageFallbackOnly: false,
     streamMinSeeders: 0,
+    streamQualitySeedFloors: {},
     streamSortKeys: ['quality', 'seeders'],
     streamPrefetchCount: 1,
     maxStreams: 10,
@@ -33,6 +34,7 @@ test('loadConfig returns validated defaults', () => {
   });
   assert.equal(Object.isFrozen(config), true);
   assert.equal(Object.isFrozen(config.streamLanguages), true);
+  assert.equal(Object.isFrozen(config.streamQualitySeedFloors), true);
   assert.equal(Object.isFrozen(config.streamSortKeys), true);
 });
 
@@ -54,6 +56,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
     STREAM_ALLOW_UNKNOWN_LANGUAGES: 'false',
     STREAM_LANGUAGE_FALLBACK_ONLY: 'true',
     STREAM_MIN_SEEDERS: '3',
+    STREAM_QUALITY_SEED_FLOORS: '2160:5, 1440:3, 1080:2, 720:1, sd:1, unknown:0',
     STREAM_SORT_KEYS: ' seeders , quality ',
     STREAM_PREFETCH_COUNT: '3',
     STREAM_MAX_RESULTS: '10',
@@ -75,6 +78,14 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.equal(config.streamAllowUnknownLanguages, false);
   assert.equal(config.streamLanguageFallbackOnly, true);
   assert.equal(config.streamMinSeeders, 3);
+  assert.deepEqual(config.streamQualitySeedFloors, {
+    0: 0,
+    1: 1,
+    2: 1,
+    3: 2,
+    4: 3,
+    5: 5
+  });
   assert.deepEqual(config.streamSortKeys, ['seeders', 'quality']);
   assert.equal(config.torrServerPollIntervalMs, 250);
   assert.equal(config.streamPrefetchCount, 3);
@@ -124,6 +135,8 @@ test('loadConfig allows clearing the Torrentio path prefix and optional self bas
   });
   assert.equal(config.torrentioPathPrefix, '');
   assert.equal(config.selfBaseUrl, undefined);
+  assert.deepEqual(loadConfig({ STREAM_QUALITY_SEED_FLOORS: '' }).streamQualitySeedFloors, {});
+  assert.deepEqual(loadConfig({ STREAM_QUALITY_SEED_FLOORS: '4k:5' }).streamQualitySeedFloors, { 5: 5 });
 });
 
 test('loadConfig rejects invalid values with ConfigError', () => {
@@ -160,6 +173,11 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ STREAM_ALLOW_UNKNOWN_LANGUAGES: 'maybe' }, /must be a boolean/],
     [{ STREAM_LANGUAGE_FALLBACK_ONLY: 'maybe' }, /must be a boolean/],
     [{ STREAM_MIN_SEEDERS: '-1' }, /STREAM_MIN_SEEDERS/],
+    [{ STREAM_QUALITY_SEED_FLOORS: '2160:5,4k:6' }, /duplicates the same quality tier/],
+    [{ STREAM_QUALITY_SEED_FLOORS: '9999:5' }, /unsupported resolution/],
+    [{ STREAM_QUALITY_SEED_FLOORS: '2160:abc' }, /invalid entry/],
+    [{ STREAM_QUALITY_SEED_FLOORS: '2160' }, /invalid entry/],
+    [{ STREAM_QUALITY_SEED_FLOORS: ',' }, /must list/],
     [{ LOG_LEVEL: 'verbose' }, /LOG_LEVEL must be one of/]
   ];
 

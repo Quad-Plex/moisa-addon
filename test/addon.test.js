@@ -32,6 +32,7 @@ function baseConfig(overrides = {}) {
     streamAllowUnknownLanguages: false,
     streamLanguageFallbackOnly: false,
     streamMinSeeders: 0,
+    streamQualitySeedFloors: {},
     streamSortKeys: ['quality', 'seeders'],
     streamPrefetchCount: 0,
     maxStreams: 25,
@@ -744,4 +745,82 @@ test('resolvePlayUrl falls back safely when TorrServer lookup fails', async () =
     }),
     null
   );
+});
+
+test('handleStream applies quality seed floors and demotes dead prefetched swarms on the next request', async () => {
+  const hashes = {
+    deadFourK: 'a'.repeat(40),
+    lowSeedFourK: 'b'.repeat(40),
+    healthyHd: 'c'.repeat(40)
+  };
+  const candidates = [
+    {
+      infoHash: hashes.deadFourK,
+      name: 'GER-4K-dead',
+      title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 500\n🇩🇪',
+      behaviorHints: { filename: 'Movie.4K.dead.mkv' }
+    },
+    {
+      infoHash: hashes.lowSeedFourK,
+      name: 'GER-4K-low',
+      title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 3\n🇩🇪',
+      behaviorHints: { filename: 'Movie.4K.low.mkv' }
+    },
+    {
+      infoHash: hashes.healthyHd,
+      name: 'GER-1080p-healthy',
+      title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 50\n🇩🇪',
+      behaviorHints: { filename: 'Movie.1080.mkv' }
+    }
+  ];
+  const statusCalls = [];
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 2,
+      streamPrefetchCount: 1,
+      streamQualitySeedFloors: { 5: 5, 3: 2 }
+    }),
+    torrentio: { getStreams: async () => candidates },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash, filename) {
+        statusCalls.push({ infoHash, filename });
+        if (infoHash === hashes.deadFourK) {
+          return {
+            id: null,
+            status: {
+              file_stats: [],
+              active_peers: 0,
+              total_peers: 21,
+              connected_seeders: 0
+            }
+          };
+        }
+        return {
+          id: 1,
+          status: {
+            file_stats: [{ id: 1, path: filename, length: 1000 }],
+            active_peers: 12,
+            total_peers: 40,
+            connected_seeders: 8
+          }
+        };
+      }
+    },
+    logger: silentLogger()
+  });
+  const extra = { _base: 'http://host' };
+
+  const first = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.deepEqual(
+    first.streams.map((stream) => stream.name),
+    ['GER-4K-dead', 'GER-1080p-healthy']
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const second = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.deepEqual(
+    second.streams.map((stream) => stream.name),
+    ['GER-1080p-healthy', 'GER-4K-low']
+  );
+  assert.equal(statusCalls[0].infoHash, hashes.deadFourK);
 });

@@ -213,7 +213,7 @@ function parseSeeders(candidate) {
   return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
-function parseQualityScore(candidate) {
+function parseQualityBreakdown(candidate) {
   const name = String(candidate.name || '');
   const title = String(candidate.title || '');
   const behaviorHints = candidate.behaviorHints || {};
@@ -222,7 +222,7 @@ function parseQualityScore(candidate) {
   const haystack = [name, title, filename, bingeGroup].join('\n');
 
   if (CAM_RELEASE_REGEX.test(haystack)) {
-    return 0;
+    return { qualityScore: 0, resolutionTier: 0 };
   }
 
   let maxResolution = 0;
@@ -257,7 +257,14 @@ function parseQualityScore(candidate) {
 
   const hdrRank = HDR_REGEX.test(haystack) ? 1 : 0;
 
-  return resolutionTier * 100 + sourceRank * 10 + hdrRank;
+  return {
+    qualityScore: resolutionTier * 100 + sourceRank * 10 + hdrRank,
+    resolutionTier
+  };
+}
+
+function parseQualityScore(candidate) {
+  return parseQualityBreakdown(candidate).qualityScore;
 }
 
 function selectStreamCandidates(
@@ -267,6 +274,8 @@ function selectStreamCandidates(
     allowUnknownLanguages = false,
     languageFallbackOnly = false,
     minSeeders = 0,
+    qualitySeedFloors = {},
+    isUnhealthy = null,
     sortKeys,
     maxResults,
     context = {}
@@ -277,6 +286,8 @@ function selectStreamCandidates(
   let invalidHashCount = 0;
   let languageFilteredCount = 0;
   let seederFilteredCount = 0;
+  let seedFloorDemotedCount = 0;
+  let unhealthyDemotedCount = 0;
 
   for (let index = 0; index < candidates.length; index += 1) {
     const candidate = candidates[index];
@@ -313,11 +324,28 @@ function selectStreamCandidates(
       continue;
     }
 
+    const { qualityScore, resolutionTier } = parseQualityBreakdown(candidate);
+    const floor = Number(qualitySeedFloors?.[resolutionTier] || 0);
+    const seedFloorFailed = floor > 0 && seeders < floor;
+    if (seedFloorFailed) seedFloorDemotedCount += 1;
+    const filename =
+      candidate.behaviorHints &&
+      typeof candidate.behaviorHints.filename === 'string'
+        ? candidate.behaviorHints.filename
+        : '';
+    const unhealthy =
+      typeof isUnhealthy === 'function'
+        ? Boolean(isUnhealthy(candidate, infoHash, filename))
+        : false;
+    if (unhealthy) unhealthyDemotedCount += 1;
+
     entries.push({
       candidate,
       languageRank,
       seeders,
-      qualityScore: parseQualityScore(candidate),
+      qualityScore,
+      seedFloorFailed,
+      unhealthy,
       originalIndex: index
     });
   }
@@ -337,10 +365,18 @@ function selectStreamCandidates(
     fallbackOnlyFilteredCount = entries.length - consideredEntries.length;
   }
 
+  const demotionRank = (entry) => {
+    if (entry.unhealthy) return 2;
+    if (entry.seedFloorFailed) return 1;
+    return 0;
+  };
+
   consideredEntries.sort((a, b) => {
     if (a.languageRank !== b.languageRank) {
       return a.languageRank - b.languageRank;
     }
+    const demotionDiff = demotionRank(a) - demotionRank(b);
+    if (demotionDiff !== 0) return demotionDiff;
     for (const key of sortKeys) {
       if (key === 'quality') {
         const diff = b.qualityScore - a.qualityScore;
@@ -361,7 +397,9 @@ function selectStreamCandidates(
     invalidHashCount,
     languageFilteredCount,
     seederFilteredCount,
-    fallbackOnlyFilteredCount
+    fallbackOnlyFilteredCount,
+    seedFloorDemotedCount,
+    unhealthyDemotedCount
   };
   if (selected.length === 0) {
     logger?.warn?.('Stream selection returned no candidates', summary);
