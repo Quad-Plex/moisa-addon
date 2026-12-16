@@ -20,6 +20,12 @@ const TORRENTIO_PATH_PREFIX =
 const TORRSERVER_URL =
   process.env.TORRSERVER_URL || 'http://127.0.0.1:8090';
 
+// Internal loopback URL of TorrServer inside the same VPN namespace. Moisa
+// uses it only to read the torrent's file list and map a Torrentio filename to
+// TorrServer's 1-based, path-sorted file index.
+const TORRSERVER_INTERNAL_URL =
+  process.env.TORRSERVER_INTERNAL_URL || 'http://127.0.0.1:8090';
+
 // Timeout for requests to Torrentio (in milliseconds).
 const TORRENTIO_TIMEOUT_MS =
   Number(process.env.TORRENTIO_TIMEOUT_MS) || 25000;
@@ -50,8 +56,8 @@ const builder = new addonBuilder({
  * The quality/path filter can be overridden per request via
  * `torrentioPathPrefix` so users can customize from the config page.
  */
-async function fetchTorrentioStreams({ type, id, torrentioPathPrefix }) {
-  const prefix = torrentioPathPrefix || TORRENTIO_PATH_PREFIX;
+async function fetchTorrentioStreams({ type, id }) {
+  const prefix = TORRENTIO_PATH_PREFIX;
   const url = `${TORRENTIO_BASE}/${prefix}/stream/${type}/${id}.json`;
 
   log('fetchTorrentioStreams request', { type, id, url });
@@ -92,9 +98,6 @@ function buildPlayProxyUrl({
   id,
   season,
   episode,
-  torrServerBase,
-  torrserverUser,
-  torrserverPass,
   filename,
   fileIndex
 }) {
@@ -107,11 +110,6 @@ function buildPlayProxyUrl({
   params.set('type', type);
   params.set('id', id);
 
-  if (torrServerBase) params.set('torrserver', torrServerBase);
-  if (torrserverUser) params.set('torrserverUser', torrserverUser);
-  if (typeof torrserverPass === 'string') {
-    params.set('torrserverPass', torrserverPass);
-  }
   if (filename) params.set('filename', filename);
   if (season !== undefined && season !== null) {
     params.set('season', String(season));
@@ -137,8 +135,6 @@ async function buildStremioStreamFromCandidate({
   type,
   id,
   torrServerBase,
-  torrserverUser,
-  torrserverPass,
   selfBase,
   season,
   episode
@@ -161,14 +157,17 @@ async function buildStremioStreamFromCandidate({
     (candidate.behaviorHints && candidate.behaviorHints.filename) || '';
 
   // Torrentio usually provides fileIdx which matches the internal index of
-  // the file within the torrent. We pass this through to `/play` and later
-  // into TorrServer.
+  // the file within the torrent. Validate it strictly; only non-negative
+  // integers are meaningful file indices.
+  const rawFileIndex = candidate.fileIdx;
   const fileIndex =
-    typeof candidate.fileIdx === 'number'
-      ? candidate.fileIdx
-      : Number.isInteger(Number(candidate.fileIdx))
-        ? Number(candidate.fileIdx)
-        : undefined;
+    rawFileIndex !== undefined &&
+    rawFileIndex !== null &&
+    rawFileIndex !== '' &&
+    Number.isInteger(Number(rawFileIndex)) &&
+    Number(rawFileIndex) >= 0
+      ? Number(rawFileIndex)
+      : undefined;
 
   const title = candidate.title || filename || candidate.name || 'Moisa stream';
 
@@ -181,9 +180,6 @@ async function buildStremioStreamFromCandidate({
     id,
     season,
     episode,
-    torrServerBase,
-    torrserverUser,
-    torrserverPass,
     filename,
     fileIndex
   });
@@ -202,6 +198,107 @@ async function buildStremioStreamFromCandidate({
     title,
     url: streamUrl
   };
+}
+
+function selectFileId(files, filename) {
+  if (!Array.isArray(files) || files.length === 0) return null;
+  const usable = files.filter(
+    (file) =>
+      file &&
+      Number.isInteger(Number(file.id)) &&
+      Number(file.id) > 0
+  );
+  if (usable.length === 0) return null;
+
+  if (filename) {
+    const wanted = String(filename)
+      .split(/[\\/]/)
+      .pop()
+      .trim()
+      .toLowerCase();
+    if (wanted) {
+      const exact = usable.find(
+        (file) =>
+          String(file.path || '')
+            .split('/')
+            .pop()
+            .trim()
+            .toLowerCase() === wanted
+      );
+      if (exact) return Number(exact.id);
+      const video = usable.find(
+        (file) =>
+          /\.(mkv|mp4|avi|mov|webm|m4v|ts)$/i.test(String(file.path || '')) &&
+          String(file.path || '')
+            .toLowerCase()
+            .endsWith(wanted)
+      );
+      if (video) return Number(video.id);
+    }
+  }
+
+  const videos = usable.filter((file) =>
+    /\.(mkv|mp4|avi|mov|webm|m4v|ts)$/i.test(String(file.path || ''))
+  );
+  const pool = videos.length > 0 ? videos : usable;
+  const largest = pool.reduce((best, file) =>
+    Number(file.length || 0) > Number(best.length || 0) ? file : best
+  );
+  return largest ? Number(largest.id) : null;
+}
+
+async function torrServerPost(path, payload, timeout = 3000) {
+  const response = await axios.post(
+    `${TORRSERVER_INTERNAL_URL}${path}`,
+    payload,
+    {
+      timeout,
+      validateStatus: () => true,
+      maxContentLength: 4 * 1024 * 1024
+    }
+  );
+  if (response.status !== 200 || !response.data) return null;
+  return response.data;
+}
+
+/**
+ * Resolve the exact TorrServer file id for a torrent.
+ *
+ * Torrentio's `fileIdx` is 0-based in the scraper's torrent file order, while
+ * TorrServer exposes 1-based ids sorted by path. The orders differ for
+ * multi-file torrents (e.g. text/readme files first in one and last in the
+ * other), so selecting by filename (Torrentio's behaviorHints.filename) is the
+ * only reliable mapping. Falls back to the largest video file if no filename
+ * matched.
+ */
+async function resolveTorrServerFileId(infoHash, filename) {
+  const getFiles = async () => {
+    const status = await torrServerPost('/torrents', {
+      action: 'get',
+      hash: infoHash
+    });
+    if (
+      status &&
+      Array.isArray(status.file_stats) &&
+      status.file_stats.length > 0
+    ) {
+      const id = selectFileId(status.file_stats, filename);
+      if (id) return id;
+    }
+    return null;
+  };
+
+  let id = await getFiles();
+  if (id) return id;
+
+  await torrServerPost('/torrents', { action: 'add', link: infoHash });
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    id = await getFiles();
+    if (id) return id;
+  }
+  return null;
 }
 
 /**
@@ -227,37 +324,39 @@ async function resolvePlayUrl({
     (filename && String(filename)) || 'video'
   );
 
-  // TorrServer `/stream` expects a 1-based file index within the torrent.
-  //
-  // Torrentio's `fileIdx` is often reliable for series episodes (multi-file
-  // torrents), but can be incorrect for some movie torrents (where we usually
-  // want the main video file).
-  let index = 0;
-  if (type === 'movie') {
-    index = 1;
-  } else if (
-    fileIndex !== undefined &&
-    fileIndex !== null &&
-    !Number.isNaN(Number(fileIndex))
-  ) {
-    // Torrentio's fileIdx is 0-based; TorrServer expects 1-based.
-    index = Number(fileIndex) + 1;
+  let index = null;
+  try {
+    index = await resolveTorrServerFileId(infoHash, filename);
+  } catch {
+    index = null;
+  }
+
+  if (index === null) {
+    const validFileIndex =
+      fileIndex !== undefined &&
+      fileIndex !== null &&
+      Number.isInteger(Number(fileIndex)) &&
+      Number(fileIndex) >= 0;
+    index = validFileIndex ? Number(fileIndex) + 1 : 1;
+    logWarn('resolvePlayUrl fallback file index', {
+      type,
+      id,
+      requestedFileIndex: fileIndex,
+      resolvedIndex: index
+    });
   }
 
   const directUrl = `${base}/stream/${safeName}?link=${encodeURIComponent(
     infoHash
   )}&index=${index}&play`;
 
-  log('resolvePlayUrl (no TorrServer stat/preload)', {
+  log('resolvePlayUrl', {
     type,
     id,
-    infoHash,
     season,
     episode,
     requestedFileIndex: fileIndex,
-    resolvedIndex: index,
-    torrServerBase,
-    directUrl
+    resolvedIndex: index
   });
 
   return directUrl;
@@ -269,11 +368,9 @@ async function resolvePlayUrl({
 
 builder.defineStreamHandler(async ({ type, id, extra }) => {
   try {
-    // Determine TorrServer base URL:
-    // 1) prefer explicit override from `extra` (?torrserver=... via config)
-    // 2) fall back to explicit environment variable TORRSERVER_URL (or localhost default)
-    const torrServerBase =
-      (extra && extra.torrserver) || TORRSERVER_URL || null;
+    // Use the trusted environment URL; never allow request parameters to
+    // choose an arbitrary TorrServer/upstream target.
+    const torrServerBase = TORRSERVER_URL || null;
 
     if (!torrServerBase) {
       logWarn('No TorrServer base URL configured', { type, id });
@@ -297,8 +394,7 @@ builder.defineStreamHandler(async ({ type, id, extra }) => {
     //    quality/path prefix via extra.torrentioPathPrefix (from config).
     const streams = await fetchTorrentioStreams({
       type,
-      id,
-      torrentioPathPrefix: extra && extra.torrentioPathPrefix
+      id
     });
 
     if (!streams.length) {
@@ -344,8 +440,6 @@ builder.defineStreamHandler(async ({ type, id, extra }) => {
               type,
               id,
               torrServerBase,
-              torrserverUser: extra && extra.torrserverUser,
-              torrserverPass: extra && extra.torrserverPass,
               selfBase,
               season,
               episode

@@ -2,21 +2,28 @@ const addonInterface = require('../addon');
 const { log, logError } = require('../utils/logger');
 const fs = require('fs');
 const path = require('path');
-const axios = require('axios');
-const { pipeline } = require('stream/promises');
 
-/**
- * Decode a `config=<base64>` query parameter into a plain object.
- */
-function decodeConfig(query) {
-  if (!query || !query.config) return null;
-  try {
-    const json = Buffer.from(String(query.config), 'base64').toString('utf8');
-    const cfg = JSON.parse(json);
-    return cfg && typeof cfg === 'object' ? cfg : null;
-  } catch {
-    return null;
+const ASSETS_DIR = path.resolve(__dirname, '..', '..', 'assets');
+
+function requestProto(req) {
+  const forwarded = req.headers['x-forwarded-proto'];
+  if (typeof forwarded === 'string') {
+    const first = forwarded.split(',')[0].trim().toLowerCase();
+    if (first === 'https') return 'https';
   }
+  return req.connection && req.connection.encrypted ? 'https' : 'http';
+}
+
+function validType(value) {
+  return value === 'movie' || value === 'series';
+}
+
+function validId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9:_-]{1,80}$/.test(value);
+}
+
+function validInfoHash(value) {
+  return typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
 }
 
 /**
@@ -32,11 +39,7 @@ function decodeConfig(query) {
  */
 module.exports = async (req, res) => {
   // Derive a full URL object from the incoming request.
-  const baseProto =
-    req.headers['x-forwarded-proto'] ||
-    (req.connection && req.connection.encrypted)
-      ? 'https'
-      : 'http';
+  const baseProto = requestProto(req);
   const baseHost = req.headers.host || 'localhost';
   const fullUrl = new URL(req.url, `${baseProto}://${baseHost}`);
   const baseUrl = `${baseProto}://${baseHost}`;
@@ -98,7 +101,12 @@ module.exports = async (req, res) => {
 
   if (pathname.startsWith('/assets/')) {
     const assetRelPath = pathname.replace(/^\/assets\//, '');
-    const assetPath = path.join(__dirname, '..', '..', 'assets', assetRelPath);
+    const assetPath = path.resolve(ASSETS_DIR, assetRelPath);
+    if (!assetPath.startsWith(`${ASSETS_DIR}${path.sep}`)) {
+      res.statusCode = 400;
+      res.end('Bad request');
+      return;
+    }
 
     fs.stat(assetPath, (err, stat) => {
       if (err || !stat.isFile()) {
@@ -187,37 +195,34 @@ module.exports = async (req, res) => {
     }
 
     const type = parts[1];
+    if (!validType(type)) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ err: 'invalid type' }));
+      return;
+    }
     const rawId = parts[2].replace(/\.json$/, '');
-    const id = decodeURIComponent(rawId);
+    let id;
+    try {
+      id = decodeURIComponent(rawId);
+    } catch {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ err: 'invalid id' }));
+      return;
+    }
+    if (!validId(id)) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ err: 'invalid id' }));
+      return;
+    }
 
-    const proto =
-      req.headers['x-forwarded-proto'] || req.connection.encrypted
-        ? 'https'
-        : 'http';
+    const proto = requestProto(req);
     const host = req.headers.host;
     const baseUrl = `${proto}://${host}`;
+    // Never forward request query parameters into the stream handler: the
+    // TorrServer base comes from the service environment, not the caller.
+    const extra = { _base: baseUrl };
 
-    const cfg = decodeConfig(query);
-    const extra = {
-      ...(query || {}),
-      ...(cfg && cfg.torrserver ? { torrserver: cfg.torrserver } : {}),
-      ...(cfg && typeof cfg.torrserverUser === 'string'
-        ? { torrserverUser: cfg.torrserverUser }
-        : {}),
-      ...(cfg && typeof cfg.torrserverPass === 'string'
-        ? { torrserverPass: cfg.torrserverPass }
-        : {}),
-      ...(cfg && cfg.torrentioPathPrefix
-        ? { torrentioPathPrefix: cfg.torrentioPathPrefix }
-        : {}),
-      _base: baseUrl
-    };
-
-    const loggedExtra = { ...extra };
-    delete loggedExtra.config;
-    delete loggedExtra.torrserverUser;
-    delete loggedExtra.torrserverPass;
-    log('HTTP /stream', { type, id, extra: loggedExtra });
+    log('HTTP /stream', { type, id });
 
     try {
       const response = await addonInterface.get('stream', type, id, extra);
@@ -240,54 +245,48 @@ module.exports = async (req, res) => {
   // ---------------------------------------------------------------------------
 
   if (pathname === '/play') {
-    const cfg = decodeConfig(query);
-
-    const infoHash = query.infoHash;
+    const infoHash =
+      typeof query.infoHash === 'string' ? query.infoHash.trim().toLowerCase() : '';
     const type = query.type;
     const id = query.id;
-    const filename = query.filename;
-    const fileIndex =
-      query.fileIndex !== undefined ? parseInt(query.fileIndex, 10) : undefined;
+    const filename =
+      typeof query.filename === 'string' ? query.filename.slice(0, 255) : '';
 
-    if (!infoHash || !type || !id) {
+    if (!validInfoHash(infoHash) || !validType(type) || !validId(id)) {
       res.statusCode = 400;
-      res.end(JSON.stringify({ err: 'missing required parameters' }));
+      res.end(JSON.stringify({ err: 'invalid parameters' }));
       return;
     }
 
-    // Keep precedence consistent with the /stream handler:
-    // 1) explicit ?torrserver=... (set by the addon when building /play URLs)
-    // 2) cfg.torrserver decoded from ?config=...
-    // 3) TORRSERVER_URL from env
-    // 4) localhost default
+    let fileIndex;
+    if (query.fileIndex !== undefined) {
+      fileIndex = Number(query.fileIndex);
+      if (!Number.isInteger(fileIndex) || fileIndex < 0) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ err: 'invalid fileIndex' }));
+        return;
+      }
+    }
+
+    const parseOptionalInt = (value) => {
+      if (value === undefined) return undefined;
+      const parsed = Number(value);
+      return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
+    };
+    const season = parseOptionalInt(query.season);
+    const episode = parseOptionalInt(query.episode);
+
+    // Trusted service configuration only. Never accept a caller-supplied
+    // TorrServer URL or credentials: that would make /play an SSRF/open
+    // redirect through the VPN namespace.
     const torrServerBase =
-      query.torrserver ||
-      (cfg && cfg.torrserver) ||
-      process.env.TORRSERVER_URL ||
-      'http://127.0.0.1:8090';
-
-    const torrserverUser =
-      query.torrserverUser !== undefined
-        ? query.torrserverUser
-        : cfg && cfg.torrserverUser;
-    const torrserverPass =
-      query.torrserverPass !== undefined
-        ? query.torrserverPass
-        : cfg && cfg.torrserverPass;
-
-    const season =
-      query.season !== undefined ? parseInt(query.season, 10) : undefined;
-    const episode =
-      query.episode !== undefined ? parseInt(query.episode, 10) : undefined;
+      process.env.TORRSERVER_URL || 'http://127.0.0.1:8090';
 
     log('HTTP /play request', {
       type,
       id,
-      infoHash,
-      torrServerBase,
       season,
       episode,
-      filename,
       fileIndex
     });
 
@@ -297,10 +296,10 @@ module.exports = async (req, res) => {
         type,
         id,
         infoHash,
-        season: Number.isNaN(season) ? undefined : season,
-        episode: Number.isNaN(episode) ? undefined : episode,
+        season,
+        episode,
         filename,
-        fileIndex: Number.isNaN(fileIndex) ? undefined : fileIndex
+        fileIndex
       });
 
       if (!directUrl) {
@@ -309,62 +308,12 @@ module.exports = async (req, res) => {
         return;
       }
 
-      if (
-        typeof torrserverUser === 'string' &&
-        torrserverUser &&
-        typeof torrserverPass === 'string'
-      ) {
-        const controller = new AbortController();
-        const abort = () => controller.abort();
-        res.once('close', abort);
-
-        try {
-          const upstream = await axios.request({
-            url: directUrl,
-            method: req.method === 'HEAD' ? 'HEAD' : 'GET',
-            responseType: 'stream',
-            signal: controller.signal,
-            decompress: false,
-            validateStatus: () => true,
-            headers: {
-              Authorization:
-                'Basic ' +
-                Buffer.from(`${torrserverUser}:${torrserverPass}`, 'utf8').toString(
-                  'base64'
-                ),
-              ...(req.headers.range ? { Range: req.headers.range } : {}),
-              ...(req.headers['if-range']
-                ? { 'If-Range': req.headers['if-range'] }
-                : {})
-            }
-          });
-
-          res.statusCode = upstream.status;
-          for (const header of [
-            'content-type',
-            'content-length',
-            'content-range',
-            'accept-ranges',
-            'content-encoding',
-            'etag',
-            'last-modified'
-          ]) {
-            if (upstream.headers[header] !== undefined) {
-              res.setHeader(header, upstream.headers[header]);
-            }
-          }
-          await pipeline(upstream.data, res);
-        } finally {
-          res.off('close', abort);
-        }
-        return;
-      }
-
       log('HTTP /play redirect', {
         type,
         id,
-        infoHash,
-        location: directUrl
+        season,
+        episode,
+        fileIndex
       });
 
       res.statusCode = 302;
