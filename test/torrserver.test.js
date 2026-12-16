@@ -1,0 +1,291 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  createTorrServerResolver,
+  selectFileId
+} = require('../src/services/torrserver');
+const { jsonResponse, silentLogger } = require('./helpers');
+
+const FILES = [
+  { id: 1, path: 'TorrentGalaxy.txt', length: 715 },
+  {
+    id: 2,
+    path: 'Harry.Potter.und.der.Halbblutprinz.2009.2160p.HDR.mkv',
+    length: 20322179062
+  },
+  { id: 3, path: 'Subs/German.srt', length: 90000 }
+];
+
+test('selectFileId prefers exact video basename matches and ignores non-video matches', () => {
+  assert.equal(
+    selectFileId(
+      FILES,
+      'Harry.Potter.und.der.Halbblutprinz.2009.2160p.HDR.mkv'
+    ),
+    2
+  );
+  assert.equal(
+    selectFileId(FILES, 'harry.potter.und.der.halbblutprinz.2009.2160p.hdr.MKV'),
+    2
+  );
+  assert.equal(selectFileId(FILES, 'TorrentGalaxy.txt'), 2);
+  assert.equal(selectFileId(FILES, 'German.srt'), 2);
+});
+
+test('selectFileId supports filename suffix matches and folder paths', () => {
+  const files = [
+    { id: 1, path: 'Release/readme.nfo', length: 1000 },
+    { id: 2, path: 'Release/Movie.2024.1080p.mkv', length: 5000 },
+    { id: 3, path: 'Release/Movie.2024.2160p.mkv', length: 9000 }
+  ];
+
+  assert.equal(selectFileId(files, 'Movie.2024.1080p.mkv'), 2);
+  assert.equal(selectFileId(files, '2024.1080p.mkv'), 2);
+  assert.equal(selectFileId(files, 'missing.mkv'), 3);
+});
+
+test('selectFileId falls back to the largest video then largest usable file', () => {
+  assert.equal(selectFileId(FILES, ''), 2);
+  assert.equal(selectFileId(FILES, 'different.mkv'), 2);
+
+  const noVideos = [
+    { id: 1, path: 'small.bin', length: 10 },
+    { id: 2, path: 'large.bin', length: 200 },
+    { id: 0, path: 'invalid.mkv', length: 999999 },
+    { id: 'nope', path: 'invalid2.mkv', length: 999999 }
+  ];
+  assert.equal(selectFileId(noVideos, ''), 2);
+});
+
+test('selectFileId handles empty or invalid input', () => {
+  assert.equal(selectFileId(null, 'x'), null);
+  assert.equal(selectFileId([], 'x'), null);
+  assert.equal(selectFileId([{ id: 0, path: 'x.mkv', length: 1 }], 'x.mkv'), null);
+});
+
+function makeResolver(fetchImpl, overrides = {}) {
+  return createTorrServerResolver({
+    internalUrl: overrides.internalUrl || 'http://127.0.0.1:8090',
+    requestTimeoutMs: overrides.requestTimeoutMs ?? 500,
+    pollIntervalMs: overrides.pollIntervalMs ?? 10,
+    resolveTimeoutMs: overrides.resolveTimeoutMs ?? 50,
+    fetchImpl,
+    logger: overrides.logger || silentLogger(),
+    now: overrides.now,
+    sleep: overrides.sleep
+  });
+}
+
+test('resolveFileId uses metadata already loaded in TorrServer', async () => {
+  const calls = [];
+  const resolver = makeResolver(async (url, init) => {
+    calls.push({ url, body: JSON.parse(init.body) });
+    return jsonResponse({ file_stats: FILES });
+  });
+
+  const id = await resolver.resolveFileId(
+    'd2f01619075ae960729b61c0445c97f62630fcd4',
+    'Harry.Potter.und.der.Halbblutprinz.2009.2160p.HDR.mkv'
+  );
+
+  assert.equal(id, 2);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'http://127.0.0.1:8090/torrents');
+  assert.deepEqual(calls[0].body, {
+    action: 'get',
+    hash: 'd2f01619075ae960729b61c0445c97f62630fcd4'
+  });
+});
+
+test('resolveFileId adds a missing torrent and polls until metadata appears', async () => {
+  let time = 0;
+  const actions = [];
+  let getCount = 0;
+
+  const resolver = makeResolver(
+    async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      actions.push(payload.action);
+      if (payload.action === 'add') {
+        return jsonResponse({ status: 'ok' });
+      }
+      getCount += 1;
+      if (getCount < 3) {
+        return jsonResponse({ file_stats: [] });
+      }
+      return jsonResponse({ file_stats: FILES });
+    },
+    {
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      }
+    }
+  );
+
+  const id = await resolver.resolveFileId('a'.repeat(40), 'missing.mkv');
+
+  assert.equal(id, 2);
+  assert.deepEqual(actions, ['get', 'add', 'get', 'get']);
+});
+
+test('resolveFileId tolerates empty/plain-text 2xx responses from TorrServer', async () => {
+  const actions = [];
+  let getCount = 0;
+
+  const resolver = makeResolver(async (_url, init) => {
+    const payload = JSON.parse(init.body);
+    actions.push(payload.action);
+    if (payload.action === 'get') {
+      getCount += 1;
+      if (getCount === 1) return jsonResponse('', { status: 204 });
+      return jsonResponse({ file_stats: FILES });
+    }
+    // A plain-text 200 from action:add is intentionally ignored.
+    return jsonResponse('OK', { status: 200 });
+  });
+
+  const id = await resolver.resolveFileId('a'.repeat(40), 'missing.mkv');
+
+  assert.equal(id, 2);
+  assert.deepEqual(actions, ['get', 'add', 'get']);
+});
+
+test('resolveFileId returns null when metadata never becomes ready', async () => {
+  let time = 0;
+  const actions = [];
+
+  const resolver = makeResolver(
+    async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      actions.push(payload.action);
+      return jsonResponse({ file_stats: [] });
+    },
+    {
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      }
+    }
+  );
+
+  const id = await resolver.resolveFileId('a'.repeat(40), 'missing.mkv');
+
+  assert.equal(id, null);
+  assert.deepEqual(actions, ['get', 'add', 'get', 'get', 'get', 'get']);
+});
+
+test('resolveFileId treats 400/404 metadata lookups as missing and adds the torrent', async () => {
+  const actions = [];
+  const resolver = makeResolver(async (_url, init) => {
+    const payload = JSON.parse(init.body);
+    actions.push(payload.action);
+    if (payload.action === 'get' && actions.length === 1) {
+      return jsonResponse({ error: 'not found' }, { status: 404 });
+    }
+    if (payload.action === 'add') {
+      return jsonResponse({ status: 'ok' });
+    }
+    return jsonResponse({ file_stats: FILES });
+  });
+
+  const id = await resolver.resolveFileId('a'.repeat(40), '');
+  assert.equal(id, 2);
+  assert.deepEqual(actions, ['get', 'add', 'get']);
+});
+
+test('resolveFileId fails fast on server/auth HTTP errors instead of polling', async () => {
+  for (const status of [401, 429, 500]) {
+    const actions = [];
+    const resolver = makeResolver(async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      actions.push(payload.action);
+      return jsonResponse({ error: 'failed' }, { status });
+    });
+
+    await assert.rejects(
+      () => resolver.resolveFileId('a'.repeat(40), ''),
+      new RegExp(`Upstream HTTP ${status}`)
+    );
+    assert.deepEqual(actions, ['get']);
+  }
+
+  const actions = [];
+  const addFails = makeResolver(async (_url, init) => {
+    const payload = JSON.parse(init.body);
+    actions.push(payload.action);
+    if (payload.action === 'get') {
+      return jsonResponse({ error: 'missing' }, { status: 404 });
+    }
+    return jsonResponse({ error: 'bad request' }, { status: 400 });
+  });
+
+  await assert.rejects(
+    () => addFails.resolveFileId('a'.repeat(40), ''),
+    /Upstream HTTP 400/
+  );
+  assert.deepEqual(actions, ['get', 'add']);
+});
+
+test('resolveFileId stops at the wall-clock deadline even with slow responses', async () => {
+  let time = 0;
+  const actions = [];
+  const resolver = makeResolver(
+    async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      actions.push(payload.action);
+      if (payload.action === 'get') {
+        time += 30;
+        return jsonResponse({ file_stats: [] });
+      }
+      time += 30;
+      return jsonResponse('', { status: 204 });
+    },
+    {
+      resolveTimeoutMs: 50,
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      }
+    }
+  );
+
+  const id = await resolver.resolveFileId('a'.repeat(40), 'missing.mkv');
+
+  assert.equal(id, null);
+  assert.deepEqual(actions, ['get', 'add']);
+});
+
+test('resolveFileId coalesces concurrent lookups for the same torrent and filename', async () => {
+  let calls = 0;
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const resolver = makeResolver(async () => {
+    calls += 1;
+    await gate;
+    return jsonResponse({ file_stats: FILES });
+  });
+
+  const p1 = resolver.resolveFileId('a'.repeat(40), 'missing.mkv');
+  const p2 = resolver.resolveFileId('a'.repeat(40), 'missing.mkv');
+  await Promise.resolve();
+  assert.equal(calls, 1);
+  release();
+
+  assert.deepEqual(await Promise.all([p1, p2]), [2, 2]);
+});
+
+test('resolveFileId propagates network failures for caller fallback', async () => {
+  const resolver = makeResolver(async () => {
+    throw new TypeError('fetch failed');
+  });
+
+  await assert.rejects(
+    () => resolver.resolveFileId('a'.repeat(40), ''),
+    /Request failed: fetch failed/
+  );
+});

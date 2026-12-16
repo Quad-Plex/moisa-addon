@@ -1,0 +1,393 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const pkg = require('../package.json');
+const {
+  MANIFEST,
+  buildPlayProxyUrl,
+  buildStremioStreams,
+  createAddon,
+  parseSeriesInfo
+} = require('../src/addon');
+const { silentLogger } = require('./helpers');
+
+const HASH = 'd2f01619075ae960729b61c0445c97f62630fcd4';
+
+function baseConfig(overrides = {}) {
+  return {
+    torrentioBase: 'https://torrentio.strem.fun',
+    torrentioPathPrefix: '',
+    torrentioTimeoutMs: 1000,
+    torrentioCacheTtlMs: 0,
+    torrentioCacheMaxEntries: 10,
+    torrentioCacheMaxBytes: 33554432,
+    torrServerUrl: 'http://127.0.0.1:8090',
+    torrServerInternalUrl: 'http://127.0.0.1:8090',
+    torrServerRequestTimeoutMs: 1000,
+    torrServerPollIntervalMs: 10,
+    torrServerResolveTimeoutMs: 50,
+    selfBaseUrl: undefined,
+    maxStreams: 25,
+    logLevel: 'silent',
+    ...overrides
+  };
+}
+
+test('manifest matches package version and exposes the logo', () => {
+  assert.equal(MANIFEST.version, pkg.version);
+  const addon = createAddon({
+    config: baseConfig(),
+    torrentio: { getStreams: async () => [] },
+    torrServer: { resolveFileId: async () => null },
+    logger: silentLogger()
+  });
+  const manifest = addon.getManifest('http://192.168.2.206:8093/');
+  assert.equal(manifest.id, 'org.stremio.moisa.addon');
+  assert.equal(manifest.version, pkg.version);
+  assert.deepEqual(manifest.resources, ['stream']);
+  assert.deepEqual(manifest.types, ['movie', 'series']);
+  assert.equal(
+    manifest.logo,
+    'http://192.168.2.206:8093/assets/moisa-addon-icon-256.png'
+  );
+});
+
+test('manifest logo honors SELF_BASE_URL over the request base', () => {
+  const addon = createAddon({
+    config: baseConfig({ selfBaseUrl: 'https://public.example/moisa' }),
+    torrentio: { getStreams: async () => [] },
+    torrServer: { resolveFileId: async () => null },
+    logger: silentLogger()
+  });
+  assert.equal(
+    addon.getManifest('http://127.0.0.1:8094/').logo,
+    'https://public.example/moisa/assets/moisa-addon-icon-256.png'
+  );
+});
+
+test('parseSeriesInfo reads season/episode from series ids and extra', () => {
+  assert.deepEqual(parseSeriesInfo('series', 'tt123:2:5', {}), {
+    season: 2,
+    episode: 5
+  });
+  assert.deepEqual(
+    parseSeriesInfo('series', 'tt123', { season: '1', episode: '3' }),
+    { season: 1, episode: 3 }
+  );
+  assert.deepEqual(parseSeriesInfo('movie', 'tt123', { season: '1' }), {
+    season: undefined,
+    episode: undefined
+  });
+  assert.deepEqual(parseSeriesInfo('series', 'tt123', { season: 'x' }), {
+    season: undefined,
+    episode: undefined
+  });
+  assert.deepEqual(parseSeriesInfo('series', 'tt123:1:999999', {}), {
+    season: 1,
+    episode: undefined
+  });
+});
+
+test('buildPlayProxyUrl encodes params and validates hashes', () => {
+  const url = buildPlayProxyUrl({
+    selfBase: 'http://192.168.2.206:8093/',
+    infoHash: HASH,
+    type: 'movie',
+    id: 'tt123',
+    filename: 'My Movie (2024).mkv',
+    fileIndex: 0
+  });
+  assert.ok(url);
+  const parsed = new URL(url);
+  assert.equal(parsed.origin + parsed.pathname, 'http://192.168.2.206:8093/play');
+  assert.equal(parsed.searchParams.get('infoHash'), HASH);
+  assert.equal(parsed.searchParams.get('type'), 'movie');
+  assert.equal(parsed.searchParams.get('id'), 'tt123');
+  assert.equal(parsed.searchParams.get('filename'), 'My Movie (2024).mkv');
+  assert.equal(parsed.searchParams.get('fileIndex'), '0');
+
+  assert.equal(
+    buildPlayProxyUrl({ selfBase: 'http://x', infoHash: 'bad', type: 'movie', id: 'tt1' }),
+    null
+  );
+  assert.equal(
+    buildPlayProxyUrl({ selfBase: '', infoHash: HASH, type: 'movie', id: 'tt1' }),
+    null
+  );
+});
+
+test('buildStremioStreams filters invalid candidates and respects maxStreams', () => {
+  const logger = silentLogger();
+  const streams = buildStremioStreams({
+    candidates: [
+      { infoHash: 'bad', name: 'bad' },
+      { infoHash: HASH.toUpperCase(), name: 'Good', title: 'Good title', fileIdx: 1 },
+      { infoHash: 'b'.repeat(40), behaviorHints: { filename: 'Other.mkv' } },
+      { infoHash: 'c'.repeat(40), behaviorHints: { filename: 'Skipped.mkv' } }
+    ],
+    type: 'series',
+    id: 'tt123:1:2',
+    selfBase: 'http://addon.local/base',
+    season: 1,
+    episode: 2,
+    maxStreams: 2,
+    logger
+  });
+
+  assert.equal(streams.length, 2);
+  assert.equal(streams[0].name, 'Good');
+  assert.equal(streams[0].title, 'Good title');
+  const firstUrl = new URL(streams[0].url);
+  assert.equal(firstUrl.searchParams.get('infoHash'), HASH);
+  assert.equal(firstUrl.searchParams.get('season'), '1');
+  assert.equal(firstUrl.searchParams.get('episode'), '2');
+  assert.equal(firstUrl.searchParams.get('fileIndex'), '1');
+  assert.equal(streams[1].name, 'Moisa • Other.mkv');
+  assert.equal(streams[1].title, 'Other.mkv');
+});
+
+test('buildStremioStreams drops overly long filenames and huge file indices', () => {
+  const streams = buildStremioStreams({
+    candidates: [
+      {
+        infoHash: HASH,
+        fileIdx: 100001,
+        behaviorHints: { filename: 'x'.repeat(256) }
+      }
+    ],
+    type: 'movie',
+    id: 'tt1',
+    selfBase: 'http://addon.local',
+    maxStreams: 5,
+    logger: silentLogger()
+  });
+  assert.equal(streams.length, 1);
+  assert.equal(new URL(streams[0].url).searchParams.has('filename'), false);
+  assert.equal(new URL(streams[0].url).searchParams.has('fileIndex'), false);
+});
+
+test('handleStream uses request base and leaves room for SELF_BASE_URL and error handling', async () => {
+  let calls = 0;
+  const addon = createAddon({
+    config: baseConfig(),
+    torrentio: {
+      async getStreams({ type, id }) {
+        calls += 1;
+        assert.equal(type, 'movie');
+        assert.equal(id, 'tt0133093');
+        return [
+          {
+            infoHash: HASH,
+            name: 'Torrentio 1080p',
+            title: 'The Matrix',
+            fileIdx: 0,
+            behaviorHints: { filename: 'Matrix.mkv' }
+          }
+        ];
+      }
+    },
+    torrServer: { resolveFileId: async () => 1 },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt0133093',
+    extra: { _base: 'http://192.168.2.206:8093' }
+  });
+  assert.equal(calls, 1);
+  assert.equal(result.streams.length, 1);
+  assert.match(result.streams[0].url, /^http:\/\/192\.168\.2\.206:8093\/play\?/);
+
+  const invalid = await addon.handleStream({
+    type: 'channel',
+    id: 'x',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(invalid, { streams: [] });
+  assert.equal(calls, 1);
+
+  const selfBased = createAddon({
+    config: baseConfig({ selfBaseUrl: 'https://public.example/moisa' }),
+    torrentio: {
+      async getStreams() {
+        return [
+          {
+            infoHash: HASH,
+            name: 'T',
+            title: 'T',
+            fileIdx: 0
+          }
+        ];
+      }
+    },
+    torrServer: { resolveFileId: async () => 1 },
+    logger: silentLogger()
+  });
+  const selfResult = await selfBased.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://internal.example' }
+  });
+  assert.match(
+    selfResult.streams[0].url,
+    /^https:\/\/public\.example\/moisa\/play\?/
+  );
+
+  const failing = createAddon({
+    config: baseConfig(),
+    torrentio: {
+      async getStreams() {
+        throw new Error('torrentio down');
+      }
+    },
+    torrServer: { resolveFileId: async () => null },
+    logger: silentLogger()
+  });
+  assert.deepEqual(
+    await failing.handleStream({
+      type: 'movie',
+      id: 'tt1',
+      extra: { _base: 'http://host' }
+    }),
+    { streams: [] }
+  );
+});
+
+test('resolvePlayUrl uses the resolved TorrServer id and absolute URLs', async () => {
+  let requested;
+  const addon = createAddon({
+    config: baseConfig({ torrServerUrl: 'http://192.168.2.206:8093/ts/' }),
+    torrentio: { getStreams: async () => [] },
+    torrServer: {
+      async resolveFileId(infoHash, filename) {
+        requested = { infoHash, filename };
+        return 7;
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const url = await addon.resolvePlayUrl({
+    type: 'movie',
+    id: 'tt1',
+    infoHash: HASH,
+    filename: 'My Movie.mkv',
+    fileIndex: 2
+  });
+  assert.deepEqual(requested, { infoHash: HASH, filename: 'My Movie.mkv' });
+  assert.equal(
+    url,
+    `http://192.168.2.206:8093/ts/stream/My%20Movie.mkv?link=${HASH}&index=7&play`
+  );
+});
+
+test('resolvePlayUrl resolves root-relative TorrServer URLs against the request origin or SELF_BASE_URL', async () => {
+  const config = baseConfig({ torrServerUrl: '/ts' });
+  const fakeTorr = { resolveFileId: async () => 2 };
+
+  const requestAddon = createAddon({
+    config,
+    torrentio: { getStreams: async () => [] },
+    torrServer: fakeTorr,
+    logger: silentLogger()
+  });
+  const loopbackUrl = await requestAddon.resolvePlayUrl({
+    type: 'movie',
+    id: 'tt1',
+    infoHash: HASH,
+    filename: 'Matrix.1999.mkv',
+    requestBaseUrl: 'http://127.0.0.1:8094/'
+  });
+  assert.equal(
+    loopbackUrl,
+    `http://127.0.0.1:8094/ts/stream/Matrix.1999.mkv?link=${HASH}&index=2&play`
+  );
+
+  assert.equal(
+    await requestAddon.resolvePlayUrl({
+      type: 'movie',
+      id: 'tt1',
+      infoHash: HASH,
+      filename: 'Matrix.1999.mkv'
+    }),
+    null
+  );
+
+  const publicAddon = createAddon({
+    config: baseConfig({
+      torrServerUrl: '/ts',
+      selfBaseUrl: 'https://public.example/moisa'
+    }),
+    torrentio: { getStreams: async () => [] },
+    torrServer: fakeTorr,
+    logger: silentLogger()
+  });
+  assert.equal(
+    await publicAddon.resolvePlayUrl({
+      type: 'movie',
+      id: 'tt1',
+      infoHash: HASH,
+      filename: 'Matrix.1999.mkv',
+      requestBaseUrl: 'http://127.0.0.1:8094'
+    }),
+    `https://public.example/moisa/ts/stream/Matrix.1999.mkv?link=${HASH}&index=2&play`
+  );
+});
+
+test('resolvePlayUrl falls back safely when TorrServer lookup fails', async () => {
+  const fallbackAddon = createAddon({
+    config: baseConfig(),
+    torrentio: { getStreams: async () => [] },
+    torrServer: {
+      async resolveFileId() {
+        throw new Error('offline');
+      }
+    },
+    logger: silentLogger()
+  });
+  const fallbackUrl = await fallbackAddon.resolvePlayUrl({
+    type: 'movie',
+    id: 'tt1',
+    infoHash: HASH,
+    filename: '',
+    fileIndex: 3
+  });
+  assert.equal(
+    fallbackUrl,
+    `${baseConfig().torrServerUrl}/stream/video?link=${HASH}&index=4&play`
+  );
+
+  const noIndexUrl = await fallbackAddon.resolvePlayUrl({
+    type: 'movie',
+    id: 'tt1',
+    infoHash: HASH,
+    filename: 'Movie.mkv'
+  });
+  assert.equal(
+    noIndexUrl,
+    `${baseConfig().torrServerUrl}/stream/Movie.mkv?link=${HASH}&index=1&play`
+  );
+
+  const oversizedIndexUrl = await fallbackAddon.resolvePlayUrl({
+    type: 'movie',
+    id: 'tt1',
+    infoHash: HASH,
+    filename: 'Movie.mkv',
+    fileIndex: 100001
+  });
+  assert.equal(
+    oversizedIndexUrl,
+    `${baseConfig().torrServerUrl}/stream/Movie.mkv?link=${HASH}&index=1&play`
+  );
+
+  assert.equal(
+    await fallbackAddon.resolvePlayUrl({
+      type: 'movie',
+      id: 'tt1',
+      infoHash: 'invalid'
+    }),
+    null
+  );
+});

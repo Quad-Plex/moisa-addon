@@ -1,96 +1,38 @@
-const { addonBuilder } = require('stremio-addon-sdk');
-const axios = require('axios');
-const { log, logWarn, logError } = require('../utils/logger');
+'use strict';
 
-// ---------------------------------------------------------------------------
-// Configuration
-// ---------------------------------------------------------------------------
+const pkg = require('../../package.json');
+const {
+  validFilename,
+  validId,
+  validInfoHash,
+  validType
+} = require('../utils/validation');
 
-// Base URL of the Torrentio service.
-const TORRENTIO_BASE =
-  process.env.TORRENTIO_BASE || 'https://torrentio.strem.fun';
+const MAX_FILE_INDEX = 100000;
 
-// Path segment before `/stream/...` (quality filter etc.).
-const TORRENTIO_PATH_PREFIX =
-  process.env.TORRENTIO_PATH_PREFIX ||
-  'qualityfilter=threed,480p,scr,cam,unknown';
-
-// Base URL of the TorrServer instance.
-// Used as a fallback when no explicit `torrserver` is provided via query/config.
-const TORRSERVER_URL =
-  process.env.TORRSERVER_URL || 'http://127.0.0.1:8090';
-
-// Internal loopback URL of TorrServer inside the same VPN namespace. Moisa
-// uses it only to read the torrent's file list and map a Torrentio filename to
-// TorrServer's 1-based, path-sorted file index.
-const TORRSERVER_INTERNAL_URL =
-  process.env.TORRSERVER_INTERNAL_URL || 'http://127.0.0.1:8090';
-
-// Timeout for requests to Torrentio (in milliseconds).
-const TORRENTIO_TIMEOUT_MS =
-  Number(process.env.TORRENTIO_TIMEOUT_MS) || 25000;
-
-// ---------------------------------------------------------------------------
-// Addon manifest
-// ---------------------------------------------------------------------------
-
-const builder = new addonBuilder({
+const MANIFEST = Object.freeze({
   id: 'org.stremio.moisa.addon',
-  version: '1.2.0',
+  version: pkg.version,
   name: 'Moisa',
   description:
-    'Simple addon: fetches torrents from Torrentio and redirects playback to a local TorrServer instance.',
+    'Stremio addon that resolves Torrentio streams through TorrServer with filename-based file selection and caching.',
   resources: ['stream'],
   types: ['movie', 'series'],
   idPrefixes: ['tt'],
   catalogs: []
 });
 
-// ---------------------------------------------------------------------------
-// Torrentio integration
-// ---------------------------------------------------------------------------
-
-/**
- * Fetch stream candidates from Torrentio for a given item.
- *
- * The quality/path filter can be overridden per request via
- * `torrentioPathPrefix` so users can customize from the config page.
- */
-async function fetchTorrentioStreams({ type, id }) {
-  const prefix = TORRENTIO_PATH_PREFIX;
-  const url = `${TORRENTIO_BASE}/${prefix}/stream/${type}/${id}.json`;
-
-  log('fetchTorrentioStreams request', { type, id, url });
-
-  const { data } = await axios.get(url, {
-    timeout: TORRENTIO_TIMEOUT_MS
-  });
-
-  if (!data || !Array.isArray(data.streams)) {
-    logWarn('Torrentio responded without a streams array', {
-      type,
-      id
-    });
-    return [];
+function toNonNegativeInteger(value, max = MAX_FILE_INDEX) {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'string' && !/^\d+$/.test(value.trim())) {
+    return undefined;
   }
-
-  log('fetchTorrentioStreams response', {
-    type,
-    id,
-    count: data.streams.length
-  });
-
-  return data.streams;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= max
+    ? parsed
+    : undefined;
 }
 
-// ---------------------------------------------------------------------------
-// Play proxy helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Build a URL that points back to this addon, which will then resolve the
- * correct TorrServer file and redirect to it via `/play`.
- */
 function buildPlayProxyUrl({
   selfBase,
   infoHash,
@@ -101,11 +43,10 @@ function buildPlayProxyUrl({
   filename,
   fileIndex
 }) {
-  if (!selfBase || !infoHash) return null;
+  if (!selfBase || !validInfoHash(infoHash)) return null;
 
-  const base = selfBase.replace(/\/+$/, '');
+  const base = String(selfBase).replace(/\/+$/, '');
   const params = new URLSearchParams();
-
   params.set('infoHash', infoHash);
   params.set('type', type);
   params.set('id', id);
@@ -124,348 +65,240 @@ function buildPlayProxyUrl({
   return `${base}/play?${params.toString()}`;
 }
 
-/**
- * Build a single Stremio stream entry from a Torrentio candidate.
- * This does not talk to TorrServer yet – it only constructs a `/play` URL
- * that the HTTP handler will later translate to a direct TorrServer URL.
- */
-async function buildStremioStreamFromCandidate({
-  candidate,
-  index,
+function parseSeriesInfo(type, id, extra) {
+  let season;
+  let episode;
+
+  if (type === 'series') {
+    const idParts = String(id).split(':');
+    if (idParts.length >= 3) {
+      season = toNonNegativeInteger(idParts[idParts.length - 2]);
+      episode = toNonNegativeInteger(idParts[idParts.length - 1]);
+    }
+
+    if (extra) {
+      if (season === undefined) season = toNonNegativeInteger(extra.season);
+      if (episode === undefined) episode = toNonNegativeInteger(extra.episode);
+    }
+  }
+
+  return { season, episode };
+}
+
+function buildStremioStreams({
+  candidates,
   type,
   id,
-  torrServerBase,
   selfBase,
   season,
-  episode
+  episode,
+  maxStreams,
+  logger
 }) {
-  if (!candidate.infoHash) {
-    logWarn('Skipping candidate without infoHash', { type, id, index });
-    return null;
-  }
+  const streams = [];
 
-  if (!selfBase) {
-    logWarn('No addon base URL available; cannot build play proxy URL', {
+  for (const [index, candidate] of candidates.entries()) {
+    if (streams.length >= maxStreams) break;
+    if (!candidate || typeof candidate !== 'object') continue;
+
+    const infoHash =
+      typeof candidate.infoHash === 'string'
+        ? candidate.infoHash.trim().toLowerCase()
+        : '';
+    if (!validInfoHash(infoHash)) {
+      logger?.warn?.('Skipping candidate with invalid or missing infoHash', {
+        type,
+        id,
+        index
+      });
+      continue;
+    }
+
+    const rawFilename =
+      candidate.behaviorHints &&
+      typeof candidate.behaviorHints.filename === 'string'
+        ? candidate.behaviorHints.filename
+        : '';
+    const filename =
+      rawFilename && validFilename(rawFilename) ? rawFilename : '';
+
+    const title =
+      candidate.title || filename || candidate.name || 'Moisa stream';
+    const name =
+      candidate.name || (filename ? `Moisa • ${filename}` : 'Moisa');
+
+    const streamUrl = buildPlayProxyUrl({
+      selfBase,
+      infoHash,
       type,
       id,
-      index
+      season,
+      episode,
+      filename,
+      fileIndex: toNonNegativeInteger(candidate.fileIdx)
     });
-    return null;
+
+    if (!streamUrl) {
+      logger?.warn?.('Failed to build play proxy URL for candidate', {
+        type,
+        id,
+        index
+      });
+      continue;
+    }
+
+    streams.push({ name, title, url: streamUrl });
   }
 
-  const filename =
-    (candidate.behaviorHints && candidate.behaviorHints.filename) || '';
+  return streams;
+}
 
-  // Torrentio usually provides fileIdx which matches the internal index of
-  // the file within the torrent. Validate it strictly; only non-negative
-  // integers are meaningful file indices.
-  const rawFileIndex = candidate.fileIdx;
-  const fileIndex =
-    rawFileIndex !== undefined &&
-    rawFileIndex !== null &&
-    rawFileIndex !== '' &&
-    Number.isInteger(Number(rawFileIndex)) &&
-    Number(rawFileIndex) >= 0
-      ? Number(rawFileIndex)
-      : undefined;
+function createAddon({ config, torrentio, torrServer, logger }) {
+  function getManifest(baseUrl) {
+    const base = String(config.selfBaseUrl || baseUrl || '').replace(/\/+$/, '');
+    return {
+      ...MANIFEST,
+      logo: `${base}/assets/moisa-addon-icon-256.png`
+    };
+  }
 
-  const title = candidate.title || filename || candidate.name || 'Moisa stream';
+  async function handleStream({ type, id, extra }) {
+    try {
+      if (!validType(type) || !validId(id)) {
+        logger?.warn?.('Stream handler called with invalid type or id', {
+          type,
+          id
+        });
+        return { streams: [] };
+      }
 
-  const name = candidate.name || (filename ? `Moisa • ${filename}` : 'Moisa');
+      const selfBase =
+        config.selfBaseUrl || (extra && extra._base) || null;
+      if (!selfBase) {
+        logger?.warn?.('No addon base URL available; cannot build /play URLs', {
+          type,
+          id
+        });
+        return { streams: [] };
+      }
 
-  const streamUrl = buildPlayProxyUrl({
-    selfBase,
-    infoHash: candidate.infoHash,
+      const candidates = await torrentio.getStreams({ type, id });
+      if (!candidates.length) {
+        logger?.warn?.('No streams returned from Torrentio', { type, id });
+        return { streams: [] };
+      }
+
+      const { season, episode } = parseSeriesInfo(type, id, extra);
+      const streams = buildStremioStreams({
+        candidates,
+        type,
+        id,
+        selfBase,
+        season,
+        episode,
+        maxStreams: config.maxStreams,
+        logger
+      });
+
+      if (!streams.length) {
+        logger?.warn?.('No valid candidates after building proxy URLs', {
+          type,
+          id
+        });
+      }
+
+      return { streams };
+    } catch (err) {
+      logger?.error?.('Stream handler error', {
+        message: err?.message || String(err),
+        stack: err?.stack
+      });
+      return { streams: [] };
+    }
+  }
+
+  async function resolvePlayUrl({
     type,
     id,
+    infoHash,
     season,
     episode,
     filename,
-    fileIndex
-  });
+    fileIndex,
+    requestBaseUrl
+  }) {
+    if (!validInfoHash(infoHash)) return null;
 
-  if (!streamUrl) {
-    logWarn('Failed to build play proxy URL for candidate', {
+    const configuredBase = config.torrServerUrl;
+    let torrServerBase;
+    if (configuredBase.startsWith('/')) {
+      const origin = config.selfBaseUrl || requestBaseUrl;
+      if (!origin) {
+        logger?.warn?.('No base URL available for relative TorrServer URL', {
+          type,
+          id
+        });
+        return null;
+      }
+      const originBase = String(origin).replace(/\/+$/, '');
+      torrServerBase =
+        configuredBase === '/' ? originBase : `${originBase}${configuredBase}`;
+    } else {
+      torrServerBase = configuredBase.replace(/\/+$/, '');
+    }
+
+    // Normalize to the 1-based, path-sorted id TorrServer expects. Torrentio's
+    // fileIdx is 0-based in the scraper's file order and is only a fallback.
+    let index = null;
+    try {
+      index = await torrServer.resolveFileId(infoHash, filename);
+    } catch (err) {
+      logger?.warn?.('TorrServer file id lookup failed', {
+        type,
+        id,
+        message: err?.message || String(err)
+      });
+    }
+
+    if (index === null) {
+      const requested = toNonNegativeInteger(fileIndex);
+      index = requested !== undefined ? requested + 1 : 1;
+      logger?.warn?.('resolvePlayUrl fallback file index', {
+        type,
+        id,
+        requestedFileIndex: fileIndex,
+        resolvedIndex: index
+      });
+    }
+
+    const safeName = encodeURIComponent(filename || 'video');
+    const directUrl =
+      `${torrServerBase}/stream/${safeName}` +
+      `?link=${encodeURIComponent(infoHash)}&index=${index}&play`;
+
+    logger?.info?.('resolvePlayUrl', {
       type,
       id,
-      index
-    });
-    return null;
-  }
-
-  return {
-    name,
-    title,
-    url: streamUrl
-  };
-}
-
-function selectFileId(files, filename) {
-  if (!Array.isArray(files) || files.length === 0) return null;
-  const usable = files.filter(
-    (file) =>
-      file &&
-      Number.isInteger(Number(file.id)) &&
-      Number(file.id) > 0
-  );
-  if (usable.length === 0) return null;
-
-  if (filename) {
-    const wanted = String(filename)
-      .split(/[\\/]/)
-      .pop()
-      .trim()
-      .toLowerCase();
-    if (wanted) {
-      const exact = usable.find(
-        (file) =>
-          String(file.path || '')
-            .split('/')
-            .pop()
-            .trim()
-            .toLowerCase() === wanted
-      );
-      if (exact) return Number(exact.id);
-      const video = usable.find(
-        (file) =>
-          /\.(mkv|mp4|avi|mov|webm|m4v|ts)$/i.test(String(file.path || '')) &&
-          String(file.path || '')
-            .toLowerCase()
-            .endsWith(wanted)
-      );
-      if (video) return Number(video.id);
-    }
-  }
-
-  const videos = usable.filter((file) =>
-    /\.(mkv|mp4|avi|mov|webm|m4v|ts)$/i.test(String(file.path || ''))
-  );
-  const pool = videos.length > 0 ? videos : usable;
-  const largest = pool.reduce((best, file) =>
-    Number(file.length || 0) > Number(best.length || 0) ? file : best
-  );
-  return largest ? Number(largest.id) : null;
-}
-
-async function torrServerPost(path, payload, timeout = 3000) {
-  const response = await axios.post(
-    `${TORRSERVER_INTERNAL_URL}${path}`,
-    payload,
-    {
-      timeout,
-      validateStatus: () => true,
-      maxContentLength: 4 * 1024 * 1024
-    }
-  );
-  if (response.status !== 200 || !response.data) return null;
-  return response.data;
-}
-
-/**
- * Resolve the exact TorrServer file id for a torrent.
- *
- * Torrentio's `fileIdx` is 0-based in the scraper's torrent file order, while
- * TorrServer exposes 1-based ids sorted by path. The orders differ for
- * multi-file torrents (e.g. text/readme files first in one and last in the
- * other), so selecting by filename (Torrentio's behaviorHints.filename) is the
- * only reliable mapping. Falls back to the largest video file if no filename
- * matched.
- */
-async function resolveTorrServerFileId(infoHash, filename) {
-  const getFiles = async () => {
-    const status = await torrServerPost('/torrents', {
-      action: 'get',
-      hash: infoHash
-    });
-    if (
-      status &&
-      Array.isArray(status.file_stats) &&
-      status.file_stats.length > 0
-    ) {
-      const id = selectFileId(status.file_stats, filename);
-      if (id) return id;
-    }
-    return null;
-  };
-
-  let id = await getFiles();
-  if (id) return id;
-
-  await torrServerPost('/torrents', { action: 'add', link: infoHash });
-  const deadline = Date.now() + 8000;
-  while (Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 350));
-    id = await getFiles();
-    if (id) return id;
-  }
-  return null;
-}
-
-/**
- * Resolve a single play request into a direct TorrServer URL.
- * Called only when the user actually starts playback.
- */
-async function resolvePlayUrl({
-  torrServerBase,
-  type,
-  id,
-  infoHash,
-  season,
-  episode,
-  filename,
-  fileIndex
-}) {
-  if (!torrServerBase || !infoHash) {
-    return null;
-  }
-
-  const base = torrServerBase.replace(/\/+$/, '');
-  const safeName = encodeURIComponent(
-    (filename && String(filename)) || 'video'
-  );
-
-  let index = null;
-  try {
-    index = await resolveTorrServerFileId(infoHash, filename);
-  } catch {
-    index = null;
-  }
-
-  if (index === null) {
-    const validFileIndex =
-      fileIndex !== undefined &&
-      fileIndex !== null &&
-      Number.isInteger(Number(fileIndex)) &&
-      Number(fileIndex) >= 0;
-    index = validFileIndex ? Number(fileIndex) + 1 : 1;
-    logWarn('resolvePlayUrl fallback file index', {
-      type,
-      id,
+      season,
+      episode,
       requestedFileIndex: fileIndex,
       resolvedIndex: index
     });
+
+    return directUrl;
   }
 
-  const directUrl = `${base}/stream/${safeName}?link=${encodeURIComponent(
-    infoHash
-  )}&index=${index}&play`;
-
-  log('resolvePlayUrl', {
-    type,
-    id,
-    season,
-    episode,
-    requestedFileIndex: fileIndex,
-    resolvedIndex: index
-  });
-
-  return directUrl;
+  return {
+    getManifest,
+    handleStream,
+    resolvePlayUrl
+  };
 }
 
-// ---------------------------------------------------------------------------
-// Stremio stream handler
-// ---------------------------------------------------------------------------
-
-builder.defineStreamHandler(async ({ type, id, extra }) => {
-  try {
-    // Use the trusted environment URL; never allow request parameters to
-    // choose an arbitrary TorrServer/upstream target.
-    const torrServerBase = TORRSERVER_URL || null;
-
-    if (!torrServerBase) {
-      logWarn('No TorrServer base URL configured', { type, id });
-      return { streams: [] };
-    }
-
-    // Determine the base URL of this addon (used for proxy /play URLs).
-    // Prefer an explicit environment override (e.g. SELF_BASE_URL=https://moisa.fun/api/moisa)
-    // and only fall back to the value forwarded from the HTTP layer.
-    const selfBase =
-      process.env.SELF_BASE_URL || (extra && extra._base) || null;
-
-    log('Resolved bases for stream handler', {
-      type,
-      id,
-      torrServerBase,
-      selfBase
-    });
-
-    // 1. Ask Torrentio for available torrents. Allow override of the
-    //    quality/path prefix via extra.torrentioPathPrefix (from config).
-    const streams = await fetchTorrentioStreams({
-      type,
-      id
-    });
-
-    if (!streams.length) {
-      logWarn('No streams returned from Torrentio', { type, id });
-      return { streams: [] };
-    }
-
-    // 2. Extract season/episode info for series (from id and/or extra).
-    let season;
-    let episode;
-
-    if (type === 'series') {
-      const idParts = String(id).split(':');
-      if (idParts.length >= 3) {
-        const maybeSeason = parseInt(idParts[idParts.length - 2], 10);
-        const maybeEpisode = parseInt(idParts[idParts.length - 1], 10);
-        if (!Number.isNaN(maybeSeason)) season = maybeSeason;
-        if (!Number.isNaN(maybeEpisode)) episode = maybeEpisode;
-      }
-
-      if (extra) {
-        if (season === undefined && extra.season) {
-          const s = parseInt(extra.season, 10);
-          if (!Number.isNaN(s)) season = s;
-        }
-        if (episode === undefined && extra.episode) {
-          const e = parseInt(extra.episode, 10);
-          if (!Number.isNaN(e)) episode = e;
-        }
-      }
-    }
-
-    // 3. Build multiple stream options, one per Torrentio candidate.
-    const stremioStreams = (
-      await Promise.all(
-        streams
-          // Limit to a reasonable number to avoid cluttering the UI.
-          .slice(0, 25)
-          .map((candidate, index) =>
-            buildStremioStreamFromCandidate({
-              candidate,
-              index,
-              type,
-              id,
-              torrServerBase,
-              selfBase,
-              season,
-              episode
-            })
-          )
-      )
-    ).filter(Boolean);
-
-    if (!stremioStreams.length) {
-      logWarn('No valid candidates after building proxy URLs', { type, id });
-      return { streams: [] };
-    }
-
-    return { streams: stremioStreams };
-  } catch (err) {
-    logError('Stream handler error', {
-      message: err.message || String(err),
-      stack: err.stack
-    });
-    return { streams: [] };
-  }
-});
-
-const addonInterface = builder.getInterface();
-
-// Expose a helper for the HTTP layer to resolve /play requests.
-addonInterface.resolvePlayUrl = resolvePlayUrl;
-
-module.exports = addonInterface;
+module.exports = {
+  MANIFEST,
+  buildPlayProxyUrl,
+  buildStremioStreams,
+  createAddon,
+  parseSeriesInfo
+};

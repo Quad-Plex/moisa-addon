@@ -2,84 +2,225 @@
   <img src="assets/moisa-addon-icon-180.png" alt="Moisa addon logo" width="180" />
 </p>
 
-## Moisa – Stremio addon
+## Moisa – Stremio addon for TorrServer
 
-Moisa is a Stremio addon that proxies torrent streams from Torrentio to a
-TorrServer instance you control (on your LAN or anywhere else), so playback
-runs through your own infrastructure instead of Stremio’s built-in engine.
-The only requirement is a reachable TorrServer, which provides a more reliable
-torrent client, smoother 4K playback, and greater control over buffering,
-storage, and other settings.
+Moisa is a small self-hosted Stremio addon that takes torrent stream
+candidates from Torrentio and points playback at a TorrServer instance you
+control. Playback uses your own TorrServer for buffering, metadata, and 4K
+streaming.
+
+This is the `Quad-Plex/moisa-addon` fork of
+[peronecode/moisa-addon](https://github.com/peronecode/moisa-addon).
+
+### Changes from upstream
+
+- **Environment-only configuration.** Legacy `?config=` manifest payloads and
+  per-request overrides are ignored. Configure the addon through environment
+  variables or your service unit.
+- **Zero runtime dependencies.** Native `fetch` replaces `axios` and
+  `stremio-addon-sdk`; the addon requires Node 20+ and has a tiny Docker image.
+- **Self-hosted only.** Cloud/serverless deployment files are not included.
+- **TorrServer authentication is not implemented.** Use an unauthenticated
+  TorrServer on an isolated/private network, or place an authenticated reverse
+  proxy or tunnel in front of it. Do not expose TorrServer directly to the
+  Internet.
+- **Filename-based file resolution** for Torrentio's 0-based `fileIdx` vs
+  TorrServer's 1-based, path-sorted file IDs, plus a bounded Torrentio cache
+  with request coalescing.
+
+### Features
+
+- Fetches Torrentio stream candidates and returns Stremio `/play` proxy URLs.
+- Resolves the exact video file in TorrServer via its `file_stats` metadata,
+  avoiding subtitle/readme mix-ups in multi-file torrents.
+- Caches valid Torrentio responses in memory for 5 minutes by default, bounded
+  by entry count (200), byte budget (32 MiB), and concurrent upstream requests
+  (32 per process). Concurrent requests for the same title are coalesced.
+- Environment-only configuration: request parameters cannot override the
+  TorrServer URL, Torrentio path prefix, or any other setting.
+- Validates all inputs, enforces byte limits while reading responses, applies
+  HTTP timeouts, streams static assets instead of buffering them, and serves
+  assets only from the bundled `assets/` directory.
+- Supports absolute `TORRSERVER_URL` values or root-relative paths such as
+  `/ts`, which are resolved against the incoming request origin. This lets the
+  same deployment serve a TV on the LAN and a desktop client through a
+  loopback/reverse proxy without mixed-content or host-mismatch redirects.
+
+### Requirements
+
+- Node.js **20 or newer** (current host compatibility; Node 22/24 LTS
+  recommended) or Docker
+- A reachable TorrServer instance
+- Outbound HTTPS access to Torrentio from the Moisa host (direct egress; Node's
+  built-in `fetch` does not honor `HTTP_PROXY`/`HTTPS_PROXY`)
 
 ### Configuration
 
-Configuration is environment-only; request query parameters cannot override
-TorrServer URLs or credentials.
+Moisa is configured with environment variables. It does **not** load `.env`
+files automatically; use your shell, systemd unit, container runtime, or
+`docker compose` to pass them. See [`.env.example`](.env.example).
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `PORT` | `8080` | HTTP listen port |
 | `HOST` | `0.0.0.0` | HTTP listen address |
-| `TORRENTIO_BASE` | `https://torrentio.strem.fun` | Torrentio service base URL |
-| `TORRENTIO_PATH_PREFIX` | `qualityfilter=threed,480p,scr,cam,unknown` | Torrentio path/filter prefix |
-| `TORRENTIO_TIMEOUT_MS` | `25000` | Torrentio request timeout (ms) |
-| `TORRSERVER_URL` | `http://127.0.0.1:8090` | TorrServer URL exposed to Stremio in `/play` redirects |
-| `TORRSERVER_INTERNAL_URL` | `http://127.0.0.1:8090` | Internal TorrServer API URL for resolving the exact file id by filename |
-| `SELF_BASE_URL` | request host | Base URL used when building `/play` links |
+| `PORT` | `8080` | HTTP listen port (`1-65535`) |
+| `TORRENTIO_BASE` | `https://torrentio.strem.fun` | Torrentio service base URL (http/https) |
+| `TORRENTIO_PATH_PREFIX` | `qualityfilter=threed,480p,scr,cam,unknown` | Torrentio path/filter prefix; empty string disables it |
+| `TORRENTIO_TIMEOUT_MS` | `25000` | Torrentio request timeout (`100-120000`) |
+| `TORRENTIO_CACHE_TTL_MS` | `300000` | Torrentio result cache TTL in ms; `0` disables caching (`0-3600000`) |
+| `TORRENTIO_CACHE_MAX_ENTRIES` | `200` | Maximum cached Torrentio entries (`1-10000`) |
+| `TORRENTIO_CACHE_MAX_BYTES` | `33554432` | Maximum total cached Torrentio JSON bytes (`1024-268435456`) |
+| `TORRSERVER_URL` | `http://127.0.0.1:8090` | TorrServer URL returned to Stremio in `/play` redirects; absolute URL or root-relative path like `/ts` resolved per request |
+| `TORRSERVER_INTERNAL_URL` | `http://127.0.0.1:8090` | TorrServer API URL called by Moisa to resolve file IDs (must be reachable from Moisa) |
+| `SELF_BASE_URL` | request `Host` | Optional public base URL for manifest logo and generated `/play` links (e.g. behind a path prefix) |
+| `MAX_STREAMS` | `25` | Maximum streams returned per request (`1-100`) |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`, or `silent` |
+
+`TORRSERVER_URL` is sent to the Stremio client, while
+`TORRSERVER_INTERNAL_URL` is only used by the Moisa process. With Docker
+Compose, the internal URL usually points at the `torrserver` service name while
+the public URL must be reachable from the TV/computer running Stremio. A
+root-relative public URL such as `/ts` works when TorrServer streaming and
+Moisa are exposed on the same reverse-proxy origin (for example Caddy routes
+`/ts/stream/*` to TorrServer and the addon routes to Moisa).
 
 ### Behaviour and safety
 
-- Moisa asks Torrentio for candidates and returns Stremio stream entries whose
-  URL points back to Moisa (`/play?...`); the redirect to TorrServer happens
-  on playback.
-- Torrentio's 0-based `fileIdx` is not mapped directly to TorrServer's 1-based,
-  path-sorted file ids. On `/play`, Moisa reads the torrent's `file_stats` from
-  `TORRSERVER_INTERNAL_URL` (`POST /torrents` `{action:"get"|"add"}`), matches
-  Torrentio's `behaviorHints.filename` against the file paths, and uses that
-  id. If metadata is not loaded yet, it adds the torrent and polls for up to
-  8 seconds; fallback is the largest/first usable index with a warning.
-- Request parameters cannot choose `torrserver`, `torrserverUser`,
-  `torrserverPass` or Torrentio path prefixes; those are configured only by
-  the service environment. InfoHashes and ids are validated, and the HTTP
-  server bounds slow clients with timeouts.
-- Stream URLs delivered to Stremio are HTTP URLs on Moisa/TorrServer and
-  contain the infoHash in query parameters (no magnet URI is sent to the
-  client).
+- `/stream/:type/:id.json` asks Torrentio for candidates and returns stream
+  entries whose URL points back to Moisa (`/play?...`). The redirect to
+  TorrServer happens on playback.
+- Torrentio's `fileIdx` is 0-based in the scraper's torrent order, while
+  TorrServer exposes 1-based IDs sorted by path. On `/play`, Moisa calls
+  `TORRSERVER_INTERNAL_URL` (`POST /torrents` with `action: "get"`/`"add"`),
+  matches Torrentio's `behaviorHints.filename` against TorrServer `file_stats`
+  video paths, and redirects with the matching ID. If metadata is not loaded
+  yet, it adds the torrent and polls for up to 8 seconds (bounded by the
+  overall deadline). If the API is unavailable it falls back to the old
+  `fileIdx + 1` guess with a warning. Empty/plain-text 2xx TorrServer responses
+  are tolerated; 401/429/5xx responses fail fast to the fallback.
+- Subtitles and readme files are never chosen by exact filename matches; the
+  fallback is the largest recognized video file, or the largest usable file if
+  no recognized video extension exists.
+- Request parameters cannot override the TorrServer URL, credentials, or
+  Torrentio path prefix; configuration comes from the service environment only.
+  InfoHashes, IMDb-style IDs, filenames, and numeric parameters are validated,
+  and `/play` numeric fields are bounded.
+- Stream URLs returned to Stremio use the request protocol (HTTP or HTTPS) and
+  include the infoHash in query parameters. No magnet URI is sent to the
+  client. Logs omit hashes and full upstream URLs.
+- Caddy or another reverse proxy is recommended if you need authentication or
+  want to restrict which endpoints are reachable from a LAN.
+- The legacy `/api/moisa` path prefix is accepted and preserved in generated
+  URLs; set `SELF_BASE_URL` when the public base differs from the incoming
+  request `Host`/prefix.
 
-### Local usage (npm)
+Routes:
+
+| Path | Method | Purpose |
+|---|---|---|
+| `/`, `/manifest.json` | GET/HEAD | Addon manifest |
+| `/stream/:type/:id.json` | GET/HEAD | Stream resource |
+| `/play` | GET/HEAD | Validate params, resolve TorrServer file ID, `302` redirect |
+| `/config`, `/configure` | GET/HEAD | Install/configuration page |
+| `/assets/*`, `/favicon.ico` | GET/HEAD, OPTIONS | Bundled static images only |
+
+### Local usage (Node)
 
 ```bash
-npm install
-TORRSERVER_URL=http://192.168.1.10:8090 npm start
+npm ci
+TORRSERVER_URL=http://192.168.1.10:8090 \
+TORRSERVER_INTERNAL_URL=http://192.168.1.10:8090 \
+npm start
 ```
 
-Stremio manifest URL (from the same machine):
+TorrServer must be reachable at `TORRSERVER_INTERNAL_URL`; Stremio clients must
+be able to reach `TORRSERVER_URL`. The manifest is then at:
 
 ```text
 http://127.0.0.1:8080/manifest.json
 ```
 
-Make sure you have a reachable TorrServer when using the addon locally.
-
-### Docker + docker-compose
+To load variables from a file, source it in your shell:
 
 ```bash
-docker-compose up -d
+set -a
+. ./.env
+set +a
+npm start
 ```
 
-TorrServer is available on port `8090`; Moisa on `8080`. Pass `TORRSERVER_URL`
-(and `TORRSERVER_INTERNAL_URL` if TorrServer is reachable at another address
-from inside the container).
+### Docker and Docker Compose
 
-### Hosted addon
+```bash
+docker compose up -d --build
+```
 
-- **Public addon host**: [https://moisa.fun](https://moisa.fun)
-- **Configure URL**: [https://moisa.fun/configure](https://moisa.fun/configure)
-- **Manifest URL for Stremio**: [https://moisa.fun/manifest.json](https://moisa.fun/manifest.json)
+TorrServer is published on port `8090` and Moisa on `8080` by default. Pass
+`TORRSERVER_URL` with an address the Stremio device can reach; the default
+`http://127.0.0.1:8090` only works when Stremio runs on the Docker host itself:
+
+```bash
+TORRSERVER_URL=http://192.168.1.10:8090 docker compose up -d --build
+```
+
+The compose file forwards `TORRENTIO_BASE`, `TORRENTIO_PATH_PREFIX` (an
+explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
+`TORRENTIO_CACHE_TTL_MS`, `TORRENTIO_CACHE_MAX_ENTRIES`,
+`TORRENTIO_CACHE_MAX_BYTES`, `TORRSERVER_URL`,
+`TORRSERVER_INTERNAL_URL` (defaults to `http://torrserver:8090`),
+`SELF_BASE_URL`, `MAX_STREAMS`, and `LOG_LEVEL`.
+
+A standalone image can also be built directly:
+
+```bash
+docker build -t moisa-addon .
+docker run --rm -p 8080:8080 \
+  -e TORRSERVER_URL=http://192.168.1.10:8090 \
+  -e TORRSERVER_INTERNAL_URL=http://192.168.1.10:8090 \
+  moisa-addon
+```
+
+The Dockerfile installs from the lockfile with `npm ci`, runs as the
+unprivileged `node` user, and has a healthcheck against `/manifest.json` on
+`127.0.0.1` (keep loopback in `HOST`, as the default `0.0.0.0` does, or adjust
+the healthcheck if binding exclusively to another interface).
+
+### Development
+
+```bash
+npm test
+```
+
+The test suite uses Node's built-in test runner and covers configuration
+validation, incremental response-size limits and timeouts, Torrentio
+caching/coalescing/concurrency/byte budgets, TorrServer file-ID resolution and
+error handling, `/play` redirects (absolute and root-relative TorrServer URLs),
+path-prefixed and `SELF_BASE_URL` deployments, static assets, input
+validation, server startup/shutdown, and HTTP error handling. GitHub Actions
+runs tests on Node 20, 22, and 24 plus `docker compose config` and
+`docker build`.
+
+Project layout:
+
+```text
+server.js                     Node HTTP server + graceful shutdown
+src/config.js                 Environment parsing and validation
+src/app.js                    Wires services, addon, and HTTP handler
+src/addon/index.js            Manifest, stream handler, /play URL resolution
+src/services/torrentio.js     Torrentio fetch + bounded TTL/LRU/byte cache
+src/services/torrserver.js    TorrServer metadata lookup, deadline, file-id picking
+src/http/handler.js           HTTP routes, streaming assets, validation, headers
+src/http/configure.html       Configuration/install page
+src/utils/http.js             Native fetch JSON helper with timeout/byte limits
+src/utils/logger.js           Leveled console logger
+src/utils/validation.js       Input validators
+assets/                       Small PNG icons used by manifest/favicon/assets
+test/                         Node test suite
+```
 
 ### Flows
 
-#### Direct Torrentio usage in Stremio flow
+#### Direct Torrentio usage in Stremio
 
 ```mermaid
 sequenceDiagram
@@ -98,26 +239,26 @@ sequenceDiagram
     P-->>S: Starts video stream
 ```
 
-#### Stremio using Moisa Addon as proxy to TorrServer
+#### Stremio using Moisa as a proxy to TorrServer
 
 ```mermaid
 sequenceDiagram
     participant U as User
     participant S as Stremio
-    participant M as Moisa Addon (proxy)
+    participant M as Moisa Addon
     participant T as Torrentio Addon (API)
-    participant R as Local TorrServer
+    participant R as TorrServer
 
     U->>S: Browses catalog and selects a title
     S->>M: GET /stream/{type}/{id}.json
-    M->>T: GET /stream/{type}/{id}.json
+    M->>T: GET /stream/{type}/{id}.json (cached)
     T-->>M: Returns stream candidates (infoHash, fileIdx, filename...)
     M-->>S: Returns stream list with /play?infoHash=... URLs
     U->>S: Starts playback for a chosen stream
     S->>M: GET /play?infoHash=...&filename=...&fileIndex=...
     M->>R: POST /torrents get/add; resolve file id by filename
     M-->>S: HTTP 302 to /stream/<name>?link=infoHash&index=<file id>&play
-    S->>R: GET /stream/... (via LAN proxy)
+    S->>R: GET /stream/...
     R-->>S: Starts video stream
 ```
 

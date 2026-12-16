@@ -2,15 +2,18 @@
 node_modules
 npm-debug.log*
 yarn-error.log*
-package-lock.json
+yarn.lock
+pnpm-lock.yaml
 
 # Environment / secrets
 .env
 .env.local
+.env.*.local
+
+# Test / build output
+coverage
+.nyc_output
 
 # OS / editor junk
 .DS_Store
 *.swp
-
-# Vercel / deployment metadata
-.vercel

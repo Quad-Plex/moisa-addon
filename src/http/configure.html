@@ -44,7 +44,8 @@
       control. Configure it with environment variables
       (<code>TORRSERVER_URL</code>, <code>TORRSERVER_INTERNAL_URL</code>,
       <code>TORRENTIO_BASE</code>, <code>TORRENTIO_PATH_PREFIX</code>); request
-      parameters cannot override the TorrServer target or credentials.
+      parameters and legacy config query strings cannot override the configured
+      target or path prefix.
     </p>
     <div>
       <label for="addon-url">Manifest URL</label>
@@ -53,8 +54,9 @@
     <button id="install-btn" type="button">Install in Stremio</button>
     <p class="muted">
       Add this manifest URL to Stremio (or install it on the same network).
-      TorrServer must be reachable from this addon at
-      <code>TORRSERVER_URL</code>/<code>TORRSERVER_INTERNAL_URL</code>.
+      <code>TORRSERVER_URL</code> is returned to the Stremio client and may be a
+      relative path such as <code>/ts</code> when served behind the same reverse
+      proxy; Moisa calls <code>TORRSERVER_INTERNAL_URL</code> to resolve file ids.
     </p>
     <script>
       (function () {

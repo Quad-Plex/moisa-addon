@@ -16,6 +16,20 @@ services:
     ports:
       - "8080:8080"
     environment:
-      - TORRENTIO_BASE=https://torrentio.strem.fun
+      - HOST=0.0.0.0
       - PORT=8080
+      - TORRENTIO_BASE=${TORRENTIO_BASE:-https://torrentio.strem.fun}
+      # Single-hyphen defaults keep an explicitly empty prefix empty.
+      - TORRENTIO_PATH_PREFIX=${TORRENTIO_PATH_PREFIX-qualityfilter=threed,480p,scr,cam,unknown}
+      - TORRENTIO_TIMEOUT_MS=${TORRENTIO_TIMEOUT_MS:-25000}
+      - TORRENTIO_CACHE_TTL_MS=${TORRENTIO_CACHE_TTL_MS:-300000}
+      - TORRENTIO_CACHE_MAX_ENTRIES=${TORRENTIO_CACHE_MAX_ENTRIES:-200}
+      - TORRENTIO_CACHE_MAX_BYTES=${TORRENTIO_CACHE_MAX_BYTES:-33554432}
+      # TORRSERVER_URL must be reachable from the Stremio device; override it
+      # with the Docker host's LAN address when playing from another device.
+      - TORRSERVER_URL=${TORRSERVER_URL:-http://127.0.0.1:8090}
+      - TORRSERVER_INTERNAL_URL=${TORRSERVER_INTERNAL_URL:-http://torrserver:8090}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - MAX_STREAMS=${MAX_STREAMS:-25}
+      - SELF_BASE_URL=${SELF_BASE_URL-}
     restart: unless-stopped
