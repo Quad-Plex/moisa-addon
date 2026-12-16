@@ -72,7 +72,7 @@ function addTokens(text, target, { allowShortCodes = false } = {}) {
  * audio-language text, or when the only language evidence is one plain flag
  * (multi-language plain flag rows can mix audio and subtitle languages).
  */
-function detectAudioLanguages(candidate) {
+function detectAudioLanguagesUncached(candidate) {
   const audioTextLangs = new Set();
   const subtitleLangs = new Set();
   const audioFlagLangs = new Set();
@@ -191,6 +191,19 @@ function detectAudioLanguages(candidate) {
   };
 }
 
+const audioLanguageCache = new WeakMap();
+
+function detectAudioLanguages(candidate) {
+  if (!candidate || typeof candidate !== 'object') {
+    return detectAudioLanguagesUncached(candidate);
+  }
+  const cached = audioLanguageCache.get(candidate);
+  if (cached) return cached;
+  const result = detectAudioLanguagesUncached(candidate);
+  audioLanguageCache.set(candidate, result);
+  return result;
+}
+
 function parseSeeders(candidate) {
   const title = String(candidate.title || '');
   const match = /👤\s*([\d.,]+)\s*([kKmM]?)/u.exec(title);
@@ -222,7 +235,7 @@ function parseQualityBreakdown(candidate) {
   const haystack = [name, title, filename, bingeGroup].join('\n');
 
   if (CAM_RELEASE_REGEX.test(haystack)) {
-    return { qualityScore: 0, resolutionTier: 0 };
+    return { qualityScore: 0, resolutionTier: 0, sourceRank: 0 };
   }
 
   let maxResolution = 0;
@@ -259,7 +272,8 @@ function parseQualityBreakdown(candidate) {
 
   return {
     qualityScore: resolutionTier * 100 + sourceRank * 10 + hdrRank,
-    resolutionTier
+    resolutionTier,
+    sourceRank
   };
 }
 
@@ -275,6 +289,7 @@ function selectStreamCandidates(
     languageFallbackOnly = false,
     minSeeders = 0,
     qualitySeedFloors = {},
+    heavyRemuxMinSeeders = 0,
     isUnhealthy = null,
     sortKeys,
     maxResults,
@@ -286,6 +301,7 @@ function selectStreamCandidates(
   let invalidHashCount = 0;
   let languageFilteredCount = 0;
   let seederFilteredCount = 0;
+  let unhealthyFilteredCount = 0;
 
   for (let index = 0; index < candidates.length; index += 1) {
     const candidate = candidates[index];
@@ -322,7 +338,8 @@ function selectStreamCandidates(
       continue;
     }
 
-    const { qualityScore, resolutionTier } = parseQualityBreakdown(candidate);
+    const { qualityScore, resolutionTier, sourceRank } =
+      parseQualityBreakdown(candidate);
     const floor = Number(qualitySeedFloors?.[resolutionTier] || 0);
     const seedFloorFailed = floor > 0 && seeders < floor;
     const filename =
@@ -330,10 +347,18 @@ function selectStreamCandidates(
       typeof candidate.behaviorHints.filename === 'string'
         ? candidate.behaviorHints.filename
         : '';
-    const unhealthy =
-      typeof isUnhealthy === 'function'
-        ? Boolean(isUnhealthy(candidate, infoHash, filename))
-        : false;
+    if (
+      typeof isUnhealthy === 'function' &&
+      Boolean(isUnhealthy(candidate, infoHash, filename))
+    ) {
+      unhealthyFilteredCount += 1;
+      continue;
+    }
+    const remuxBelowFloor =
+      resolutionTier >= 5 &&
+      sourceRank >= 4 &&
+      heavyRemuxMinSeeders > 0 &&
+      seeders < heavyRemuxMinSeeders;
 
     entries.push({
       candidate,
@@ -341,7 +366,7 @@ function selectStreamCandidates(
       seeders,
       qualityScore,
       seedFloorFailed,
-      unhealthy,
+      remuxBelowFloor,
       originalIndex: index
     });
   }
@@ -362,8 +387,8 @@ function selectStreamCandidates(
   }
 
   const demotionRank = (entry) => {
-    if (entry.unhealthy) return 2;
-    if (entry.seedFloorFailed) return 1;
+    if (entry.seedFloorFailed) return 2;
+    if (entry.remuxBelowFloor) return 1;
     return 0;
   };
 
@@ -387,10 +412,10 @@ function selectStreamCandidates(
 
   const selected = consideredEntries.slice(0, maxResults);
   const seedFloorDemotedCount = selected.filter(
-    (entry) => !entry.unhealthy && entry.seedFloorFailed
+    (entry) => entry.seedFloorFailed
   ).length;
-  const unhealthyDemotedCount = selected.filter(
-    (entry) => entry.unhealthy
+  const remuxLowSeedDemotedCount = selected.filter(
+    (entry) => !entry.seedFloorFailed && entry.remuxBelowFloor
   ).length;
   const summary = {
     ...context,
@@ -399,9 +424,10 @@ function selectStreamCandidates(
     invalidHashCount,
     languageFilteredCount,
     seederFilteredCount,
+    unhealthyFilteredCount,
     fallbackOnlyFilteredCount,
     seedFloorDemotedCount,
-    unhealthyDemotedCount
+    remuxLowSeedDemotedCount
   };
   if (selected.length === 0) {
     logger?.warn?.('Stream selection returned no candidates', summary);

@@ -299,6 +299,12 @@ function loadConfig(env = process.env) {
       max: 1000000000
     }),
     streamQualitySeedFloors: parseStreamQualitySeedFloors(env),
+    streamHeavyRemuxMinSeeders: parseInteger(
+      env,
+      'STREAM_HEAVY_REMUX_MIN_SEEDERS',
+      0,
+      { min: 0, max: 1000000000 }
+    ),
     streamSortKeys: parseStreamSortKeys(env),
     streamPrefetchCount: parseInteger(env, 'STREAM_PREFETCH_COUNT', 1, {
       min: 0,

@@ -33,6 +33,7 @@ function baseConfig(overrides = {}) {
     streamLanguageFallbackOnly: false,
     streamMinSeeders: 0,
     streamQualitySeedFloors: {},
+    streamHeavyRemuxMinSeeders: 0,
     streamSortKeys: ['quality', 'seeders'],
     streamPrefetchCount: 0,
     maxStreams: 25,

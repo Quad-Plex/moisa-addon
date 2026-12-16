@@ -4,6 +4,10 @@ const { fetchJson } = require('../utils/http');
 
 const MAX_TORRSERVER_BYTES = 4 * 1024 * 1024;
 const VIDEO_EXTENSION = /\.(mkv|mp4|avi|mov|webm|m4v|ts|m2ts|mpg|mpeg|wmv)$/i;
+const DEFAULT_FILE_CACHE_TTL_MS = 60_000;
+const FILE_CACHE_MAX_ENTRIES = 200;
+const POLL_BACKOFF_AFTER_MS = 1500;
+const POLL_BACKOFF_INTERVAL_MS = 250;
 
 function basename(value) {
   return String(value || '')
@@ -70,6 +74,7 @@ function createTorrServerResolver({
   requestTimeoutMs = 3000,
   pollIntervalMs = 350,
   resolveTimeoutMs = 8000,
+  fileCacheTtlMs = DEFAULT_FILE_CACHE_TTL_MS,
   fetchImpl = globalThis.fetch,
   logger,
   now = Date.now,
@@ -77,6 +82,7 @@ function createTorrServerResolver({
 }) {
   const base = String(internalUrl).replace(/\/+$/, '');
   const inflight = new Map();
+  const fileCache = new Map();
 
   async function post(payload, timeoutMs) {
     let data;
@@ -114,6 +120,52 @@ function createTorrServerResolver({
     return null;
   }
 
+  function deleteFileCache(infoHash) {
+    fileCache.delete(infoHash);
+  }
+
+  function pruneFileCache(timestamp) {
+    for (const [infoHash, entry] of fileCache) {
+      if (entry.expiresAt <= timestamp) fileCache.delete(infoHash);
+    }
+  }
+
+  function getCachedFileStats(infoHash) {
+    if (fileCacheTtlMs <= 0) return null;
+    const entry = fileCache.get(infoHash);
+    if (!entry) return null;
+    if (entry.expiresAt <= now()) {
+      fileCache.delete(infoHash);
+      return null;
+    }
+    fileCache.delete(infoHash);
+    fileCache.set(infoHash, entry);
+    return entry.status;
+  }
+
+  function cacheFileStats(infoHash, status) {
+    if (
+      fileCacheTtlMs <= 0 ||
+      !status ||
+      !Array.isArray(status.file_stats) ||
+      status.file_stats.length === 0
+    ) {
+      return;
+    }
+    const timestamp = now();
+    pruneFileCache(timestamp);
+    if (fileCache.has(infoHash)) fileCache.delete(infoHash);
+    while (fileCache.size >= FILE_CACHE_MAX_ENTRIES) {
+      const oldestKey = fileCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      fileCache.delete(oldestKey);
+    }
+    fileCache.set(infoHash, {
+      status: { ...status, file_stats: status.file_stats },
+      expiresAt: timestamp + fileCacheTtlMs
+    });
+  }
+
   async function getStatus(infoHash, timeoutMs) {
     let status;
     try {
@@ -122,17 +174,28 @@ function createTorrServerResolver({
       // Preserve the legacy TorrServer behavior where a missing torrent is
       // reported with 400/404 and should fall through to action:add.
       if (err && (err.status === 400 || err.status === 404)) {
+        deleteFileCache(infoHash);
         logger?.debug?.('TorrServer reports torrent missing', {
           status: err.status
         });
         return null;
       }
+      deleteFileCache(infoHash);
       throw err;
     }
-    return status && typeof status === 'object' ? status : null;
+    const result = status && typeof status === 'object' ? status : null;
+    if (result) cacheFileStats(infoHash, result);
+    else deleteFileCache(infoHash);
+    return result;
   }
 
   async function resolveFileOnce(infoHash, filename) {
+    const cachedStatus = getCachedFileStats(infoHash);
+    if (cachedStatus) {
+      const cachedId = fileIdFromStatus(cachedStatus, filename);
+      if (cachedId) return { id: cachedId, status: cachedStatus };
+    }
+
     const startedAt = now();
     const deadline = startedAt + resolveTimeoutMs;
 
@@ -153,10 +216,16 @@ function createTorrServerResolver({
       );
     }
 
+    const pollStartedAt = now();
     while (true) {
       const remaining = deadline - now();
       if (remaining <= 0) return { id: null, status };
-      await sleep(Math.max(1, Math.min(pollIntervalMs, remaining)));
+      const elapsed = now() - pollStartedAt;
+      const interval =
+        elapsed >= POLL_BACKOFF_AFTER_MS
+          ? Math.max(pollIntervalMs, POLL_BACKOFF_INTERVAL_MS)
+          : pollIntervalMs;
+      await sleep(Math.max(1, Math.min(interval, remaining)));
 
       const left = deadline - now();
       if (left <= 0) return { id: null, status };

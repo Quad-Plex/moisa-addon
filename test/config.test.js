@@ -27,6 +27,7 @@ test('loadConfig returns validated defaults', () => {
     streamLanguageFallbackOnly: false,
     streamMinSeeders: 0,
     streamQualitySeedFloors: {},
+    streamHeavyRemuxMinSeeders: 0,
     streamSortKeys: ['quality', 'seeders'],
     streamPrefetchCount: 1,
     maxStreams: 10,
@@ -57,6 +58,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
     STREAM_LANGUAGE_FALLBACK_ONLY: 'true',
     STREAM_MIN_SEEDERS: '3',
     STREAM_QUALITY_SEED_FLOORS: '2160:5, 1440:3, 1080:2, 720:1, sd:1, unknown:0',
+    STREAM_HEAVY_REMUX_MIN_SEEDERS: '15',
     STREAM_SORT_KEYS: ' seeders , quality ',
     STREAM_PREFETCH_COUNT: '3',
     STREAM_MAX_RESULTS: '10',
@@ -86,6 +88,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
     4: 3,
     5: 5
   });
+  assert.equal(config.streamHeavyRemuxMinSeeders, 15);
   assert.deepEqual(config.streamSortKeys, ['seeders', 'quality']);
   assert.equal(config.torrServerPollIntervalMs, 250);
   assert.equal(config.streamPrefetchCount, 3);
@@ -181,6 +184,7 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ STREAM_QUALITY_SEED_FLOORS: '2160:abc' }, /invalid entry/],
     [{ STREAM_QUALITY_SEED_FLOORS: '2160' }, /invalid entry/],
     [{ STREAM_QUALITY_SEED_FLOORS: ',' }, /must list/],
+    [{ STREAM_HEAVY_REMUX_MIN_SEEDERS: '-1' }, /STREAM_HEAVY_REMUX_MIN_SEEDERS/],
     [{ LOG_LEVEL: 'verbose' }, /LOG_LEVEL must be one of/]
   ];
 

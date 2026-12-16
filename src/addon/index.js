@@ -516,6 +516,7 @@ function createAddon({
             languageFallbackOnly: Boolean(config.streamLanguageFallbackOnly),
             minSeeders: config.streamMinSeeders,
             qualitySeedFloors: config.streamQualitySeedFloors || {},
+            heavyRemuxMinSeeders: config.streamHeavyRemuxMinSeeders || 0,
             isUnhealthy: (candidate, infoHash, filename) =>
               isUnhealthySwarm(infoHash, filename),
             sortKeys: config.streamSortKeys,

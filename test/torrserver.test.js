@@ -71,6 +71,10 @@ function makeResolver(fetchImpl, overrides = {}) {
     requestTimeoutMs: overrides.requestTimeoutMs ?? 500,
     pollIntervalMs: overrides.pollIntervalMs ?? 10,
     resolveTimeoutMs: overrides.resolveTimeoutMs ?? 50,
+    fileCacheTtlMs:
+      overrides.fileCacheTtlMs === undefined
+        ? 60_000
+        : overrides.fileCacheTtlMs,
     fetchImpl,
     logger: overrides.logger || silentLogger(),
     now: overrides.now,
@@ -377,4 +381,58 @@ test('resolveFileId polls an existing pending torrent without posting add again'
   const id = await resolver.resolveFileId('a'.repeat(40), 'missing.mkv');
   assert.equal(id, 2);
   assert.deepEqual(actions, ['get', 'get']);
+});
+
+test('resolveFileId caches file_stats briefly per hash and reuses them for other filenames', async () => {
+  let time = 1000;
+  let calls = 0;
+  const resolver = makeResolver(
+    async () => {
+      calls += 1;
+      return jsonResponse({
+        file_stats: FILES,
+        active_peers: 4,
+        connected_seeders: 3,
+        total_peers: 20
+      });
+    },
+    { fileCacheTtlMs: 100, now: () => time }
+  );
+  const hash = 'a'.repeat(40);
+
+  assert.equal(
+    await resolver.resolveFileId(
+      hash,
+      'Harry.Potter.und.der.Halbblutprinz.2009.2160p.HDR.mkv'
+    ),
+    2
+  );
+  assert.equal(await resolver.resolveFileId(hash, 'different.mkv'), 2);
+  assert.equal(calls, 1);
+
+  time += 101;
+  assert.equal(await resolver.resolveFileId(hash, 'missing.mkv'), 2);
+  assert.equal(calls, 2);
+});
+
+test('resolveFileId backs off TorrServer polling after the first 1.5 seconds', async () => {
+  let time = 0;
+  const sleeps = [];
+  const resolver = makeResolver(
+    async () => jsonResponse({ file_stats: [], stat_string: 'Torrent getting info' }),
+    {
+      pollIntervalMs: 100,
+      resolveTimeoutMs: 2000,
+      now: () => time,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        time += ms;
+      }
+    }
+  );
+  const id = await resolver.resolveFileId('a'.repeat(40), '');
+  assert.equal(id, null);
+  assert.equal(sleeps[0], 100);
+  assert.ok(sleeps.includes(250));
+  assert.ok(sleeps.every((ms) => ms === 100 || ms === 250));
 });
