@@ -43,9 +43,12 @@
       Moisa proxies Torrentio results through a TorrServer instance you
       control. Configure it with environment variables
       (<code>TORRSERVER_URL</code>, <code>TORRSERVER_INTERNAL_URL</code>,
-      <code>TORRENTIO_BASE</code>, <code>TORRENTIO_PATH_PREFIX</code>); request
+      <code>TORRENTIO_BASE</code>, <code>TORRENTIO_PATH_PREFIX</code>,
+      <code>STREAM_LANGUAGES</code>, <code>STREAM_ALLOW_UNKNOWN_LANGUAGES</code>,
+      <code>STREAM_MIN_SEEDERS</code>, <code>STREAM_SORT_KEYS</code>,
+      <code>STREAM_MAX_RESULTS</code>); request
       parameters and legacy config query strings cannot override the configured
-      target or path prefix.
+      target, path prefix, or stream-selection rules.
     </p>
     <div>
       <label for="addon-url">Manifest URL</label>

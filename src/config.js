@@ -1,6 +1,9 @@
 'use strict';
 
+const { normalizeConfiguredLanguage } = require('./utils/languages');
+
 const LOG_LEVELS = new Set(['debug', 'info', 'warn', 'error', 'silent']);
+const SORT_KEYS = new Set(['quality', 'seeders']);
 
 class ConfigError extends Error {
   constructor(message) {
@@ -99,6 +102,80 @@ function parseLogLevel(env) {
   return raw;
 }
 
+function parseBoolean(env, name, defaultValue) {
+  const raw = env[name];
+  if (raw === undefined) return defaultValue;
+  const value = String(raw).trim().toLowerCase();
+  if (['true', '1', 'yes', 'on'].includes(value)) return true;
+  if (['false', '0', 'no', 'off'].includes(value)) return false;
+  throw new ConfigError(
+    `${name} must be a boolean (true/false, 1/0, yes/no, on/off)`
+  );
+}
+
+function parseStreamLanguages(env) {
+  if (env.STREAM_LANGUAGES === undefined) return Object.freeze(['ger', 'eng']);
+  const parts = String(env.STREAM_LANGUAGES)
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new ConfigError('STREAM_LANGUAGES must list at least one language');
+  }
+  const languages = [];
+  for (const part of parts) {
+    const normalized = normalizeConfiguredLanguage(part);
+    if (!normalized) {
+      throw new ConfigError(
+        `STREAM_LANGUAGES contains unsupported language "${part}" (supported: ger, eng)`
+      );
+    }
+    if (languages.includes(normalized)) {
+      throw new ConfigError(`STREAM_LANGUAGES contains duplicate ${normalized}`);
+    }
+    languages.push(normalized);
+  }
+  return Object.freeze(languages);
+}
+
+function parseStreamSortKeys(env) {
+  if (env.STREAM_SORT_KEYS === undefined) {
+    return Object.freeze(['quality', 'seeders']);
+  }
+  const parts = String(env.STREAM_SORT_KEYS)
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new ConfigError('STREAM_SORT_KEYS must list quality and/or seeders');
+  }
+  const keys = [];
+  for (const key of parts) {
+    if (!SORT_KEYS.has(key)) {
+      throw new ConfigError(
+        `STREAM_SORT_KEYS contains unsupported key "${key}" (supported: quality, seeders)`
+      );
+    }
+    if (keys.includes(key)) {
+      throw new ConfigError(`STREAM_SORT_KEYS contains duplicate ${key}`);
+    }
+    keys.push(key);
+  }
+  return Object.freeze(keys);
+}
+
+function parseStreamMaxResults(env) {
+  const hasValue = (name) =>
+    env[name] !== undefined && String(env[name]).trim() !== '';
+  if (hasValue('STREAM_MAX_RESULTS')) {
+    return parseInteger(env, 'STREAM_MAX_RESULTS', 10, { min: 1, max: 100 });
+  }
+  if (hasValue('MAX_STREAMS')) {
+    return parseInteger(env, 'MAX_STREAMS', 10, { min: 1, max: 100 });
+  }
+  return 10;
+}
+
 function loadConfig(env = process.env) {
   const host = env.HOST === undefined ? '0.0.0.0' : String(env.HOST).trim();
   if (!host || /\s/.test(host)) {
@@ -139,7 +216,18 @@ function loadConfig(env = process.env) {
     torrServerResolveTimeoutMs: 8000,
 
     selfBaseUrl: parseHttpUrl(env, 'SELF_BASE_URL', undefined, { optional: true }),
-    maxStreams: parseInteger(env, 'MAX_STREAMS', 25, { min: 1, max: 100 }),
+    streamLanguages: parseStreamLanguages(env),
+    streamAllowUnknownLanguages: parseBoolean(
+      env,
+      'STREAM_ALLOW_UNKNOWN_LANGUAGES',
+      false
+    ),
+    streamMinSeeders: parseInteger(env, 'STREAM_MIN_SEEDERS', 0, {
+      min: 0,
+      max: 1000000000
+    }),
+    streamSortKeys: parseStreamSortKeys(env),
+    maxStreams: parseStreamMaxResults(env),
     logLevel: parseLogLevel(env)
   });
 }

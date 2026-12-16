@@ -119,7 +119,6 @@ async function fetchJson(
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  if (typeof timer.unref === 'function') timer.unref();
 
   const requestHeaders = { Accept: 'application/json', ...headers };
   const init = {

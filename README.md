@@ -27,6 +27,9 @@ This is the `Quad-Plex/moisa-addon` fork of
 - **Filename-based file resolution** for Torrentio's 0-based `fileIdx` vs
   TorrServer's 1-based, path-sorted file IDs, plus a bounded Torrentio cache
   with request coalescing.
+- **Configurable stream selection:** language filtering/preference (default
+  German before English), quality and seeder parsing, deterministic sorting,
+  minimum-seeder filtering, and a capped result list (default 10).
 
 ### Features
 
@@ -37,7 +40,14 @@ This is the `Quad-Plex/moisa-addon` fork of
   by entry count (200), byte budget (32 MiB), and concurrent upstream requests
   (32 per process). Concurrent requests for the same title are coalesced.
 - Environment-only configuration: request parameters cannot override the
-  TorrServer URL, Torrentio path prefix, or any other setting.
+  TorrServer URL, Torrentio path prefix, stream language/ranking rules, or any
+  other setting.
+- Filters Torrentio candidates to German/English audio by default (German
+  ranked ahead of English), parses seeders and quality from Torrentio metadata,
+  sorts deterministically, and caps results to 10 by default. Subtitle-only
+  markers and explicitly foreign-language releases are excluded; releases with
+  no recognizable language marker are excluded by default and can be appended
+  after known languages with `STREAM_ALLOW_UNKNOWN_LANGUAGES=true`.
 - Validates all inputs, enforces byte limits while reading responses, applies
   HTTP timeouts, streams static assets instead of buffering them, and serves
   assets only from the bundled `assets/` directory.
@@ -73,7 +83,11 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `TORRSERVER_URL` | `http://127.0.0.1:8090` | TorrServer URL returned to Stremio in `/play` redirects; absolute URL or root-relative path like `/ts` resolved per request |
 | `TORRSERVER_INTERNAL_URL` | `http://127.0.0.1:8090` | TorrServer API URL called by Moisa to resolve file IDs (must be reachable from Moisa) |
 | `SELF_BASE_URL` | request `Host` | Optional public base URL for manifest logo and generated `/play` links (e.g. behind a path prefix) |
-| `MAX_STREAMS` | `25` | Maximum streams returned per request (`1-100`) |
+| `STREAM_LANGUAGES` | `ger,eng` | Ordered language preference; streams must contain at least one of these audio languages, and the first matching language is always preferred over later ones. Aliases like `german`, `de`, `english`, `en` are accepted and normalized to `ger`/`eng`. |
+| `STREAM_ALLOW_UNKNOWN_LANGUAGES` | `false` | Whether candidates with no language evidence are included after known languages (explicitly foreign-language candidates are still excluded) |
+| `STREAM_MIN_SEEDERS` | `0` | Minimum parsed seeder count required to include a stream (`0-1000000000`) |
+| `STREAM_SORT_KEYS` | `quality,seeders` | Ordered sort keys within each language preference group; supported keys are `quality` and `seeders` (e.g. `seeders,quality` to prioritize healthy torrents first) |
+| `STREAM_MAX_RESULTS` | `10` | Maximum streams returned per request (`1-100`); legacy `MAX_STREAMS` is accepted as an alias when `STREAM_MAX_RESULTS` is empty/unset (the bundled Compose file forwards both) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`, or `silent` |
 
 `TORRSERVER_URL` is sent to the Stremio client, while
@@ -83,6 +97,46 @@ the public URL must be reachable from the TV/computer running Stremio. A
 root-relative public URL such as `/ts` works when TorrServer streaming and
 Moisa are exposed on the same reverse-proxy origin (for example Caddy routes
 `/ts/stream/*` to TorrServer and the addon routes to Moisa).
+
+### Stream selection
+
+Stream selection is deterministic and language-first. By default:
+
+1. Only streams advertising German or English audio are kept; subtitle-only
+   markers such as `Sub (Rus Eng Deu Heb)` and `Multi Subs / 🇩🇪` do not count
+   as audio languages. Multi/Dual Audio flags count as audio languages, so a
+   release with both German and English tracks lands in the preferred German
+   group. Candidates with no recognizable language are excluded unless
+   `STREAM_ALLOW_UNKNOWN_LANGUAGES=true`; explicitly foreign-language releases
+   without German/English remain excluded.
+2. Groups follow `STREAM_LANGUAGES` order (`ger` before `eng` by default).
+   Streams containing the first preferred language, even when they also contain
+   English or other tracks, rank ahead of streams that only contain later
+   languages.
+3. Within a language group, `STREAM_SORT_KEYS` controls sorting. `quality`
+   ranks resolution (4K/2160p > 1440p > 1080p > 720p > SD), then source
+   (REMUX > BluRay > WEB > HDTV/DVD) and HDR/Dolby Vision; `seeders` uses the
+   `👤 N` count from Torrentio metadata (missing counts as `0`). Default is
+   `quality,seeders`; set `seeders,quality` to prioritize healthy torrents.
+4. Streams below `STREAM_MIN_SEEDERS` are dropped, then the list is capped to
+   `STREAM_MAX_RESULTS` (default `10`). The cap is global after GER-first
+   grouping, so if at least 10 German candidates qualify, no English candidates
+   appear in the result list. The default seeder floor is `0`; a dead 2160p
+   remux can therefore outrank a healthy 1080p stream — set
+   `STREAM_MIN_SEEDERS=1` (or higher) and/or `STREAM_SORT_KEYS=seeders,quality`
+   if you prefer playable results over strict quality-first ordering.
+
+Language markers come from Torrentio's flags and release-title/filename tokens.
+Subtitle clauses (`Sub (...)`, `Subs: ...`, `German.Subs`, `ENG SUB`,
+`Multi Subs / …`, and similar forms) are never treated as audio languages.
+Plain flags are trusted when corroborated by audio-language text, or when a
+single plain flag is the only language evidence; multi-language plain flag rows
+without audio text are treated as ambiguous. Untagged/ambiguous releases cannot
+be verified as German/English, so they are omitted by default; set
+`STREAM_ALLOW_UNKNOWN_LANGUAGES=true` to append them after known German/English
+results (explicitly foreign-language releases stay excluded). Language-name
+tokens in a movie's own title are a heuristic limitation (for example a film
+whose title contains a language word).
 
 ### Behaviour and safety
 
@@ -168,7 +222,9 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `TORRENTIO_CACHE_TTL_MS`, `TORRENTIO_CACHE_MAX_ENTRIES`,
 `TORRENTIO_CACHE_MAX_BYTES`, `TORRSERVER_URL`,
 `TORRSERVER_INTERNAL_URL` (defaults to `http://torrserver:8090`),
-`SELF_BASE_URL`, `MAX_STREAMS`, and `LOG_LEVEL`.
+`SELF_BASE_URL`, `STREAM_LANGUAGES`, `STREAM_ALLOW_UNKNOWN_LANGUAGES`,
+`STREAM_MIN_SEEDERS`, `STREAM_SORT_KEYS`, `STREAM_MAX_RESULTS` (plus legacy
+`MAX_STREAMS` when `STREAM_MAX_RESULTS` is empty), and `LOG_LEVEL`.
 
 A standalone image can also be built directly:
 
@@ -192,13 +248,14 @@ npm test
 ```
 
 The test suite uses Node's built-in test runner and covers configuration
-validation, incremental response-size limits and timeouts, Torrentio
-caching/coalescing/concurrency/byte budgets, TorrServer file-ID resolution and
-error handling, `/play` redirects (absolute and root-relative TorrServer URLs),
-path-prefixed and `SELF_BASE_URL` deployments, static assets, input
-validation, server startup/shutdown, and HTTP error handling. GitHub Actions
-runs tests on Node 20, 22, and 24 plus `docker compose config` and
-`docker build`.
+validation (including stream filters/ranking), incremental response-size limits
+and timeouts, Torrentio caching/coalescing/concurrency/byte budgets, language
+detection and subtitle/audio disambiguation, quality/seeder parsing and
+selection, TorrServer file-ID resolution and error handling, `/play` redirects
+(absolute and root-relative TorrServer URLs), path-prefixed and `SELF_BASE_URL`
+deployments, static assets, input validation, server startup/shutdown, and
+HTTP error handling. GitHub Actions runs tests on Node 20, 22, and 24 plus
+`docker compose config` and `docker build`.
 
 Project layout:
 
@@ -209,9 +266,11 @@ src/app.js                    Wires services, addon, and HTTP handler
 src/addon/index.js            Manifest, stream handler, /play URL resolution
 src/services/torrentio.js     Torrentio fetch + bounded TTL/LRU/byte cache
 src/services/torrserver.js    TorrServer metadata lookup, deadline, file-id picking
+src/services/streamSelector.js Language/quality/seeder filtering and ranking
 src/http/handler.js           HTTP routes, streaming assets, validation, headers
 src/http/configure.html       Configuration/install page
 src/utils/http.js             Native fetch JSON helper with timeout/byte limits
+src/utils/languages.js        Language aliases, flags, and token maps
 src/utils/logger.js           Leveled console logger
 src/utils/validation.js       Input validators
 assets/                       Small PNG icons used by manifest/favicon/assets

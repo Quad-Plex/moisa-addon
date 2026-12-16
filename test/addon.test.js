@@ -28,6 +28,10 @@ function baseConfig(overrides = {}) {
     torrServerPollIntervalMs: 10,
     torrServerResolveTimeoutMs: 50,
     selfBaseUrl: undefined,
+    streamLanguages: ['ger', 'eng'],
+    streamAllowUnknownLanguages: false,
+    streamMinSeeders: 0,
+    streamSortKeys: ['quality', 'seeders'],
     maxStreams: 25,
     logLevel: 'silent',
     ...overrides
@@ -180,7 +184,7 @@ test('handleStream uses request base and leaves room for SELF_BASE_URL and error
           {
             infoHash: HASH,
             name: 'Torrentio 1080p',
-            title: 'The Matrix',
+            title: 'The Matrix\n👤 380 💾 18 GB ⚙️ X\n🇩🇪',
             fileIdx: 0,
             behaviorHints: { filename: 'Matrix.mkv' }
           }
@@ -216,7 +220,7 @@ test('handleStream uses request base and leaves room for SELF_BASE_URL and error
           {
             infoHash: HASH,
             name: 'T',
-            title: 'T',
+            title: 'T\n🇩🇪',
             fileIdx: 0
           }
         ];
@@ -252,6 +256,160 @@ test('handleStream uses request base and leaves room for SELF_BASE_URL and error
       extra: { _base: 'http://host' }
     }),
     { streams: [] }
+  );
+});
+
+test('handleStream filters, sorts and caps candidates using stream selection config', async () => {
+  const addon = createAddon({
+    config: baseConfig({ maxStreams: 2 }),
+    torrentio: {
+      async getStreams() {
+        return [
+          {
+            infoHash: HASH,
+            name: 'ENG 4K',
+            title: 'Movie.2024.2160p.WEB-DL\n👤 500\n🇬🇧',
+            fileIdx: 0
+          },
+          {
+            infoHash: 'b'.repeat(40),
+            name: 'SPA 4K',
+            title: 'Movie.2024.2160p.WEB-DL\n👤 999\n🇪🇸',
+            fileIdx: 0
+          },
+          {
+            infoHash: 'c'.repeat(40),
+            name: 'GER 1080p',
+            title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 50\n🇩🇪',
+            fileIdx: 0
+          },
+          {
+            infoHash: 'd'.repeat(40),
+            name: 'GER 4K',
+            title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 10\n🇩🇪',
+            fileIdx: 0
+          }
+        ];
+      }
+    },
+    torrServer: { resolveFileId: async () => 1 },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(
+    result.streams.map((stream) => stream.name),
+    ['GER 4K', 'GER 1080p']
+  );
+});
+
+test('handleStream wires language order, sort keys, seeder floor, unknown policy, and empty-selection logging', async () => {
+  const candidates = [
+    {
+      infoHash: 'a'.repeat(40),
+      name: 'ENG-100',
+      title: 'Movie.2024.1080p.WEB-DL\n👤 100\n🇬🇧',
+      fileIdx: 0
+    },
+    {
+      infoHash: 'b'.repeat(40),
+      name: 'GER-50',
+      title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 50\n🇩🇪',
+      fileIdx: 0
+    },
+    {
+      infoHash: 'c'.repeat(40),
+      name: 'GER-5',
+      title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 5\n🇩🇪',
+      fileIdx: 0
+    },
+    {
+      infoHash: 'd'.repeat(40),
+      name: 'UNKNOWN-1000',
+      title: 'Movie.2024.1080p.WEB-DL\n👤 1000',
+      fileIdx: 0
+    },
+    {
+      infoHash: 'e'.repeat(40),
+      name: 'SPA-1000',
+      title: 'Movie.2024.1080p.WEB-DL\n👤 1000\n🇪🇸',
+      fileIdx: 0
+    }
+  ];
+  const logger = silentLogger();
+  const make = (config) =>
+    createAddon({
+      config: baseConfig(config),
+      torrentio: { getStreams: async () => candidates },
+      torrServer: { resolveFileId: async () => 1 },
+      logger
+    });
+
+  const strict = await make({
+    maxStreams: 2,
+    streamLanguages: ['eng', 'ger'],
+    streamSortKeys: ['seeders', 'quality'],
+    streamMinSeeders: 10,
+    streamAllowUnknownLanguages: false
+  }).handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(
+    strict.streams.map((stream) => stream.name),
+    ['ENG-100', 'GER-50']
+  );
+
+  const withUnknown = await make({
+    maxStreams: 3,
+    streamLanguages: ['eng', 'ger'],
+    streamSortKeys: ['seeders', 'quality'],
+    streamMinSeeders: 10,
+    streamAllowUnknownLanguages: true
+  }).handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(
+    withUnknown.streams.map((stream) => stream.name),
+    ['ENG-100', 'GER-50', 'UNKNOWN-1000']
+  );
+
+  const allFilteredLogger = silentLogger();
+  const allFiltered = await createAddon({
+    config: baseConfig({ streamLanguages: ['ger'] }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: 'f'.repeat(40),
+          name: 'SPA',
+          title: 'Movie.2024.1080p\n👤 100\n🇪🇸'
+        }
+      ]
+    },
+    torrServer: { resolveFileId: async () => 1 },
+    logger: allFilteredLogger
+  }).handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(allFiltered, { streams: [] });
+  assert.ok(
+    allFilteredLogger.entries.some(
+      (entry) =>
+        entry[0] === 'warn' &&
+        entry[1] === 'Stream selection returned no candidates' &&
+        entry[2].type === 'movie' &&
+        entry[2].id === 'tt1' &&
+        entry[2].languageFilteredCount === 1
+    )
   );
 });
 

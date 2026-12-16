@@ -1,0 +1,548 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  detectAudioLanguages,
+  parseQualityScore,
+  parseSeeders,
+  selectStreamCandidates
+} = require('../src/services/streamSelector');
+
+const HASH = (char) => char.repeat(40);
+
+function candidate(overrides = {}) {
+  return {
+    name: 'Torrentio\n1080p',
+    title: 'Movie.2024.1080p.WEB-DL\n👤 10 💾 4 GB ⚙️ Tracker',
+    infoHash: HASH('a'),
+    fileIdx: 0,
+    behaviorHints: { filename: 'Movie.2024.1080p.WEB-DL.mkv' },
+    ...overrides
+  };
+}
+
+test('detectAudioLanguages recognizes German and English flags and text tokens', () => {
+  const ger = detectAudioLanguages(
+    candidate({
+      title: 'Dark.S01.GERMAN.2160p.NF.WEBRip\n👤 10\n🇩🇪'
+    })
+  );
+  assert.equal(ger.hasSignal, true);
+  assert.deepEqual([...ger.languages].sort(), ['ger']);
+
+  const eng = detectAudioLanguages(
+    candidate({
+      title: 'The.Matrix.1999.Eng.Ger.Italian\n👤 5\n🇬🇧 / 🇮🇹'
+    })
+  );
+  assert.equal(eng.languages.has('eng'), true);
+  assert.equal(eng.languages.has('ger'), true);
+  assert.equal(eng.languages.has('other'), true);
+
+  const slashCodes = detectAudioLanguages(
+    candidate({
+      title: 'Inception 2010 Bluray 2160p EN/FR/DE/ITA/ES OPUS 5.1'
+    })
+  );
+  assert.equal(slashCodes.languages.has('eng'), true);
+  assert.equal(slashCodes.languages.has('ger'), true);
+});
+
+test('detectAudioLanguages separates subtitle-only markers from audio evidence', () => {
+  const russianWithEnglishOriginalAndGermanSubs = detectAudioLanguages(
+    candidate({
+      name: 'Torrentio\n4k HDR',
+      title:
+        'Тьма / Dark ... 7 x MVO + DVO ... + Eng + Original + Sub (Rus Eng Deu Heb)\n' +
+        '👤 20 💾 5 GB ⚙️ EXT\n' +
+        '🇬🇧 / 🇷🇺 / 🇩🇪 / 🇮🇱',
+      behaviorHints: { filename: 'Dark.S01E01.mkv' }
+    })
+  );
+  assert.equal(russianWithEnglishOriginalAndGermanSubs.languages.has('eng'), true);
+  assert.equal(russianWithEnglishOriginalAndGermanSubs.languages.has('ger'), false);
+
+  const russianOnlyWithGermanSubs = detectAudioLanguages(
+    candidate({
+      name: 'Torrentio\n1080p',
+      title:
+        'Тьма / Dark [S01] MVO + Sub (Rus Eng Deu Heb)\n' +
+        '👤 4 💾 2 GB\n' +
+        '🇷🇺 / 🇩🇪',
+      behaviorHints: { filename: 'Dark.S01E01.mkv' }
+    })
+  );
+  assert.equal(russianOnlyWithGermanSubs.languages.has('ger'), false);
+  assert.equal(russianOnlyWithGermanSubs.languages.has('eng'), false);
+  assert.equal(russianOnlyWithGermanSubs.languages.has('other'), true);
+
+  const subtitleFlagsOnly = detectAudioLanguages(
+    candidate({
+      title: 'Some Movie 1080p\nMulti Subs / 🇩🇪'
+    })
+  );
+  assert.equal(subtitleFlagsOnly.languages.has('ger'), false);
+  assert.equal(subtitleFlagsOnly.hasSignal, false);
+});
+
+test('detectAudioLanguages treats Multi/Dual Audio flags as audio languages', () => {
+  const multi = detectAudioLanguages(
+    candidate({
+      title:
+        'The Matrix 1999 UHD Blu-ray 2160p HDR Remux\n' +
+        '👤 76 💾 51 GB\n' +
+        'Multi Audio / 🇬🇧 / 🇮🇹 / 🇩🇪 / 🇸🇦'
+    })
+  );
+  assert.equal(multi.languages.has('ger'), true);
+  assert.equal(multi.languages.has('eng'), true);
+  assert.equal(multi.languages.has('other'), true);
+
+  const dual = detectAudioLanguages(
+    candidate({
+      title: 'Dark.S01.DUAL-AUDIO.GER-ENG.1080p\n👤 12\nDual Audio / 🇬🇧 / 🇩🇪'
+    })
+  );
+  assert.equal(dual.languages.has('ger'), true);
+  assert.equal(dual.languages.has('eng'), true);
+
+  const mixed = detectAudioLanguages(
+    candidate({
+      title: 'Dark Season 1\n👤 12\nMulti Subs / Dual Audio / 🇬🇧 / 🇩🇪'
+    })
+  );
+  assert.equal(mixed.languages.has('ger'), true);
+  assert.equal(mixed.languages.has('eng'), true);
+
+  const noSignal = detectAudioLanguages(
+    candidate({
+      title: 'The.Matrix.1999.RERIP.2160p.UHD.BluRay.x265\n👤 126 💾 35 GB'
+    })
+  );
+  assert.equal(noSignal.hasSignal, false);
+});
+
+test('detectAudioLanguages handles ambiguous title words, subtitle lines, and filename-only hints', () => {
+  const danTitle = detectAudioLanguages(
+    candidate({
+      title: 'Dan.in.Real.Life.2007.1080p.BluRay.x264\n👤 50',
+      behaviorHints: { filename: 'Dan.in.Real.Life.2007.1080p.BluRay.x264.mkv' }
+    })
+  );
+  assert.equal(danTitle.hasSignal, false);
+
+  const uppercaseCode = detectAudioLanguages(
+    candidate({
+      title: 'Movie.2024.1080p.DAN\n👤 5'
+    })
+  );
+  assert.equal(uppercaseCode.languages.has('other'), true);
+
+  const separateMultiSubs = detectAudioLanguages(
+    candidate({
+      title: 'Some.Movie.2024.1080p\nMulti Subs\n👤 50\n🇩🇪'
+    })
+  );
+  assert.equal(separateMultiSubs.languages.has('ger'), false);
+  assert.equal(separateMultiSubs.hasSignal, false);
+
+  const prefixedSubtitles = detectAudioLanguages(
+    candidate({
+      title: 'The.Matrix.1999.1080p\nSubs: English\n👤 50 💾 1 GB'
+    })
+  );
+  assert.equal(prefixedSubtitles.languages.has('eng'), false);
+  assert.equal(prefixedSubtitles.hasSignal, false);
+
+  const filenameOnly = detectAudioLanguages(
+    candidate({
+      name: 'Torrentio\n1080p',
+      title: 'Movie.2024.1080p\n👤 20',
+      behaviorHints: { filename: 'Movie.2024.German.1080p.mkv' }
+    })
+  );
+  assert.equal(filenameOnly.languages.has('ger'), true);
+});
+
+test('detectAudioLanguages handles subtitle punctuation/variants and Spanish/English title forms', () => {
+  const deSubs = detectAudioLanguages(
+    candidate({ title: 'Movie.2024.1080p.(DE subs)\n👤 5\n🇩🇪' })
+  );
+  assert.equal(deSubs.languages.has('ger'), false);
+  assert.equal(deSubs.hasSignal, false);
+
+  const dottedSubs = detectAudioLanguages(
+    candidate({ title: 'Movie.2024.1080p.German.Subs\n👤 5\n🇩🇪' })
+  );
+  assert.equal(dottedSubs.languages.has('ger'), false);
+  assert.equal(dottedSubs.hasSignal, false);
+
+  const subbed = detectAudioLanguages(
+    candidate({ title: 'Movie.2024.1080p\n👤 5\n🇩🇪 Subbed' })
+  );
+  assert.equal(subbed.languages.has('ger'), false);
+  assert.equal(subbed.hasSignal, false);
+
+  const subZero = detectAudioLanguages(
+    candidate({
+      title: 'Sub-Zero.2024.1080p.German.WEB-DL\n👤 5\n🇩🇪'
+    })
+  );
+  assert.equal(subZero.languages.has('ger'), true);
+
+  const subClause = detectAudioLanguages(
+    candidate({
+      title: 'Movie.2024.1080p\nSub: Eng | Audio: German\n👤 5'
+    })
+  );
+  assert.equal(subClause.languages.has('eng'), false);
+  assert.equal(subClause.languages.has('ger'), true);
+
+  const subClauseDub = detectAudioLanguages(
+    candidate({
+      title: 'Movie.2024.1080p\nSub: Eng Dub: German\n👤 5'
+    })
+  );
+  assert.equal(subClauseDub.languages.has('eng'), false);
+  assert.equal(subClauseDub.languages.has('ger'), true);
+
+  const dualAudioSubs = detectAudioLanguages(
+    candidate({
+      title:
+        'Matrix.1999.UHD.BluRay.2160p.AC3.iTA.ENG.Subs.x265-BJL.mkv\n' +
+        '👤 3 💾 23.5 GB ⚙️ 1337x\n' +
+        '🇬🇧 / 🇮🇹'
+    })
+  );
+  assert.equal(dualAudioSubs.languages.has('eng'), true);
+  assert.equal(dualAudioSubs.languages.has('ger'), false);
+
+  const heAac = detectAudioLanguages(
+    candidate({
+      title: 'Movie.2024.1080p.HE-AAC\n👤 5\n🇩🇪'
+    })
+  );
+  assert.equal(heAac.languages.has('ger'), true);
+  assert.equal(heAac.languages.has('other'), false);
+
+  const itTitle = detectAudioLanguages(
+    candidate({
+      title: 'IT.2017.1080p.BluRay\n👤 5\n🇬🇧'
+    })
+  );
+  assert.equal(itTitle.languages.has('eng'), true);
+  assert.equal(itTitle.languages.has('other'), false);
+
+  const engSubThenGerman = detectAudioLanguages(
+    candidate({
+      title: 'Movie.2024.1080p ENG SUB GERMAN\n👤 5'
+    })
+  );
+  assert.equal(engSubThenGerman.languages.has('eng'), true);
+  assert.equal(engSubThenGerman.languages.has('ger'), false);
+
+  const engSubDeuFra = detectAudioLanguages(
+    candidate({
+      title: 'Movie.2024.1080p ENG SUB DEU FRA\n👤 5'
+    })
+  );
+  assert.equal(engSubDeuFra.languages.has('eng'), true);
+  assert.equal(engSubDeuFra.languages.has('ger'), false);
+
+  const trailingSub = detectAudioLanguages(
+    candidate({
+      title: 'Movie.2024.1080p ENG SUB\n👤 5'
+    })
+  );
+  assert.equal(trailingSub.languages.has('eng'), false);
+  assert.equal(trailingSub.hasSignal, false);
+
+  const spanishRelease = detectAudioLanguages(
+    candidate({
+      name: 'Torrentio\n4k HDR',
+      title:
+        'Matrix [4K UHDremux][2160p][HDR10][DTS-HD 7.1 Castellano-Dolby TrueHD 7.1-Ingles+Subs][ES-EN]\n' +
+        '👤 19 💾 56.19 GB ⚙️ MejorTorrent\n' +
+        '🇬🇧 / 🇪🇸',
+      behaviorHints: { filename: 'Matrix.4Kremux.mkv' }
+    })
+  );
+  assert.equal(spanishRelease.languages.has('eng'), false);
+  assert.equal(spanishRelease.hasSignal, true);
+});
+
+test('detectAudioLanguages requires plain flags to be corroborated by audio text', () => {
+  const inceptionVito = detectAudioLanguages(
+    candidate({
+      name: 'Torrentio\n1080p',
+      title:
+        'Inception.2010.1080p.BluRay... (Eng DDP 5.1 - Hin DD 5.1 DDP 2.0).VITOENCODES\n' +
+        '👤 6 💾 5 GB ⚙️ Tracker\n' +
+        '🇬🇧 / 🇩🇪 / 🇮🇳',
+      behaviorHints: { filename: 'Inception.2010.1080p.BluRay.VITOENCODES.mkv' }
+    })
+  );
+  assert.equal(inceptionVito.languages.has('eng'), true);
+  assert.equal(inceptionVito.languages.has('ger'), false);
+
+  const inceptionRussian = detectAudioLanguages(
+    candidate({
+      name: 'Torrentio\n4k',
+      title:
+        'Начало / Inception [2010 UHD Blu-ray disc 2160p] Dub + Sub Rus Eng + Original Eng\n' +
+        '👤 9 💾 56 GB ⚙️ Rutor\n' +
+        '🇬🇧 / 🇷🇺 / 🇩🇪',
+      behaviorHints: { filename: 'Inception.2010.UHD.BluRay.mkv' }
+    })
+  );
+  assert.equal(inceptionRussian.languages.has('eng'), true);
+  assert.equal(inceptionRussian.languages.has('ger'), false);
+
+  const multiPlainNoText = detectAudioLanguages(
+    candidate({
+      name: 'Torrentio\n4k DV | HDR',
+      title:
+        'The.Matrix.1999.2160p.YouTubeMovies.WEB-DL.DDP5.1.HDR.VP9-SomniWare\n' +
+        '👤 33 💾 19.47 GB ⚙️ ThePirateBay\n' +
+        '🇬🇧 / 🇷🇺 / 🇮🇹 / 🇩🇪 / 🇫🇷',
+      behaviorHints: { filename: 'The.Matrix.1999.2160p.WEB-DL.mkv' }
+    })
+  );
+  assert.equal(multiPlainNoText.languages.has('ger'), false);
+  assert.equal(multiPlainNoText.hasSignal, false);
+
+  const singlePlainFlag = detectAudioLanguages(
+    candidate({
+      title: 'Dark.Complete.Series.2017-2020.2160p\n👤 11\n🇩🇪'
+    })
+  );
+  assert.equal(singlePlainFlag.languages.has('ger'), true);
+
+  const explicitForeignCodes = detectAudioLanguages(
+    candidate({ title: 'Movie.2024.1080p.FR\n👤 5' })
+  );
+  assert.equal(explicitForeignCodes.languages.has('other'), true);
+  assert.equal(explicitForeignCodes.hasSignal, true);
+
+  const explicitForeignCodes2 = detectAudioLanguages(
+    candidate({ title: 'Movie.2024.1080p.ES\n👤 5' })
+  );
+  assert.equal(explicitForeignCodes2.languages.has('other'), true);
+  assert.equal(explicitForeignCodes2.hasSignal, true);
+});
+
+test('parseSeeders reads Torrentio seed counts and handles suffixes/missing values', () => {
+  assert.equal(parseSeeders({ title: 'Movie\n👤 380 💾 18 GB' }), 380);
+  assert.equal(parseSeeders({ title: 'Movie\n👤 0 💾 1 GB' }), 0);
+  assert.equal(parseSeeders({ title: 'Movie\n👤 1,234 💾 1 GB' }), 1234);
+  assert.equal(parseSeeders({ title: 'Movie\n👤 1.2K 💾 1 GB' }), 1200);
+  assert.equal(parseSeeders({ title: 'Movie\n👤 1,234K 💾 1 GB' }), 1234000);
+  assert.equal(parseSeeders({ title: 'Movie\n👤 2m 💾 1 GB' }), 2000000);
+  assert.equal(parseSeeders({ title: 'Movie without metrics' }), 0);
+});
+
+test('parseQualityScore ranks resolution, source, and HDR quality', () => {
+  const score = (overrides) => parseQualityScore(candidate(overrides));
+  const fourKRemux = score({
+    name: 'Torrentio\n4k DV | HDR',
+    title: 'Movie.2024.2160p.UHD.BluRay.REMUX.HDR\n👤 5',
+    behaviorHints: { filename: 'Movie.2024.2160p.mkv', bingeGroup: 'torrentio|4k|BluRay REMUX|HDR' }
+  });
+  const fourKWeb = score({
+    name: 'Torrentio\n4k HDR',
+    title: 'Movie.2024.2160p.WEB-DL.HDR\n👤 5',
+    behaviorHints: { filename: 'Movie.2024.2160p.mkv' }
+  });
+  const fourKSdr = score({
+    name: 'Torrentio\n4k',
+    title: 'Movie.2024.2160p.WEB-DL\n👤 5',
+    behaviorHints: { filename: 'Movie.2024.2160p.mkv' }
+  });
+  const hdRemux = score({
+    name: 'Torrentio\n1080p',
+    title: 'Movie.2024.1080p.BluRay.REMUX\n👤 5',
+    behaviorHints: { filename: 'Movie.2024.1080p.mkv' }
+  });
+  const hdWeb = score({
+    name: 'Torrentio\n1080p',
+    title: 'Movie.2024.1080p.WEB-DL\n👤 5',
+    behaviorHints: { filename: 'Movie.2024.1080p.mkv' }
+  });
+  const sd = score({
+    name: 'Torrentio\n480p',
+    title: 'Movie.2024.480p.DVDRip\n👤 5',
+    behaviorHints: {}
+  });
+  const cam = score({
+    name: 'Torrentio\n4k HDCAM',
+    title: 'Movie.2024.2160p.HDCAM\n👤 5',
+    behaviorHints: {}
+  });
+  const camRip = score({
+    name: 'Torrentio\n4k',
+    title: 'Movie.2024.2160p.CAMRip\n👤 5',
+    behaviorHints: {}
+  });
+  const scrRip = score({
+    name: 'Torrentio\n1080p',
+    title: 'Movie.2024.1080p.SCRRip\n👤 5',
+    behaviorHints: {}
+  });
+  const bdRemux = score({
+    name: 'Torrentio\n4k',
+    title: 'Movie.2024.2160p.BDRemux\n👤 5',
+    behaviorHints: {}
+  });
+  const hd1080i = score({
+    name: 'Torrentio\n1080p',
+    title: 'Movie.2024.1080i.BluRay.REMUX\n👤 5',
+    behaviorHints: {}
+  });
+
+  assert.ok(fourKRemux > fourKWeb);
+  assert.ok(fourKWeb > fourKSdr);
+  assert.ok(fourKWeb > hdRemux);
+  assert.ok(hdRemux > hdWeb);
+  assert.ok(hdWeb > sd);
+  assert.equal(cam, 0);
+  assert.equal(camRip, 0);
+  assert.equal(scrRip, 0);
+  assert.ok(bdRemux >= 540);
+  assert.ok(hd1080i > 300);
+});
+
+test('selectStreamCandidates filters languages, prefers GER over ENG, sorts and caps results', () => {
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'ENG-4K-500',
+      title: 'Movie.2024.2160p.WEB-DL\n👤 500\n🇬🇧'
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'GER-1080p-100',
+      title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 100\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('3'),
+      name: 'GER-4K-10',
+      title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 10\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('4'),
+      name: 'GER-4K-50',
+      title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 50\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('5'),
+      name: 'SPA-only',
+      title: 'Movie.2024.2160p.WEB-DL\n👤 999\n🇪🇸'
+    }),
+    candidate({
+      infoHash: HASH('6'),
+      name: 'Unknown-language',
+      title: 'Movie.2024.2160p.WEB-DL\n👤 999'
+    }),
+    candidate({
+      infoHash: HASH('7'),
+      name: 'GER-CAM',
+      title: 'Movie.2024.2160p.HDCAM.GERMAN\n👤 1000\n🇩🇪'
+    })
+  ];
+
+  const select = (options = {}) =>
+    selectStreamCandidates(candidates, {
+      languages: ['ger', 'eng'],
+      allowUnknownLanguages: false,
+      minSeeders: 0,
+      sortKeys: ['quality', 'seeders'],
+      maxResults: 10,
+      ...options
+    });
+
+  assert.deepEqual(
+    select().map((item) => item.name),
+    [
+      'GER-4K-50',
+      'GER-4K-10',
+      'GER-1080p-100',
+      'GER-CAM',
+      'ENG-4K-500'
+    ]
+  );
+
+  assert.deepEqual(
+    select({ maxResults: 2 }).map((item) => item.name),
+    ['GER-4K-50', 'GER-4K-10']
+  );
+
+  assert.deepEqual(
+    select({ sortKeys: ['seeders', 'quality'] }).map((item) => item.name),
+    [
+      'GER-CAM',
+      'GER-1080p-100',
+      'GER-4K-50',
+      'GER-4K-10',
+      'ENG-4K-500'
+    ]
+  );
+
+  assert.deepEqual(
+    select({ minSeeders: 20 }).map((item) => item.name),
+    ['GER-4K-50', 'GER-1080p-100', 'GER-CAM', 'ENG-4K-500']
+  );
+
+  assert.deepEqual(
+    select({ languages: ['eng', 'ger'] }).map((item) => item.name),
+    [
+      'ENG-4K-500',
+      'GER-4K-50',
+      'GER-4K-10',
+      'GER-1080p-100',
+      'GER-CAM'
+    ]
+  );
+
+  assert.deepEqual(
+    select({ allowUnknownLanguages: true }).map((item) => item.name),
+    [
+      'GER-4K-50',
+      'GER-4K-10',
+      'GER-1080p-100',
+      'GER-CAM',
+      'ENG-4K-500',
+      'Unknown-language'
+    ]
+  );
+});
+
+test('selectStreamCandidates skips invalid infoHashes and uses stable tie-breaking', () => {
+  const candidates = [
+    candidate({
+      infoHash: 'not-a-hash',
+      name: 'invalid',
+      title: 'Movie.2024.2160p.WEB-DL\n👤 999\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('a'),
+      name: 'first-tie',
+      title: 'Movie.2024.1080p.WEB-DL\n👤 10\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('b'),
+      name: 'second-tie',
+      title: 'Movie.2024.1080p.WEB-DL\n👤 10\n🇩🇪'
+    })
+  ];
+
+  const result = selectStreamCandidates(candidates, {
+    languages: ['ger', 'eng'],
+    sortKeys: ['quality', 'seeders'],
+    maxResults: 10
+  });
+  assert.deepEqual(
+    result.map((item) => item.name),
+    ['first-tie', 'second-tie']
+  );
+});

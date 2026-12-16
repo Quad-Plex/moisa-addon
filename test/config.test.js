@@ -22,10 +22,16 @@ test('loadConfig returns validated defaults', () => {
     torrServerPollIntervalMs: 350,
     torrServerResolveTimeoutMs: 8000,
     selfBaseUrl: undefined,
-    maxStreams: 25,
+    streamLanguages: ['ger', 'eng'],
+    streamAllowUnknownLanguages: false,
+    streamMinSeeders: 0,
+    streamSortKeys: ['quality', 'seeders'],
+    maxStreams: 10,
     logLevel: 'info'
   });
   assert.equal(Object.isFrozen(config), true);
+  assert.equal(Object.isFrozen(config.streamLanguages), true);
+  assert.equal(Object.isFrozen(config.streamSortKeys), true);
 });
 
 test('loadConfig parses and normalizes environment overrides', () => {
@@ -41,7 +47,11 @@ test('loadConfig parses and normalizes environment overrides', () => {
     TORRSERVER_URL: 'http://192.168.2.206:8093/ts/',
     TORRSERVER_INTERNAL_URL: 'http://127.0.0.1:8090/',
     SELF_BASE_URL: 'https://addon.example/moisa/',
-    MAX_STREAMS: '10',
+    STREAM_LANGUAGES: 'ger, eng',
+    STREAM_ALLOW_UNKNOWN_LANGUAGES: 'false',
+    STREAM_MIN_SEEDERS: '3',
+    STREAM_SORT_KEYS: ' seeders , quality ',
+    STREAM_MAX_RESULTS: '10',
     LOG_LEVEL: ' DEBUG '
   });
 
@@ -56,8 +66,39 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.equal(config.torrServerUrl, 'http://192.168.2.206:8093/ts');
   assert.equal(config.torrServerInternalUrl, 'http://127.0.0.1:8090');
   assert.equal(config.selfBaseUrl, 'https://addon.example/moisa');
+  assert.deepEqual(config.streamLanguages, ['ger', 'eng']);
+  assert.equal(config.streamAllowUnknownLanguages, false);
+  assert.equal(config.streamMinSeeders, 3);
+  assert.deepEqual(config.streamSortKeys, ['seeders', 'quality']);
   assert.equal(config.maxStreams, 10);
   assert.equal(config.logLevel, 'debug');
+});
+
+test('loadConfig normalizes language aliases and supports legacy MAX_STREAMS alias', () => {
+  const config = loadConfig({
+    STREAM_LANGUAGES: 'english,de',
+    STREAM_ALLOW_UNKNOWN_LANGUAGES: 'yes',
+    STREAM_SORT_KEYS: 'seeders,quality',
+    MAX_STREAMS: '7'
+  });
+  assert.deepEqual(config.streamLanguages, ['eng', 'ger']);
+  assert.equal(config.streamAllowUnknownLanguages, true);
+  assert.deepEqual(config.streamSortKeys, ['seeders', 'quality']);
+  assert.equal(config.maxStreams, 7);
+
+  const preferred = loadConfig({ STREAM_MAX_RESULTS: '4', MAX_STREAMS: '7' });
+  assert.equal(preferred.maxStreams, 4);
+  assert.equal(
+    loadConfig({ STREAM_MAX_RESULTS: '', MAX_STREAMS: '7' }).maxStreams,
+    7
+  );
+  assert.equal(
+    loadConfig({ STREAM_MAX_RESULTS: '', MAX_STREAMS: '' }).maxStreams,
+    10
+  );
+
+  assert.equal(loadConfig({ STREAM_ALLOW_UNKNOWN_LANGUAGES: '0' }).streamAllowUnknownLanguages, false);
+  assert.equal(loadConfig({ STREAM_ALLOW_UNKNOWN_LANGUAGES: 'on' }).streamAllowUnknownLanguages, true);
 });
 
 test('loadConfig accepts root-relative TORRSERVER_URL paths', () => {
@@ -95,6 +136,15 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ TORRENTIO_CACHE_MAX_ENTRIES: '0' }, /TORRENTIO_CACHE_MAX_ENTRIES must be between/],
     [{ TORRENTIO_CACHE_MAX_BYTES: '100' }, /TORRENTIO_CACHE_MAX_BYTES must be between/],
     [{ MAX_STREAMS: '101' }, /MAX_STREAMS must be between/],
+    [{ STREAM_MAX_RESULTS: '0' }, /STREAM_MAX_RESULTS must be between/],
+    [{ STREAM_LANGUAGES: '' }, /at least one language/],
+    [{ STREAM_LANGUAGES: 'fra,eng' }, /unsupported language "fra"/],
+    [{ STREAM_LANGUAGES: 'ger,de' }, /duplicate ger/],
+    [{ STREAM_SORT_KEYS: 'quality,size' }, /unsupported key "size"/],
+    [{ STREAM_SORT_KEYS: 'quality,quality' }, /duplicate quality/],
+    [{ STREAM_SORT_KEYS: ' , ' }, /STREAM_SORT_KEYS must list/],
+    [{ STREAM_ALLOW_UNKNOWN_LANGUAGES: 'maybe' }, /must be a boolean/],
+    [{ STREAM_MIN_SEEDERS: '-1' }, /STREAM_MIN_SEEDERS/],
     [{ LOG_LEVEL: 'verbose' }, /LOG_LEVEL must be one of/]
   ];
 

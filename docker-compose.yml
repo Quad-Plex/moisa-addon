@@ -30,6 +30,12 @@ services:
       - TORRSERVER_URL=${TORRSERVER_URL:-http://127.0.0.1:8090}
       - TORRSERVER_INTERNAL_URL=${TORRSERVER_INTERNAL_URL:-http://torrserver:8090}
       - LOG_LEVEL=${LOG_LEVEL:-info}
-      - MAX_STREAMS=${MAX_STREAMS:-25}
+      - STREAM_LANGUAGES=${STREAM_LANGUAGES:-ger,eng}
+      - STREAM_ALLOW_UNKNOWN_LANGUAGES=${STREAM_ALLOW_UNKNOWN_LANGUAGES:-false}
+      - STREAM_MIN_SEEDERS=${STREAM_MIN_SEEDERS:-0}
+      - STREAM_SORT_KEYS=${STREAM_SORT_KEYS:-quality,seeders}
+      - STREAM_MAX_RESULTS=${STREAM_MAX_RESULTS-}
+      # Legacy alias; only used when STREAM_MAX_RESULTS is empty/unset.
+      - MAX_STREAMS=${MAX_STREAMS-}
       - SELF_BASE_URL=${SELF_BASE_URL-}
     restart: unless-stopped

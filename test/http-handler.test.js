@@ -38,7 +38,7 @@ function createFakeFetch(overrides = {}) {
           {
             infoHash: HASH,
             name: 'Torrentio 1080p',
-            title: 'The Matrix',
+            title: 'The Matrix\n👤 380 💾 18 GB ⚙️ X\n🇩🇪',
             fileIdx: 0,
             behaviorHints: { filename: 'Matrix.1999.mkv' }
           }

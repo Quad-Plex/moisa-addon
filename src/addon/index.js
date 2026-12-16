@@ -7,6 +7,7 @@ const {
   validInfoHash,
   validType
 } = require('../utils/validation');
+const { selectStreamCandidates } = require('../services/streamSelector');
 
 const MAX_FILE_INDEX = 100000;
 
@@ -188,9 +189,25 @@ function createAddon({ config, torrentio, torrServer, logger }) {
         return { streams: [] };
       }
 
+      const selectedCandidates = selectStreamCandidates(
+        candidates,
+        {
+          languages: config.streamLanguages,
+          allowUnknownLanguages: config.streamAllowUnknownLanguages,
+          minSeeders: config.streamMinSeeders,
+          sortKeys: config.streamSortKeys,
+          maxResults: config.maxStreams,
+          context: { type, id }
+        },
+        logger
+      );
+      if (!selectedCandidates.length) {
+        return { streams: [] };
+      }
+
       const { season, episode } = parseSeriesInfo(type, id, extra);
       const streams = buildStremioStreams({
-        candidates,
+        candidates: selectedCandidates,
         type,
         id,
         selfBase,

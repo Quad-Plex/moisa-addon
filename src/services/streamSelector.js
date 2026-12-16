@@ -1,0 +1,352 @@
+'use strict';
+
+const {
+  AMBIGUOUS_SHORT_CODES,
+  FLAG_LANGUAGES,
+  LANGUAGE_TOKENS,
+  UPPER_TWO_LETTER_LANGUAGES
+} = require('../utils/languages');
+const { validInfoHash } = require('../utils/validation');
+
+const FLAG_REGEX = /[\u{1F1E6}-\u{1F1FF}]{2}/gu;
+const WORD_REGEX = /[a-z]+/gi;
+const UPPER_TWO_LETTER_REGEX = /(?:^|[^A-Za-z])([A-Z]{2})(?=[^A-Za-z]|$)/g;
+const SUBTITLE_GROUP_REGEX = /\b(?:subs?|subtitles?)\s*\(([^)]*)\)/gi;
+const SUBTITLE_PREFIX_REGEX =
+  /\b(?:subs?|subtitles?)\s*(?::|\s-\s)\s*([^|;\n]+?)(?=\s*\||\s*;|\s+\b(?:audio|dub(?:bed)?)\b|$)/gi;
+const BARE_SUBTITLE_REGEX = /\b(?:subs?|subtitles?)\s+([^+\n|;]+)/gi;
+const SUBTITLE_SUFFIX_REGEX =
+  /\b([a-z]{2,12})[.\s_+-]+(?:subs?|subbed|subtitled|subtitles?)\b/gi;
+const SUBTITLE_KEYWORD_REGEX =
+  /\bsubs?\b|\bsubtitles?\b|\bsubbed\b|\bsubtitled\b/i;
+const AUDIO_KEYWORD_REGEX = /\baudio\b/i;
+const STANDALONE_SUBTITLE_LINE_REGEX =
+  /^\s*(?:(?:multi\s+)?subs?|subtitles?|subbed|subtitled)\s*(?::|-)?\s*$/i;
+const SHORT_CODE_BRACKET_REGEX = /\[\s*[A-Z]{2}(?:\s*[-/,]\s*[A-Z]{2})*\s*\]/g;
+
+function addTokens(text, target, { allowShortCodes = false } = {}) {
+  const tokenText = text.replace(SHORT_CODE_BRACKET_REGEX, ' ');
+  for (const match of tokenText.matchAll(WORD_REGEX)) {
+    const raw = match[0];
+    const token = raw.toLowerCase();
+    if (
+      (token === 'de' || token === 'en') &&
+      !(allowShortCodes || raw === raw.toUpperCase())
+    ) {
+      continue;
+    }
+    if (AMBIGUOUS_SHORT_CODES.has(token) && raw !== raw.toUpperCase()) {
+      continue;
+    }
+    const language = LANGUAGE_TOKENS.get(token);
+    if (language) target.add(language);
+  }
+  // Bracketed language pairs such as "[ES-EN]" are subtitle/metadata tags and
+  // not reliable standalone audio evidence.
+  const upperText = tokenText.replace(/\[[^\]]*\]/g, ' ');
+  for (const match of upperText.matchAll(UPPER_TWO_LETTER_REGEX)) {
+    const language = UPPER_TWO_LETTER_LANGUAGES.get(match[1]);
+    if (language) target.add(language);
+  }
+}
+
+/**
+ * Determine which audio languages are advertised by a Torrentio candidate.
+ *
+ * Torrentio puts language names/codes in release titles and flags on a
+ * separate metadata line. Subtitle clauses like "Sub (Rus Eng Deu Heb)",
+ * "Subs: English", "German.Subs", "ENG SUB" and "Multi Subs / …" are separated
+ * from audio evidence. Plain flags are trusted only when corroborated by
+ * audio-language text, or when the only language evidence is one plain flag
+ * (multi-language plain flag rows can mix audio and subtitle languages).
+ */
+function detectAudioLanguages(candidate) {
+  const audioTextLangs = new Set();
+  const subtitleLangs = new Set();
+  const audioFlagLangs = new Set();
+  const plainFlagLangs = new Set();
+  const lines = [];
+
+  if (candidate.name) lines.push(...String(candidate.name).split(/\r?\n/));
+  if (candidate.title) lines.push(...String(candidate.title).split(/\r?\n/));
+  const filename =
+    candidate.behaviorHints &&
+    typeof candidate.behaviorHints.filename === 'string'
+      ? candidate.behaviorHints.filename
+      : '';
+  if (filename) lines.push(...filename.split(/\r?\n/));
+
+  const candidateHasAudioKeyword = lines.some((line) =>
+    AUDIO_KEYWORD_REGEX.test(line)
+  );
+  const candidateHasStandaloneSubtitleContext =
+    !candidateHasAudioKeyword &&
+    lines.some((line) => STANDALONE_SUBTITLE_LINE_REGEX.test(line));
+
+  for (const rawLine of lines) {
+    if (!rawLine) continue;
+    let line = rawLine;
+    const hasAudioKeyword = AUDIO_KEYWORD_REGEX.test(line);
+    const hasSubtitleKeyword = SUBTITLE_KEYWORD_REGEX.test(line);
+
+    const flags = [];
+    line = line.replace(FLAG_REGEX, (flag) => {
+      flags.push(FLAG_LANGUAGES.get(flag) || 'other');
+      return ' ';
+    });
+
+    if (flags.length > 0) {
+      if (hasAudioKeyword) {
+        for (const language of flags) audioFlagLangs.add(language);
+      } else if (
+        hasSubtitleKeyword ||
+        candidateHasStandaloneSubtitleContext
+      ) {
+        for (const language of flags) subtitleLangs.add(language);
+      } else {
+        for (const language of flags) plainFlagLangs.add(language);
+      }
+    }
+
+    let cleaned = line.replace(SUBTITLE_GROUP_REGEX, (_match, group) => {
+      addTokens(group, subtitleLangs, { allowShortCodes: true });
+      return ' ';
+    });
+    cleaned = cleaned.replace(SUBTITLE_PREFIX_REGEX, (_match, group) => {
+      addTokens(group, subtitleLangs, { allowShortCodes: true });
+      return ' ';
+    });
+    cleaned = cleaned.replace(BARE_SUBTITLE_REGEX, (_match, group) => {
+      addTokens(group, subtitleLangs, { allowShortCodes: true });
+      return ' ';
+    });
+    cleaned = cleaned.replace(
+      SUBTITLE_SUFFIX_REGEX,
+      (match, word, offset, whole) => {
+        // A trailing ".Subs" after multiple language tags (e.g.
+        // "iTA.ENG.Subs") marks subtitles for a multi-language audio release;
+        // keep the language tokens rather than stripping "ENG" as subtitles.
+        const before = whole.slice(0, offset);
+        const previousToken = /[A-Za-z]{2,12}[.\s_+-]+$/.exec(before);
+        if (previousToken) {
+          const token = previousToken[0]
+            .replace(/[.\s_+-]+$/, '')
+            .toLowerCase();
+          if (LANGUAGE_TOKENS.has(token)) return match;
+        }
+        const language = LANGUAGE_TOKENS.get(word.toLowerCase());
+        if (!language) return match;
+        subtitleLangs.add(language);
+        return ' ';
+      }
+    );
+    addTokens(cleaned, audioTextLangs);
+  }
+
+  const languages = new Set(audioTextLangs);
+  for (const language of audioFlagLangs) languages.add(language);
+
+  if (audioTextLangs.size > 0) {
+    // With explicit audio-language text, require plain flags to agree with it.
+    for (const language of plainFlagLangs) {
+      if (audioTextLangs.has(language)) languages.add(language);
+    }
+  } else {
+    // Without text, trust a single plain flag; multi-language plain rows are
+    // too ambiguous (often subtitle lists) to prefer a language like German.
+    const distinctPlainFlags = new Set(plainFlagLangs);
+    if (distinctPlainFlags.size === 1) {
+      const [language] = distinctPlainFlags;
+      if (!subtitleLangs.has(language)) languages.add(language);
+    }
+  }
+
+  return {
+    languages,
+    hasSignal: languages.size > 0
+  };
+}
+
+function parseSeeders(candidate) {
+  const title = String(candidate.title || '');
+  const match = /👤\s*([\d.,]+)\s*([kKmM]?)/u.exec(title);
+  if (!match) return 0;
+
+  const suffix = match[2].toLowerCase();
+  const raw = match[1];
+  if (suffix) {
+    let normalized = raw;
+    if (raw.includes(',')) {
+      normalized = /^\d{1,3}(,\d{3})+(\.\d+)?$/.test(raw)
+        ? raw.replace(/,/g, '')
+        : raw.replace(',', '.');
+    }
+    const value = Number(normalized);
+    if (!Number.isFinite(value) || value < 0) return 0;
+    return Math.round(value * (suffix === 'k' ? 1000 : 1000000));
+  }
+  const value = Number(raw.replace(/[.,]/g, ''));
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function parseQualityScore(candidate) {
+  const name = String(candidate.name || '');
+  const title = String(candidate.title || '');
+  const behaviorHints = candidate.behaviorHints || {};
+  const filename = String(behaviorHints.filename || '');
+  const bingeGroup = String(behaviorHints.bingeGroup || '');
+  const haystack = [name, title, filename, bingeGroup].join('\n');
+  const separated = (pattern) =>
+    new RegExp(`(?:^|[^a-z0-9])(?:${pattern})(?:[^a-z0-9]|$)`, 'i');
+
+  if (
+    separated(
+      '(?:cam|hdcam|ts|telesync|scr|screener|dvdscr|hdts|hdtc)(?:[-. ]?rip)?'
+    ).test(haystack)
+  ) {
+    return 0;
+  }
+
+  let maxResolution = 0;
+  for (const match of haystack.matchAll(
+    /(?:^|[^a-z0-9])(\d{3,4})[pi](?:[^a-z0-9]|$)/gi
+  )) {
+    const value = Number(match[1]);
+    if (Number.isFinite(value) && value > maxResolution) {
+      maxResolution = value;
+    }
+  }
+  if (separated('4k|uhd').test(haystack)) {
+    maxResolution = Math.max(maxResolution, 2160);
+  }
+
+  let resolutionTier;
+  if (maxResolution >= 2160) resolutionTier = 5;
+  else if (maxResolution >= 1440) resolutionTier = 4;
+  else if (maxResolution >= 1080) resolutionTier = 3;
+  else if (maxResolution >= 720) resolutionTier = 2;
+  else if (maxResolution > 0) resolutionTier = 1;
+  else if (separated('dvdrip|dvd|hdtv|hdtvrip|xvid|divx').test(haystack)) {
+    resolutionTier = 1;
+  } else {
+    resolutionTier = 0;
+  }
+
+  let sourceRank = 0;
+  if (/\b(?:bd)?remux\b/i.test(haystack)) sourceRank = 4;
+  else if (/\b(?:bluray|blu-ray|bdrip|brrip|bdremux)\b/i.test(haystack)) {
+    sourceRank = 3;
+  } else if (/\b(?:web-dl|webrip|web)\b/i.test(haystack)) {
+    sourceRank = 2;
+  } else if (/\b(?:hdtv|hdtvrip|dvdrip|dvd)\b/i.test(haystack)) {
+    sourceRank = 1;
+  }
+
+  const hdrRank = /\b(?:hdr|hdr10\+?|dolby vision|dovi|dv)\b/i.test(haystack)
+    ? 1
+    : 0;
+
+  return resolutionTier * 100 + sourceRank * 10 + hdrRank;
+}
+
+function selectStreamCandidates(
+  candidates,
+  {
+    languages,
+    allowUnknownLanguages = false,
+    minSeeders = 0,
+    sortKeys,
+    maxResults,
+    context = {}
+  },
+  logger
+) {
+  const entries = [];
+  let invalidHashCount = 0;
+  let languageFilteredCount = 0;
+  let seederFilteredCount = 0;
+
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index];
+    if (!candidate || typeof candidate !== 'object') continue;
+    const infoHash =
+      typeof candidate.infoHash === 'string'
+        ? candidate.infoHash.trim().toLowerCase()
+        : '';
+    if (!validInfoHash(infoHash)) {
+      invalidHashCount += 1;
+      continue;
+    }
+
+    const detected = detectAudioLanguages(candidate);
+    let languageRank = languages.findIndex((language) =>
+      detected.languages.has(language)
+    );
+    if (languageRank === -1) {
+      if (!detected.hasSignal) {
+        if (!allowUnknownLanguages) {
+          languageFilteredCount += 1;
+          continue;
+        }
+        languageRank = languages.length;
+      } else {
+        languageFilteredCount += 1;
+        continue;
+      }
+    }
+
+    const seeders = parseSeeders(candidate);
+    if (seeders < minSeeders) {
+      seederFilteredCount += 1;
+      continue;
+    }
+
+    entries.push({
+      candidate,
+      languageRank,
+      seeders,
+      qualityScore: parseQualityScore(candidate),
+      originalIndex: index
+    });
+  }
+
+  entries.sort((a, b) => {
+    if (a.languageRank !== b.languageRank) {
+      return a.languageRank - b.languageRank;
+    }
+    for (const key of sortKeys) {
+      if (key === 'quality') {
+        const diff = b.qualityScore - a.qualityScore;
+        if (diff !== 0) return diff;
+      } else if (key === 'seeders') {
+        const diff = b.seeders - a.seeders;
+        if (diff !== 0) return diff;
+      }
+    }
+    return a.originalIndex - b.originalIndex;
+  });
+
+  const selected = entries.slice(0, maxResults);
+  const summary = {
+    ...context,
+    total: candidates.length,
+    selected: selected.length,
+    invalidHashCount,
+    languageFilteredCount,
+    seederFilteredCount
+  };
+  if (selected.length === 0) {
+    logger?.warn?.('Stream selection returned no candidates', summary);
+  } else {
+    logger?.debug?.('Stream candidates selected', summary);
+  }
+
+  return selected.map((entry) => entry.candidate);
+}
+
+module.exports = {
+  detectAudioLanguages,
+  parseQualityScore,
+  parseSeeders,
+  selectStreamCandidates
+};
