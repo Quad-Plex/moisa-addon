@@ -10,6 +10,8 @@ const {
 const { selectStreamCandidates } = require('../services/streamSelector');
 
 const MAX_FILE_INDEX = 100000;
+const PREFETCH_TTL_MS = 20_000;
+const PREFETCH_CACHE_LIMIT = 100;
 
 const MANIFEST = Object.freeze({
   id: 'org.stremio.moisa.addon',
@@ -154,7 +156,74 @@ function buildStremioStreams({
   return streams;
 }
 
-function createAddon({ config, torrentio, torrServer, logger }) {
+function createAddon({
+  config,
+  torrentio,
+  torrServer,
+  logger,
+  now = Date.now
+}) {
+  const selectedCandidatesCache = new WeakMap();
+  const prefetchedAt = new Map();
+
+  function candidateFilename(candidate) {
+    const rawFilename =
+      candidate &&
+      candidate.behaviorHints &&
+      typeof candidate.behaviorHints.filename === 'string'
+        ? candidate.behaviorHints.filename
+        : '';
+    return rawFilename && validFilename(rawFilename) ? rawFilename : '';
+  }
+
+  function prefetchSelected(selectedCandidates, context, enabled) {
+    if (!enabled) return;
+    const requested = Number(config.streamPrefetchCount) || 0;
+    const count = Math.max(0, Math.min(requested, selectedCandidates.length));
+    if (count === 0) return;
+
+    const timestamp = now();
+    for (let index = 0; index < count; index += 1) {
+      const candidate = selectedCandidates[index];
+      if (!candidate || typeof candidate !== 'object') continue;
+      const infoHash =
+        typeof candidate.infoHash === 'string'
+          ? candidate.infoHash.trim().toLowerCase()
+          : '';
+      if (!validInfoHash(infoHash)) continue;
+      const filename = candidateFilename(candidate);
+      const key = `${infoHash}:${filename}`;
+      const previous = prefetchedAt.get(key);
+      if (previous !== undefined && timestamp - previous < PREFETCH_TTL_MS) {
+        continue;
+      }
+      prefetchedAt.delete(key);
+      prefetchedAt.set(key, timestamp);
+      if (prefetchedAt.size > PREFETCH_CACHE_LIMIT) {
+        for (const [entryKey, entryTimestamp] of prefetchedAt) {
+          if (
+            prefetchedAt.size <= PREFETCH_CACHE_LIMIT &&
+            timestamp - entryTimestamp < PREFETCH_TTL_MS
+          ) {
+            break;
+          }
+          prefetchedAt.delete(entryKey);
+        }
+      }
+
+      Promise.resolve()
+        .then(() => torrServer.resolveFileId(infoHash, filename))
+        .catch((err) => {
+          if (prefetchedAt.get(key) === timestamp) prefetchedAt.delete(key);
+          logger?.debug?.('Stream metadata prefetch failed', {
+            type: context.type,
+            id: context.id,
+            message: err?.message || String(err)
+          });
+        });
+    }
+  }
+
   function getManifest(baseUrl) {
     const base = String(config.selfBaseUrl || baseUrl || '').replace(/\/+$/, '');
     return {
@@ -189,18 +258,22 @@ function createAddon({ config, torrentio, torrServer, logger }) {
         return { streams: [] };
       }
 
-      const selectedCandidates = selectStreamCandidates(
-        candidates,
-        {
-          languages: config.streamLanguages,
-          allowUnknownLanguages: config.streamAllowUnknownLanguages,
-          minSeeders: config.streamMinSeeders,
-          sortKeys: config.streamSortKeys,
-          maxResults: config.maxStreams,
-          context: { type, id }
-        },
-        logger
-      );
+      let selectedCandidates = selectedCandidatesCache.get(candidates);
+      if (!selectedCandidates) {
+        selectedCandidates = selectStreamCandidates(
+          candidates,
+          {
+            languages: config.streamLanguages,
+            allowUnknownLanguages: config.streamAllowUnknownLanguages,
+            minSeeders: config.streamMinSeeders,
+            sortKeys: config.streamSortKeys,
+            maxResults: config.maxStreams,
+            context: { type, id }
+          },
+          logger
+        );
+        selectedCandidatesCache.set(candidates, selectedCandidates);
+      }
       if (!selectedCandidates.length) {
         return { streams: [] };
       }
@@ -222,7 +295,14 @@ function createAddon({ config, torrentio, torrServer, logger }) {
           type,
           id
         });
+        return { streams };
       }
+
+      prefetchSelected(
+        selectedCandidates,
+        { type, id },
+        !extra || extra.prefetch !== false
+      );
 
       return { streams };
     } catch (err) {

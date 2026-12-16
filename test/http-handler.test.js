@@ -78,6 +78,7 @@ function makeTestApp(options = {}) {
       torrServerRequestTimeoutMs: 100,
       torrServerPollIntervalMs: 5,
       torrServerResolveTimeoutMs: 20,
+      streamPrefetchCount: 0,
       ...(options.config || {})
     },
     fetchImpl: fakeFetch.fetchImpl,
@@ -195,6 +196,44 @@ test('serves manifest, config, static assets and HTTP method/CORS handling', asy
     });
     assert.equal(badHost.status, 400);
     assert.deepEqual(JSON.parse(badHost.body), { err: 'bad request' });
+  } finally {
+    await server.close();
+  }
+});
+
+
+test('GET /stream prefetches top metadata while HEAD does not', async () => {
+  const { app, requests } = makeTestApp({
+    config: { streamPrefetchCount: 1 }
+  });
+  const server = await startHttpServer(app.handler);
+  const waitFor = async (predicate) => {
+    const deadline = Date.now() + 1000;
+    while (Date.now() < deadline) {
+      if (predicate()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return predicate();
+  };
+  try {
+    const head = await fetch(
+      `${server.baseUrl}/stream/movie/tt0133093.json`,
+      { method: 'HEAD' }
+    );
+    assert.equal(head.status, 200);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(
+      requests.some((request) => request.url.endsWith('/torrents')),
+      false
+    );
+
+    const get = await fetch(`${server.baseUrl}/stream/movie/tt0133093.json`);
+    assert.equal(get.status, 200);
+    await waitFor(() =>
+      requests.some((request) => request.url.endsWith('/torrents'))
+    );
+    const prefetch = requests.find((request) => request.url.endsWith('/torrents'));
+    assert.deepEqual(prefetch.body, { action: 'get', hash: HASH });
   } finally {
     await server.close();
   }

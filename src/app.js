@@ -6,16 +6,18 @@ const { createTorrentioService } = require('./services/torrentio');
 const { createTorrServerResolver } = require('./services/torrserver');
 const { createAddon } = require('./addon');
 const { createMoisaHandler } = require('./http/handler');
+const { createKeepAliveFetch } = require('./utils/keepaliveFetch');
 
 function createApp({
   env = process.env,
   config: configOverrides,
-  fetchImpl = globalThis.fetch,
+  fetchImpl,
   logger: loggerOverride,
   now = Date.now,
   sleep
 } = {}) {
   const baseConfig = loadConfig(env);
+  const requestFetch = fetchImpl || createKeepAliveFetch();
   const config = configOverrides
     ? Object.freeze({ ...baseConfig, ...configOverrides })
     : baseConfig;
@@ -28,7 +30,7 @@ function createApp({
     cacheTtlMs: config.torrentioCacheTtlMs,
     cacheMaxEntries: config.torrentioCacheMaxEntries,
     cacheMaxBytes: config.torrentioCacheMaxBytes,
-    fetchImpl,
+    fetchImpl: requestFetch,
     logger,
     now
   });
@@ -38,7 +40,7 @@ function createApp({
     requestTimeoutMs: config.torrServerRequestTimeoutMs,
     pollIntervalMs: config.torrServerPollIntervalMs,
     resolveTimeoutMs: config.torrServerResolveTimeoutMs,
-    fetchImpl,
+    fetchImpl: requestFetch,
     logger,
     now,
     sleep

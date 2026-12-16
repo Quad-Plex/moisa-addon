@@ -255,7 +255,7 @@ function createMoisaHandler({
         const response = await addon.handleStream({
           type,
           id,
-          extra: { _base: requestBaseUrl }
+          extra: { _base: requestBaseUrl, prefetch: !headOnly }
         });
         sendJson(res, 200, response, headOnly);
         return;

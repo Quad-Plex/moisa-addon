@@ -165,7 +165,10 @@ async function fetchJson(
         if (err.url === undefined) err.url = url;
         throw err;
       }
-      if (err && (err.name === 'AbortError' || err.code === 'ABORT_ERR')) {
+      if (
+        controller.signal.aborted ||
+        (err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'))
+      ) {
         throw new HttpError(`Request timed out after ${timeoutMs}ms`, { url });
       }
       throw new HttpError(`Failed to read response: ${err?.message || String(err)}`, {

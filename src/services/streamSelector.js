@@ -23,6 +23,18 @@ const AUDIO_KEYWORD_REGEX = /\baudio\b/i;
 const STANDALONE_SUBTITLE_LINE_REGEX =
   /^\s*(?:(?:multi\s+)?subs?|subtitles?|subbed|subtitled)\s*(?::|-)?\s*$/i;
 const SHORT_CODE_BRACKET_REGEX = /\[\s*[A-Z]{2}(?:\s*[-/,]\s*[A-Z]{2})*\s*\]/g;
+const CAM_RELEASE_REGEX =
+  /(?:^|[^a-z0-9])(?:cam|hdcam|ts|telesync|scr|screener|dvdscr|hdts|hdtc)(?:[-. ]?rip)?(?:[^a-z0-9]|$)/i;
+const RESOLUTION_REGEX =
+  /(?:^|[^a-z0-9])(\d{3,4})[pi](?:[^a-z0-9]|$)/gi;
+const UHD_REGEX = /(?:^|[^a-z0-9])(?:4k|uhd)(?:[^a-z0-9]|$)/i;
+const SD_FALLBACK_REGEX =
+  /(?:^|[^a-z0-9])(?:dvdrip|dvd|hdtv|hdtvrip|xvid|divx)(?:[^a-z0-9]|$)/i;
+const REMUX_SOURCE_REGEX = /\b(?:bd)?remux\b/i;
+const BLURAY_SOURCE_REGEX = /\b(?:bluray|blu-ray|bdrip|brrip|bdremux)\b/i;
+const WEB_SOURCE_REGEX = /\b(?:web-dl|webrip|web)\b/i;
+const HDTV_SOURCE_REGEX = /\b(?:hdtv|hdtvrip|dvdrip|dvd)\b/i;
+const HDR_REGEX = /\b(?:hdr|hdr10\+?|dolby vision|dovi|dv)\b/i;
 
 function addTokens(text, target, { allowShortCodes = false } = {}) {
   const tokenText = text.replace(SHORT_CODE_BRACKET_REGEX, ' ');
@@ -66,15 +78,24 @@ function detectAudioLanguages(candidate) {
   const audioFlagLangs = new Set();
   const plainFlagLangs = new Set();
   const lines = [];
+  const seenLines = new Set();
+  const addLines = (value) => {
+    if (!value) return;
+    for (const line of String(value).split(/\r?\n/)) {
+      if (!line || seenLines.has(line)) continue;
+      seenLines.add(line);
+      lines.push(line);
+    }
+  };
 
-  if (candidate.name) lines.push(...String(candidate.name).split(/\r?\n/));
-  if (candidate.title) lines.push(...String(candidate.title).split(/\r?\n/));
+  addLines(candidate.name);
+  addLines(candidate.title);
   const filename =
     candidate.behaviorHints &&
     typeof candidate.behaviorHints.filename === 'string'
       ? candidate.behaviorHints.filename
       : '';
-  if (filename) lines.push(...filename.split(/\r?\n/));
+  addLines(filename);
 
   const candidateHasAudioKeyword = lines.some((line) =>
     AUDIO_KEYWORD_REGEX.test(line)
@@ -108,38 +129,41 @@ function detectAudioLanguages(candidate) {
       }
     }
 
-    let cleaned = line.replace(SUBTITLE_GROUP_REGEX, (_match, group) => {
-      addTokens(group, subtitleLangs, { allowShortCodes: true });
-      return ' ';
-    });
-    cleaned = cleaned.replace(SUBTITLE_PREFIX_REGEX, (_match, group) => {
-      addTokens(group, subtitleLangs, { allowShortCodes: true });
-      return ' ';
-    });
-    cleaned = cleaned.replace(BARE_SUBTITLE_REGEX, (_match, group) => {
-      addTokens(group, subtitleLangs, { allowShortCodes: true });
-      return ' ';
-    });
-    cleaned = cleaned.replace(
-      SUBTITLE_SUFFIX_REGEX,
-      (match, word, offset, whole) => {
-        // A trailing ".Subs" after multiple language tags (e.g.
-        // "iTA.ENG.Subs") marks subtitles for a multi-language audio release;
-        // keep the language tokens rather than stripping "ENG" as subtitles.
-        const before = whole.slice(0, offset);
-        const previousToken = /[A-Za-z]{2,12}[.\s_+-]+$/.exec(before);
-        if (previousToken) {
-          const token = previousToken[0]
-            .replace(/[.\s_+-]+$/, '')
-            .toLowerCase();
-          if (LANGUAGE_TOKENS.has(token)) return match;
-        }
-        const language = LANGUAGE_TOKENS.get(word.toLowerCase());
-        if (!language) return match;
-        subtitleLangs.add(language);
+    let cleaned = line;
+    if (hasSubtitleKeyword) {
+      cleaned = cleaned.replace(SUBTITLE_GROUP_REGEX, (_match, group) => {
+        addTokens(group, subtitleLangs, { allowShortCodes: true });
         return ' ';
-      }
-    );
+      });
+      cleaned = cleaned.replace(SUBTITLE_PREFIX_REGEX, (_match, group) => {
+        addTokens(group, subtitleLangs, { allowShortCodes: true });
+        return ' ';
+      });
+      cleaned = cleaned.replace(BARE_SUBTITLE_REGEX, (_match, group) => {
+        addTokens(group, subtitleLangs, { allowShortCodes: true });
+        return ' ';
+      });
+      cleaned = cleaned.replace(
+        SUBTITLE_SUFFIX_REGEX,
+        (match, word, offset, whole) => {
+          // A trailing ".Subs" after multiple language tags (e.g.
+          // "iTA.ENG.Subs") marks subtitles for a multi-language audio release;
+          // keep the language tokens rather than stripping "ENG" as subtitles.
+          const before = whole.slice(0, offset);
+          const previousToken = /[A-Za-z]{2,12}[.\s_+-]+$/.exec(before);
+          if (previousToken) {
+            const token = previousToken[0]
+              .replace(/[.\s_+-]+$/, '')
+              .toLowerCase();
+            if (LANGUAGE_TOKENS.has(token)) return match;
+          }
+          const language = LANGUAGE_TOKENS.get(word.toLowerCase());
+          if (!language) return match;
+          subtitleLangs.add(language);
+          return ' ';
+        }
+      );
+    }
     addTokens(cleaned, audioTextLangs);
   }
 
@@ -196,27 +220,20 @@ function parseQualityScore(candidate) {
   const filename = String(behaviorHints.filename || '');
   const bingeGroup = String(behaviorHints.bingeGroup || '');
   const haystack = [name, title, filename, bingeGroup].join('\n');
-  const separated = (pattern) =>
-    new RegExp(`(?:^|[^a-z0-9])(?:${pattern})(?:[^a-z0-9]|$)`, 'i');
 
-  if (
-    separated(
-      '(?:cam|hdcam|ts|telesync|scr|screener|dvdscr|hdts|hdtc)(?:[-. ]?rip)?'
-    ).test(haystack)
-  ) {
+  if (CAM_RELEASE_REGEX.test(haystack)) {
     return 0;
   }
 
   let maxResolution = 0;
-  for (const match of haystack.matchAll(
-    /(?:^|[^a-z0-9])(\d{3,4})[pi](?:[^a-z0-9]|$)/gi
-  )) {
+  RESOLUTION_REGEX.lastIndex = 0;
+  for (const match of haystack.matchAll(RESOLUTION_REGEX)) {
     const value = Number(match[1]);
     if (Number.isFinite(value) && value > maxResolution) {
       maxResolution = value;
     }
   }
-  if (separated('4k|uhd').test(haystack)) {
+  if (UHD_REGEX.test(haystack)) {
     maxResolution = Math.max(maxResolution, 2160);
   }
 
@@ -226,25 +243,19 @@ function parseQualityScore(candidate) {
   else if (maxResolution >= 1080) resolutionTier = 3;
   else if (maxResolution >= 720) resolutionTier = 2;
   else if (maxResolution > 0) resolutionTier = 1;
-  else if (separated('dvdrip|dvd|hdtv|hdtvrip|xvid|divx').test(haystack)) {
+  else if (SD_FALLBACK_REGEX.test(haystack)) {
     resolutionTier = 1;
   } else {
     resolutionTier = 0;
   }
 
   let sourceRank = 0;
-  if (/\b(?:bd)?remux\b/i.test(haystack)) sourceRank = 4;
-  else if (/\b(?:bluray|blu-ray|bdrip|brrip|bdremux)\b/i.test(haystack)) {
-    sourceRank = 3;
-  } else if (/\b(?:web-dl|webrip|web)\b/i.test(haystack)) {
-    sourceRank = 2;
-  } else if (/\b(?:hdtv|hdtvrip|dvdrip|dvd)\b/i.test(haystack)) {
-    sourceRank = 1;
-  }
+  if (REMUX_SOURCE_REGEX.test(haystack)) sourceRank = 4;
+  else if (BLURAY_SOURCE_REGEX.test(haystack)) sourceRank = 3;
+  else if (WEB_SOURCE_REGEX.test(haystack)) sourceRank = 2;
+  else if (HDTV_SOURCE_REGEX.test(haystack)) sourceRank = 1;
 
-  const hdrRank = /\b(?:hdr|hdr10\+?|dolby vision|dovi|dv)\b/i.test(haystack)
-    ? 1
-    : 0;
+  const hdrRank = HDR_REGEX.test(haystack) ? 1 : 0;
 
   return resolutionTier * 100 + sourceRank * 10 + hdrRank;
 }

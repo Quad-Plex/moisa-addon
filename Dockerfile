@@ -15,7 +15,9 @@ ENV PORT=8080 \
     TORRENTIO_BASE=https://torrentio.strem.fun \
     TORRENTIO_PATH_PREFIX=qualityfilter=threed,480p,scr,cam,unknown \
     TORRSERVER_URL=http://127.0.0.1:8090 \
-    TORRSERVER_INTERNAL_URL=http://127.0.0.1:8090
+    TORRSERVER_INTERNAL_URL=http://127.0.0.1:8090 \
+    TORRSERVER_POLL_INTERVAL_MS=100 \
+    STREAM_PREFETCH_COUNT=1
 
 EXPOSE 8080
 

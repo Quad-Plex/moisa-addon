@@ -212,7 +212,12 @@ function loadConfig(env = process.env) {
       'http://127.0.0.1:8090'
     ),
     torrServerRequestTimeoutMs: 3000,
-    torrServerPollIntervalMs: 350,
+    torrServerPollIntervalMs: parseInteger(
+      env,
+      'TORRSERVER_POLL_INTERVAL_MS',
+      100,
+      { min: 25, max: 5000 }
+    ),
     torrServerResolveTimeoutMs: 8000,
 
     selfBaseUrl: parseHttpUrl(env, 'SELF_BASE_URL', undefined, { optional: true }),
@@ -227,6 +232,10 @@ function loadConfig(env = process.env) {
       max: 1000000000
     }),
     streamSortKeys: parseStreamSortKeys(env),
+    streamPrefetchCount: parseInteger(env, 'STREAM_PREFETCH_COUNT', 1, {
+      min: 0,
+      max: 10
+    }),
     maxStreams: parseStreamMaxResults(env),
     logLevel: parseLogLevel(env)
   });

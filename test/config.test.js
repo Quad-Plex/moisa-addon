@@ -19,13 +19,14 @@ test('loadConfig returns validated defaults', () => {
     torrServerUrl: 'http://127.0.0.1:8090',
     torrServerInternalUrl: 'http://127.0.0.1:8090',
     torrServerRequestTimeoutMs: 3000,
-    torrServerPollIntervalMs: 350,
+    torrServerPollIntervalMs: 100,
     torrServerResolveTimeoutMs: 8000,
     selfBaseUrl: undefined,
     streamLanguages: ['ger', 'eng'],
     streamAllowUnknownLanguages: false,
     streamMinSeeders: 0,
     streamSortKeys: ['quality', 'seeders'],
+    streamPrefetchCount: 1,
     maxStreams: 10,
     logLevel: 'info'
   });
@@ -46,11 +47,13 @@ test('loadConfig parses and normalizes environment overrides', () => {
     TORRENTIO_CACHE_MAX_BYTES: '1048576',
     TORRSERVER_URL: 'http://192.168.2.206:8093/ts/',
     TORRSERVER_INTERNAL_URL: 'http://127.0.0.1:8090/',
+    TORRSERVER_POLL_INTERVAL_MS: '250',
     SELF_BASE_URL: 'https://addon.example/moisa/',
     STREAM_LANGUAGES: 'ger, eng',
     STREAM_ALLOW_UNKNOWN_LANGUAGES: 'false',
     STREAM_MIN_SEEDERS: '3',
     STREAM_SORT_KEYS: ' seeders , quality ',
+    STREAM_PREFETCH_COUNT: '3',
     STREAM_MAX_RESULTS: '10',
     LOG_LEVEL: ' DEBUG '
   });
@@ -70,6 +73,8 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.equal(config.streamAllowUnknownLanguages, false);
   assert.equal(config.streamMinSeeders, 3);
   assert.deepEqual(config.streamSortKeys, ['seeders', 'quality']);
+  assert.equal(config.torrServerPollIntervalMs, 250);
+  assert.equal(config.streamPrefetchCount, 3);
   assert.equal(config.maxStreams, 10);
   assert.equal(config.logLevel, 'debug');
 });
@@ -135,6 +140,10 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ TORRENTIO_CACHE_TTL_MS: '-1' }, /TORRENTIO_CACHE_TTL_MS/],
     [{ TORRENTIO_CACHE_MAX_ENTRIES: '0' }, /TORRENTIO_CACHE_MAX_ENTRIES must be between/],
     [{ TORRENTIO_CACHE_MAX_BYTES: '100' }, /TORRENTIO_CACHE_MAX_BYTES must be between/],
+    [{ TORRSERVER_POLL_INTERVAL_MS: '10' }, /TORRSERVER_POLL_INTERVAL_MS must be between/],
+    [{ TORRSERVER_POLL_INTERVAL_MS: '6000' }, /TORRSERVER_POLL_INTERVAL_MS must be between/],
+    [{ STREAM_PREFETCH_COUNT: '-1' }, /STREAM_PREFETCH_COUNT must be (an integer|between)/],
+    [{ STREAM_PREFETCH_COUNT: '11' }, /STREAM_PREFETCH_COUNT must be between/],
     [{ MAX_STREAMS: '101' }, /MAX_STREAMS must be between/],
     [{ STREAM_MAX_RESULTS: '0' }, /STREAM_MAX_RESULTS must be between/],
     [{ STREAM_LANGUAGES: '' }, /at least one language/],

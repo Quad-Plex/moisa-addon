@@ -91,7 +91,9 @@ function createTorrServerResolver({
       });
     } catch (err) {
       if (err && err.status !== undefined) {
-        logger?.warn?.('TorrServer API HTTP error', {
+        const log =
+          err.status === 400 || err.status === 404 ? 'debug' : 'warn';
+        logger?.[log]?.('TorrServer API HTTP error', {
           action: payload.action,
           status: err.status
         });

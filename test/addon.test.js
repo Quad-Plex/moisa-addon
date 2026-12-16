@@ -32,6 +32,7 @@ function baseConfig(overrides = {}) {
     streamAllowUnknownLanguages: false,
     streamMinSeeders: 0,
     streamSortKeys: ['quality', 'seeders'],
+    streamPrefetchCount: 0,
     maxStreams: 25,
     logLevel: 'silent',
     ...overrides
@@ -411,6 +412,114 @@ test('handleStream wires language order, sort keys, seeder floor, unknown policy
         entry[2].languageFilteredCount === 1
     )
   );
+});
+
+
+test('handleStream memoizes selection for reused Torrentio arrays', async () => {
+  const logger = silentLogger();
+  const candidates = [
+    {
+      infoHash: HASH,
+      name: 'T',
+      title: 'Movie.2024.1080p.WEB-DL\n👤 10\n🇩🇪',
+      fileIdx: 0
+    }
+  ];
+  const addon = createAddon({
+    config: baseConfig(),
+    torrentio: { getStreams: async () => candidates },
+    torrServer: { resolveFileId: async () => 1 },
+    logger
+  });
+  for (let i = 0; i < 2; i += 1) {
+    const result = await addon.handleStream({
+      type: 'movie',
+      id: 'tt1',
+      extra: { _base: 'http://host' }
+    });
+    assert.equal(result.streams.length, 1);
+  }
+  assert.equal(
+    logger.entries.filter(
+      (entry) => entry[0] === 'debug' && entry[1] === 'Stream candidates selected'
+    ).length,
+    1
+  );
+});
+
+test('handleStream prefetches top streams once, honors prefetch:false and retries failures', async () => {
+  const hashes = ['a'.repeat(40), 'b'.repeat(40), 'c'.repeat(40)];
+  const candidates = hashes.map((hash, index) => ({
+    infoHash: hash,
+    name: `Stream ${index + 1}`,
+    title: `Movie.2024.2160p.WEB-DL\n👤 ${10 - index}\n🇩🇪`,
+    behaviorHints: { filename: `Movie.${index + 1}.mkv` },
+    fileIdx: index
+  }));
+  let clock = 1000;
+  const calls = [];
+  const addon = createAddon({
+    config: baseConfig({ streamPrefetchCount: 2 }),
+    torrentio: { getStreams: async () => candidates },
+    torrServer: {
+      async resolveFileId(infoHash, filename) {
+        calls.push({ infoHash, filename });
+        return 1;
+      }
+    },
+    logger: silentLogger(),
+    now: () => clock
+  });
+  const extra = { _base: 'http://host' };
+
+  await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, [
+    { infoHash: hashes[0], filename: 'Movie.1.mkv' },
+    { infoHash: hashes[1], filename: 'Movie.2.mkv' }
+  ]);
+
+  await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 2);
+
+  await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host', prefetch: false }
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 2);
+
+  clock += 20_001;
+  await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 4);
+
+  let attempts = 0;
+  const failingLogger = silentLogger();
+  const failing = createAddon({
+    config: baseConfig({ streamPrefetchCount: 1 }),
+    torrentio: { getStreams: async () => candidates },
+    torrServer: {
+      async resolveFileId() {
+        attempts += 1;
+        throw new Error('temporarily offline');
+      }
+    },
+    logger: failingLogger
+  });
+  await failing.handleStream({ type: 'movie', id: 'tt1', extra });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 1);
+  assert.ok(
+    failingLogger.entries.some(
+      (entry) => entry[0] === 'debug' && entry[1] === 'Stream metadata prefetch failed'
+    )
+  );
+  await failing.handleStream({ type: 'movie', id: 'tt1', extra });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 2);
 });
 
 test('resolvePlayUrl uses the resolved TorrServer id and absolute URLs', async () => {

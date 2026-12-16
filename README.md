@@ -17,8 +17,11 @@ This is the `Quad-Plex/moisa-addon` fork of
 - **Environment-only configuration.** Legacy `?config=` manifest payloads and
   per-request overrides are ignored. Configure the addon through environment
   variables or your service unit.
-- **Zero runtime dependencies.** Native `fetch` replaces `axios` and
+- **Zero runtime dependencies.** Built-in Node HTTP(S) replaces `axios` and
   `stremio-addon-sdk`; the addon requires Node 20+ and has a tiny Docker image.
+  The default client is a keep-alive `http`/`https` transport, and the
+  language/quality selector runs on precompiled regexes with per-result
+  memoization.
 - **Self-hosted only.** Cloud/serverless deployment files are not included.
 - **TorrServer authentication is not implemented.** Use an unauthenticated
   TorrServer on an isolated/private network, or place an authenticated reverse
@@ -30,6 +33,10 @@ This is the `Quad-Plex/moisa-addon` fork of
 - **Configurable stream selection:** language filtering/preference (default
   German before English), quality and seeder parsing, deterministic sorting,
   minimum-seeder filtering, and a capped result list (default 10).
+- **Faster first playback:** after `/stream`, Moisa warms TorrServer metadata
+  for the top selected candidate(s) (`STREAM_PREFETCH_COUNT`) and polls new
+  metadata every 100 ms by default, so `/play` can resolve from a warm torrent
+  instead of waiting for DHT/tracker metadata after the click.
 
 ### Features
 
@@ -38,7 +45,11 @@ This is the `Quad-Plex/moisa-addon` fork of
   avoiding subtitle/readme mix-ups in multi-file torrents.
 - Caches valid Torrentio responses in memory for 5 minutes by default, bounded
   by entry count (200), byte budget (32 MiB), and concurrent upstream requests
-  (32 per process). Concurrent requests for the same title are coalesced.
+  (32 per process). Concurrent requests for the same title are coalesced, and
+  derived stream selection is memoized per cached candidate array.
+- Reuses persistent HTTP(S) connections for Torrentio and TorrServer through a
+  built-in keep-alive transport (gzip/deflate/brotli decoding, streaming byte
+  limits, timeout aborts, redirect handling).
 - Environment-only configuration: request parameters cannot override the
   TorrServer URL, Torrentio path prefix, stream language/ranking rules, or any
   other setting.
@@ -48,6 +59,10 @@ This is the `Quad-Plex/moisa-addon` fork of
   markers and explicitly foreign-language releases are excluded; releases with
   no recognizable language marker are excluded by default and can be appended
   after known languages with `STREAM_ALLOW_UNKNOWN_LANGUAGES=true`.
+- Prefetches metadata for the top `STREAM_PREFETCH_COUNT` selected streams
+  asynchronously (default `1`, set `0` to disable; skipped for `HEAD`). Errors
+  are logged at debug level and never delay or fail `/stream`; repeated
+  prefetch requests for the same hash/filename are deduplicated for 20 seconds.
 - Validates all inputs, enforces byte limits while reading responses, applies
   HTTP timeouts, streams static assets instead of buffering them, and serves
   assets only from the bundled `assets/` directory.
@@ -61,8 +76,9 @@ This is the `Quad-Plex/moisa-addon` fork of
 - Node.js **20 or newer** (current host compatibility; Node 22/24 LTS
   recommended) or Docker
 - A reachable TorrServer instance
-- Outbound HTTPS access to Torrentio from the Moisa host (direct egress; Node's
-  built-in `fetch` does not honor `HTTP_PROXY`/`HTTPS_PROXY`)
+- Outbound HTTPS access to Torrentio from the Moisa host (direct egress; the
+  built-in keep-alive transport, like Node's native `fetch`, does not honor
+  `HTTP_PROXY`/`HTTPS_PROXY`)
 
 ### Configuration
 
@@ -82,12 +98,14 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `TORRENTIO_CACHE_MAX_BYTES` | `33554432` | Maximum total cached Torrentio JSON bytes (`1024-268435456`) |
 | `TORRSERVER_URL` | `http://127.0.0.1:8090` | TorrServer URL returned to Stremio in `/play` redirects; absolute URL or root-relative path like `/ts` resolved per request |
 | `TORRSERVER_INTERNAL_URL` | `http://127.0.0.1:8090` | TorrServer API URL called by Moisa to resolve file IDs (must be reachable from Moisa) |
+| `TORRSERVER_POLL_INTERVAL_MS` | `100` | Poll interval while waiting for TorrServer metadata after adding a torrent (`25-5000`) |
 | `SELF_BASE_URL` | request `Host` | Optional public base URL for manifest logo and generated `/play` links (e.g. behind a path prefix) |
 | `STREAM_LANGUAGES` | `ger,eng` | Ordered language preference; streams must contain at least one of these audio languages, and the first matching language is always preferred over later ones. Aliases like `german`, `de`, `english`, `en` are accepted and normalized to `ger`/`eng`. |
 | `STREAM_ALLOW_UNKNOWN_LANGUAGES` | `false` | Whether candidates with no language evidence are included after known languages (explicitly foreign-language candidates are still excluded) |
 | `STREAM_MIN_SEEDERS` | `0` | Minimum parsed seeder count required to include a stream (`0-1000000000`) |
 | `STREAM_SORT_KEYS` | `quality,seeders` | Ordered sort keys within each language preference group; supported keys are `quality` and `seeders` (e.g. `seeders,quality` to prioritize healthy torrents first) |
 | `STREAM_MAX_RESULTS` | `10` | Maximum streams returned per request (`1-100`); legacy `MAX_STREAMS` is accepted as an alias when `STREAM_MAX_RESULTS` is empty/unset (the bundled Compose file forwards both) |
+| `STREAM_PREFETCH_COUNT` | `1` | Number of top selected streams whose torrent metadata is warmed in TorrServer after `/stream` returns (`0-10`; `0` disables; never runs for `HEAD`) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`, or `silent` |
 
 `TORRSERVER_URL` is sent to the Stremio client, while
@@ -142,16 +160,27 @@ whose title contains a language word).
 
 - `/stream/:type/:id.json` asks Torrentio for candidates and returns stream
   entries whose URL points back to Moisa (`/play?...`). The redirect to
-  TorrServer happens on playback.
+  TorrServer happens on playback. After a successful `GET /stream`, Moisa
+  starts a background lookup/add (`POST /torrents` `get`/`add`, same resolver)
+  for the top `STREAM_PREFETCH_COUNT` candidates so their metadata and peer
+  handshakes start before the click; this only warms TorrServer metadata (no
+  file/payload download or `preload`) and TorrServer drops idle torrents after
+  its disconnect timeout. The prefetch is deduplicated per `infoHash:filename`
+  for 20 s, does not block `/stream`, is skipped for `HEAD`, and errors are
+  logged at debug level. Set `STREAM_PREFETCH_COUNT=0` to disable it.
 - Torrentio's `fileIdx` is 0-based in the scraper's torrent order, while
   TorrServer exposes 1-based IDs sorted by path. On `/play`, Moisa calls
   `TORRSERVER_INTERNAL_URL` (`POST /torrents` with `action: "get"`/`"add"`),
   matches Torrentio's `behaviorHints.filename` against TorrServer `file_stats`
   video paths, and redirects with the matching ID. If metadata is not loaded
-  yet, it adds the torrent and polls for up to 8 seconds (bounded by the
-  overall deadline). If the API is unavailable it falls back to the old
-  `fileIdx + 1` guess with a warning. Empty/plain-text 2xx TorrServer responses
-  are tolerated; 401/429/5xx responses fail fast to the fallback.
+  yet, it adds the torrent and polls every `TORRSERVER_POLL_INTERVAL_MS`
+  (default 100 ms) for up to 8 seconds (bounded by the overall deadline). If
+  the API is unavailable or metadata does not arrive in time it falls back to
+  the old `fileIdx + 1` guess with a warning. Empty/plain-text 2xx TorrServer
+  responses are tolerated; 401/429/5xx responses fail fast to the fallback.
+  After `/stream`, metadata for the top selected candidate(s) is prefetched in
+  the background (see above) and `/play` coalesces with an in-flight prefetch
+  for the same hash/filename.
 - Subtitles and readme files are never chosen by exact filename matches; the
   fallback is the largest recognized video file, or the largest usable file if
   no recognized video extension exists.
@@ -222,9 +251,10 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `TORRENTIO_CACHE_TTL_MS`, `TORRENTIO_CACHE_MAX_ENTRIES`,
 `TORRENTIO_CACHE_MAX_BYTES`, `TORRSERVER_URL`,
 `TORRSERVER_INTERNAL_URL` (defaults to `http://torrserver:8090`),
-`SELF_BASE_URL`, `STREAM_LANGUAGES`, `STREAM_ALLOW_UNKNOWN_LANGUAGES`,
-`STREAM_MIN_SEEDERS`, `STREAM_SORT_KEYS`, `STREAM_MAX_RESULTS` (plus legacy
-`MAX_STREAMS` when `STREAM_MAX_RESULTS` is empty), and `LOG_LEVEL`.
+`TORRSERVER_POLL_INTERVAL_MS`, `SELF_BASE_URL`, `STREAM_LANGUAGES`,
+`STREAM_ALLOW_UNKNOWN_LANGUAGES`, `STREAM_MIN_SEEDERS`, `STREAM_SORT_KEYS`,
+`STREAM_MAX_RESULTS` (plus legacy `MAX_STREAMS` when `STREAM_MAX_RESULTS` is
+empty), `STREAM_PREFETCH_COUNT`, and `LOG_LEVEL`.
 
 A standalone image can also be built directly:
 
@@ -248,13 +278,15 @@ npm test
 ```
 
 The test suite uses Node's built-in test runner and covers configuration
-validation (including stream filters/ranking), incremental response-size limits
-and timeouts, Torrentio caching/coalescing/concurrency/byte budgets, language
-detection and subtitle/audio disambiguation, quality/seeder parsing and
-selection, TorrServer file-ID resolution and error handling, `/play` redirects
-(absolute and root-relative TorrServer URLs), path-prefixed and `SELF_BASE_URL`
-deployments, static assets, input validation, server startup/shutdown, and
-HTTP error handling. GitHub Actions runs tests on Node 20, 22, and 24 plus
+validation (including stream filters/ranking and prefetch/poll settings),
+incremental response-size limits and timeouts, keep-alive connection reuse,
+gzip/brotli decoding, redirects and aborted response reads, Torrentio
+caching/coalescing/concurrency/byte budgets, language detection and
+subtitle/audio disambiguation, quality/seeder parsing and selection plus
+selection memoization and prefetch deduplication, TorrServer file-ID resolution
+and error handling, `/play` redirects (absolute and root-relative TorrServer
+URLs), path-prefixed and `SELF_BASE_URL` deployments, static assets, input
+validation, server startup/shutdown, and HTTP error handling. GitHub Actions runs tests on Node 20, 22, and 24 plus
 `docker compose config` and `docker build`.
 
 Project layout:
@@ -269,7 +301,8 @@ src/services/torrserver.js    TorrServer metadata lookup, deadline, file-id pick
 src/services/streamSelector.js Language/quality/seeder filtering and ranking
 src/http/handler.js           HTTP routes, streaming assets, validation, headers
 src/http/configure.html       Configuration/install page
-src/utils/http.js             Native fetch JSON helper with timeout/byte limits
+src/utils/http.js             Fetch JSON helper with timeout/byte limits
+src/utils/keepaliveFetch.js   Zero-dependency keep-alive HTTP(S) fetch transport
 src/utils/languages.js        Language aliases, flags, and token maps
 src/utils/logger.js           Leveled console logger
 src/utils/validation.js       Input validators
