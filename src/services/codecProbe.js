@@ -155,7 +155,6 @@ function runFfprobe({
       }
       finish({ ok: false, reason: 'timeout' });
     }, timeoutMs);
-    timer.unref?.();
 
     child.stdout.on('data', (chunk) => {
       if (settled) return;
@@ -426,7 +425,6 @@ function createCodecProbe({
           Promise.allSettled(pending),
           new Promise((resolve) => {
             timer = setTimeout(resolve, budget);
-            timer.unref?.();
           })
         ]);
       } finally {

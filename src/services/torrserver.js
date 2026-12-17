@@ -268,7 +268,6 @@ function createTorrServerResolver({
     let timer;
     const timeout = new Promise((resolve) => {
       timer = setTimeout(() => resolve({ id: null, status: null }), timeoutMs);
-      timer.unref?.();
     });
     return Promise.race([promise, timeout]).finally(() => {
       if (timer) clearTimeout(timer);
