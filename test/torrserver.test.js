@@ -498,3 +498,65 @@ test('resolveFileId re-adds a newly added torrent that disappears during polling
   assert.equal(id, 2);
   assert.deepEqual(actions, ['get', 'add', 'get', 'add', 'get']);
 });
+
+test('resolveFileIdWithStatus shares one job and races each caller deadline', async () => {
+  let fetchCount = 0;
+  let releaseNormal;
+  const resolver = makeResolver(
+    async (_url, init) => {
+      fetchCount += 1;
+      const payload = JSON.parse(init.body);
+      if (payload.action === 'get') {
+        return new Promise((resolve) => {
+          releaseNormal = () => resolve(jsonResponse({ file_stats: FILES }));
+        });
+      }
+      return jsonResponse({ status: 'ok' });
+    },
+    {
+      resolveTimeoutMs: 5000,
+      pollIntervalMs: 10,
+      requestTimeoutMs: 500
+    }
+  );
+
+  const normal = resolver.resolveFileIdWithStatus('a'.repeat(40), 'Movie.mkv');
+  const quick = await resolver.resolveFileIdWithStatus('a'.repeat(40), 'Movie.mkv', {
+    timeoutMs: 25
+  });
+  assert.deepEqual(quick, { id: null, status: null });
+  assert.equal(fetchCount, 1);
+  releaseNormal();
+  const resolved = await normal;
+  assert.equal(resolved.id, 2);
+  assert.equal(fetchCount, 1);
+});
+
+test('a probe-started metadata job continues after a shorter prefetch deadline and is reused', async () => {
+  let fetchCount = 0;
+  let release;
+  const resolver = makeResolver(
+    async (_url, init) => {
+      fetchCount += 1;
+      const payload = JSON.parse(init.body);
+      if (payload.action === 'get') {
+        return new Promise((resolve) => {
+          release = () => resolve(jsonResponse({ file_stats: FILES }));
+        });
+      }
+      return jsonResponse({ status: 'ok' });
+    },
+    { resolveTimeoutMs: 25, pollIntervalMs: 10, requestTimeoutMs: 500 }
+  );
+
+  const probe = resolver.resolveFileIdWithStatus('a'.repeat(40), 'Movie.mkv', {
+    timeoutMs: 200
+  });
+  const prefetch = await resolver.resolveFileIdWithStatus('a'.repeat(40), 'Movie.mkv');
+  assert.deepEqual(prefetch, { id: null, status: null });
+  assert.equal(fetchCount, 1);
+  release();
+  const resolved = await probe;
+  assert.equal(resolved.id, 2);
+  assert.equal(fetchCount, 1);
+});

@@ -204,10 +204,11 @@ function detectAudioLanguages(candidate) {
   return result;
 }
 
-function parseSeeders(candidate) {
-  const title = String(candidate.title || '');
+function parseSeederInfo(candidate) {
+  const title = String(candidate?.title || '');
+  if (!title.includes('👤')) return { known: false, count: 0 };
   const match = /👤\s*([\d.,]+)\s*([kKmM]?)/u.exec(title);
-  if (!match) return 0;
+  if (!match) return { known: true, count: 0 };
 
   const suffix = match[2].toLowerCase();
   const raw = match[1];
@@ -219,11 +220,56 @@ function parseSeeders(candidate) {
         : raw.replace(',', '.');
     }
     const value = Number(normalized);
-    if (!Number.isFinite(value) || value < 0) return 0;
-    return Math.round(value * (suffix === 'k' ? 1000 : 1000000));
+    if (!Number.isFinite(value) || value < 0) {
+      return { known: true, count: 0 };
+    }
+    return { known: true, count: Math.round(value * (suffix === 'k' ? 1000 : 1000000)) };
   }
   const value = Number(raw.replace(/[.,]/g, ''));
-  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  return Number.isSafeInteger(value) && value >= 0
+    ? { known: true, count: value }
+    : { known: true, count: 0 };
+}
+
+function parseSeeders(candidate) {
+  return parseSeederInfo(candidate).count;
+}
+
+function parseSizeBytes(candidate) {
+  const title = String(candidate?.title || '');
+  const match = /💾\s*([\d.,]+)\s*(KB|MB|GB|TB)/iu.exec(title);
+  if (match) {
+    let raw = match[1];
+    if (raw.includes(',') && raw.includes('.')) {
+      const lastComma = raw.lastIndexOf(',');
+      const lastDot = raw.lastIndexOf('.');
+      raw =
+        lastComma > lastDot
+          ? raw.replace(/\./g, '').replace(',', '.')
+          : raw.replace(/,/g, '');
+    } else if (raw.includes(',')) {
+      raw = /^\d{1,3}(,\d{3})+$/.test(raw)
+        ? raw.replace(/,/g, '')
+        : raw.replace(',', '.');
+    }
+    const value = Number(raw);
+    if (Number.isFinite(value) && value > 0) {
+      const units = { KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3, TB: 1024 ** 4 };
+      return Math.round(value * units[match[2].toUpperCase()]);
+    }
+  }
+  const videoSize =
+    candidate && candidate.behaviorHints
+      ? candidate.behaviorHints.videoSize
+      : undefined;
+  if (
+    typeof videoSize === 'number' &&
+    Number.isFinite(videoSize) &&
+    videoSize > 0
+  ) {
+    return Math.round(videoSize);
+  }
+  return null;
 }
 
 function parseQualityBreakdown(candidate) {
@@ -290,6 +336,7 @@ function selectStreamCandidates(
     minSeeders = 0,
     qualitySeedFloors = {},
     heavyRemuxMinSeeders = 0,
+    sizeDemotionBytes = 0,
     isUnhealthy = null,
     sortKeys,
     maxResults,
@@ -302,6 +349,7 @@ function selectStreamCandidates(
   let languageFilteredCount = 0;
   let seederFilteredCount = 0;
   let unhealthyFilteredCount = 0;
+  let unknownSeederCount = 0;
 
   for (let index = 0; index < candidates.length; index += 1) {
     const candidate = candidates[index];
@@ -332,16 +380,19 @@ function selectStreamCandidates(
       }
     }
 
-    const seeders = parseSeeders(candidate);
-    if (seeders < minSeeders) {
+    const seederInfo = parseSeederInfo(candidate);
+    const seeders = seederInfo.count;
+    const seedersKnown = seederInfo.known;
+    if (seedersKnown && seeders < minSeeders) {
       seederFilteredCount += 1;
       continue;
     }
+    if (!seedersKnown) unknownSeederCount += 1;
 
     const { qualityScore, resolutionTier, sourceRank } =
       parseQualityBreakdown(candidate);
     const floor = Number(qualitySeedFloors?.[resolutionTier] || 0);
-    const seedFloorFailed = floor > 0 && seeders < floor;
+    const seedFloorFailed = seedersKnown && floor > 0 && seeders < floor;
     const filename =
       candidate.behaviorHints &&
       typeof candidate.behaviorHints.filename === 'string'
@@ -355,18 +406,27 @@ function selectStreamCandidates(
       continue;
     }
     const remuxBelowFloor =
+      seedersKnown &&
       resolutionTier >= 5 &&
       sourceRank >= 4 &&
       heavyRemuxMinSeeders > 0 &&
       seeders < heavyRemuxMinSeeders;
+    const sizeBytes = parseSizeBytes(candidate);
+    const oversize =
+      sizeDemotionBytes > 0 &&
+      sizeBytes !== null &&
+      sizeBytes > sizeDemotionBytes;
 
     entries.push({
       candidate,
       languageRank,
       seeders,
+      seedersKnown,
       qualityScore,
       seedFloorFailed,
       remuxBelowFloor,
+      sizeBytes,
+      oversize,
       originalIndex: index
     });
   }
@@ -387,6 +447,7 @@ function selectStreamCandidates(
   }
 
   const demotionRank = (entry) => {
+    if (entry.oversize) return 3;
     if (entry.seedFloorFailed) return 2;
     if (entry.remuxBelowFloor) return 1;
     return 0;
@@ -417,6 +478,9 @@ function selectStreamCandidates(
   const remuxLowSeedDemotedCount = selected.filter(
     (entry) => !entry.seedFloorFailed && entry.remuxBelowFloor
   ).length;
+  const oversizeDemotedCount = selected.filter(
+    (entry) => entry.oversize
+  ).length;
   const summary = {
     ...context,
     total: candidates.length,
@@ -425,9 +489,11 @@ function selectStreamCandidates(
     languageFilteredCount,
     seederFilteredCount,
     unhealthyFilteredCount,
+    unknownSeederCount,
     fallbackOnlyFilteredCount,
     seedFloorDemotedCount,
-    remuxLowSeedDemotedCount
+    remuxLowSeedDemotedCount,
+    oversizeDemotedCount
   };
   if (selected.length === 0) {
     logger?.warn?.('Stream selection returned no candidates', summary);
@@ -441,6 +507,8 @@ function selectStreamCandidates(
 module.exports = {
   detectAudioLanguages,
   parseQualityScore,
+  parseSeederInfo,
   parseSeeders,
+  parseSizeBytes,
   selectStreamCandidates
 };

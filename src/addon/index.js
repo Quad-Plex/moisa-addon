@@ -11,6 +11,7 @@ const {
   detectAudioLanguages,
   selectStreamCandidates
 } = require('../services/streamSelector');
+const { codecCacheKey } = require('../services/codecProbe');
 
 const MAX_FILE_INDEX = 100000;
 const PREFETCH_TTL_MS = 20_000;
@@ -33,12 +34,26 @@ const MANIFEST = Object.freeze({
   version: pkg.version,
   name: 'Moisa',
   description:
-    'Stremio addon that resolves Torrentio streams through TorrServer with filename-based file selection and caching.',
+    'Stremio addon that resolves Torrentio and Comet streams through TorrServer with filename-based file selection and caching.',
   resources: ['stream'],
   types: ['movie', 'series'],
   idPrefixes: ['tt'],
   catalogs: []
 });
+
+/**
+ * Normalize Torrentio/Comet behaviorHints.filename to the basename TorrServer's
+ * file_stats paths can be matched against. Sources sometimes send a whole
+ * relative path (or a path longer than the 255-char URL limit); keeping the
+ * basename preserves filename-based file selection in both cases instead of
+ * silently falling back to the largest file.
+ */
+function normalizeFilenameHint(value) {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (!raw) return '';
+  const base = raw.split(/[\\/]/).pop().trim();
+  return base && validFilename(base) ? base : '';
+}
 
 function toNonNegativeInteger(value, max = MAX_FILE_INDEX) {
   if (value === undefined || value === null || value === '') return undefined;
@@ -51,19 +66,83 @@ function toNonNegativeInteger(value, max = MAX_FILE_INDEX) {
     : undefined;
 }
 
-function formatAudioLine(candidate) {
+const VIDEO_CODEC_LABELS = Object.freeze({
+  av1: 'AV1',
+  hevc: 'HEVC',
+  h264: 'H.264',
+  vp9: 'VP9',
+  vp8: 'VP8',
+  mpeg4: 'MPEG-4',
+  mpeg2video: 'MPEG-2',
+  vc1: 'VC-1'
+});
+const AUDIO_CODEC_LABELS = Object.freeze({
+  opus: 'Opus',
+  aac: 'AAC',
+  ac3: 'AC-3',
+  eac3: 'E-AC-3',
+  dts: 'DTS',
+  truehd: 'TrueHD',
+  flac: 'FLAC',
+  mp3: 'MP3',
+  vorbis: 'Vorbis',
+  aac_latm: 'AAC-LATM'
+});
+
+function formatVideoCodec(video) {
+  if (!video || !video.codec) return '';
+  const codec = VIDEO_CODEC_LABELS[video.codec] || video.codec.toUpperCase();
+  const parts = [codec];
+  if (video.bitDepth) parts.push(`${video.bitDepth}-bit`);
+  if (video.width && video.height) parts.push(`${video.width}x${video.height}`);
+  return parts.join(' ');
+}
+
+function formatAudioCodecs(audio) {
+  if (!Array.isArray(audio)) return '';
+  const labels = [];
+  for (const stream of audio) {
+    if (!stream || !stream.codec) continue;
+    const codec = AUDIO_CODEC_LABELS[stream.codec] || stream.codec.toUpperCase();
+    const label = stream.layout ? `${codec} ${stream.layout}` : codec;
+    if (!labels.includes(label)) labels.push(label);
+  }
+  if (labels.length === 0) return '';
+  if (labels.length <= 3) return labels.join(', ');
+  return `${labels.slice(0, 3).join(', ')} (+${labels.length - 3})`;
+}
+
+function formatCodecSummary(codec) {
+  if (!codec) return '';
+  if (codec.status === 'pending') return ' · Codec: probing';
+  if (codec.status !== 'ok') return ' · Codec: unavailable';
+  const parts = [];
+  const video = formatVideoCodec(codec.video);
+  const audio = formatAudioCodecs(codec.audio);
+  if (video) parts.push(`Video: ${video}`);
+  if (audio) parts.push(`Audio codec: ${audio}`);
+  if (parts.length === 0) return ' · Codec: unavailable';
+  return ` · ${parts.join(' · ')}`;
+}
+
+function formatAudioLine(candidate, codec) {
   const detected = detectAudioLanguages(candidate);
   const labels = [];
   for (const [language, label] of AUDIO_LANGUAGE_LABELS) {
     if (detected.languages.has(language)) labels.push(label);
   }
-  if (labels.length > 0) return `Audio: ${labels.join(' / ')}`;
-  return detected.hasSignal ? 'Audio: 🌐 Other' : 'Audio: ❓ Unknown';
+  const base =
+    labels.length > 0
+      ? `Audio: ${labels.join(' / ')}`
+      : detected.hasSignal
+        ? 'Audio: 🌐 Other'
+        : 'Audio: ❓ Unknown';
+  return `${base}${formatCodecSummary(codec)}`;
 }
 
-function formatStreamTitle(candidate, fallbackTitle) {
+function formatStreamTitle(candidate, fallbackTitle, codec) {
   const rawTitle = String(candidate?.title || fallbackTitle || 'Moisa stream');
-  const audioLine = formatAudioLine(candidate);
+  const audioLine = formatAudioLine(candidate, codec);
   const lines = rawTitle.split(/\r?\n/);
   const output = [];
   let placed = false;
@@ -141,6 +220,7 @@ function buildStremioStreams({
   season,
   episode,
   maxStreams,
+  codecs,
   logger
 }) {
   const streams = [];
@@ -167,12 +247,14 @@ function buildStremioStreams({
       typeof candidate.behaviorHints.filename === 'string'
         ? candidate.behaviorHints.filename
         : '';
-    const filename =
-      rawFilename && validFilename(rawFilename) ? rawFilename : '';
+    const filename = normalizeFilenameHint(rawFilename);
 
     const title = formatStreamTitle(
       candidate,
-      candidate.title || filename || candidate.name || 'Moisa stream'
+      candidate.title || filename || candidate.name || 'Moisa stream',
+      codecs instanceof Map
+        ? codecs.get(codecCacheKey(infoHash, filename))
+        : undefined
     );
     const name =
       candidate.name || (filename ? `Moisa • ${filename}` : 'Moisa');
@@ -208,6 +290,7 @@ function createAddon({
   torrentio,
   torrServer,
   streamWarmup,
+  codecProbe,
   logger,
   now = Date.now
 }) {
@@ -291,19 +374,15 @@ function createAddon({
   }
 
   function candidateFilename(candidate) {
-    const rawFilename =
-      candidate &&
-      candidate.behaviorHints &&
-      typeof candidate.behaviorHints.filename === 'string'
+    return normalizeFilenameHint(
+      candidate && candidate.behaviorHints
         ? candidate.behaviorHints.filename
-        : '';
-    return rawFilename && validFilename(rawFilename) ? rawFilename : '';
+        : ''
+    );
   }
 
   function healthKey(infoHash, filename) {
-    const normalizedFilename =
-      filename && validFilename(filename) ? filename : '';
-    return `${infoHash}:${normalizedFilename}`;
+    return `${infoHash}:${normalizeFilenameHint(filename)}`;
   }
 
   function pruneHealth(timestamp) {
@@ -621,7 +700,7 @@ function createAddon({
 
       const candidates = await torrentio.getStreams({ type, id });
       if (!candidates.length) {
-        logger?.warn?.('No streams returned from Torrentio', { type, id });
+        logger?.warn?.('No streams returned from stream sources', { type, id });
         return { streams: [] };
       }
 
@@ -640,6 +719,8 @@ function createAddon({
             minSeeders: config.streamMinSeeders,
             qualitySeedFloors: config.streamQualitySeedFloors || {},
             heavyRemuxMinSeeders: config.streamHeavyRemuxMinSeeders || 0,
+            sizeDemotionBytes:
+              Math.max(0, Number(config.streamSizeDemotionGb) || 0) * 1024 ** 3,
             isUnhealthy: (candidate, infoHash, filename) =>
               isUnhealthySwarm(infoHash, filename),
             sortKeys: config.streamSortKeys,
@@ -655,6 +736,63 @@ function createAddon({
         return { streams: [] };
       }
 
+      const prefetchEnabled = !extra || extra.prefetch !== false;
+      let codecs;
+      if (
+        codecProbe &&
+        typeof codecProbe.probeCandidates === 'function' &&
+        prefetchEnabled
+      ) {
+        const probeCandidates = selectedCandidates
+          .slice(0, config.maxStreams)
+          .map((candidate) => {
+            const infoHash =
+              typeof candidate?.infoHash === 'string'
+                ? candidate.infoHash.trim().toLowerCase()
+                : '';
+            const rawFilename =
+              candidate?.behaviorHints &&
+              typeof candidate.behaviorHints.filename === 'string'
+                ? candidate.behaviorHints.filename
+                : '';
+            return {
+              infoHash,
+              filename: normalizeFilenameHint(rawFilename)
+            };
+          });
+        try {
+          codecs = new Map();
+          if (probeCandidates.length > 0) {
+            // Give the top stream the whole foreground wait budget without
+            // competing against the rest; its codec is the one used to decide
+            // whether the TV can decode the stream. The remaining probes are
+            // queued in the background and fill the cache for the next listing.
+            const top = await codecProbe.probeCandidates(
+              [probeCandidates[0]],
+              { waitMs: config.codecProbeWaitMs }
+            );
+            if (top instanceof Map) {
+              for (const [key, value] of top) codecs.set(key, value);
+            }
+          }
+          if (probeCandidates.length > 1) {
+            const rest = await codecProbe.probeCandidates(
+              probeCandidates.slice(1),
+              { waitMs: 0 }
+            );
+            if (rest instanceof Map) {
+              for (const [key, value] of rest) codecs.set(key, value);
+            }
+          }
+        } catch (err) {
+          logger?.warn?.('Codec probing failed', {
+            type,
+            id,
+            message: err?.message || String(err)
+          });
+        }
+      }
+
       const { season, episode } = parseSeriesInfo(type, id, extra);
       const streams = buildStremioStreams({
         candidates: selectedCandidates,
@@ -664,6 +802,7 @@ function createAddon({
         season,
         episode,
         maxStreams: config.maxStreams,
+        codecs,
         logger
       });
 
@@ -735,7 +874,7 @@ function createAddon({
       });
     }
 
-    if (index === null) {
+    if (!Number.isSafeInteger(index) || index <= 0) {
       const requested = toNonNegativeInteger(fileIndex);
       index = requested !== undefined ? requested + 1 : 1;
       logger?.warn?.('resolvePlayUrl fallback file index', {
@@ -775,5 +914,10 @@ module.exports = {
   buildPlayProxyUrl,
   buildStremioStreams,
   createAddon,
+  formatAudioLine,
+  formatAudioCodecs,
+  formatCodecSummary,
+  formatStreamTitle,
+  formatVideoCodec,
   parseSeriesInfo
 };

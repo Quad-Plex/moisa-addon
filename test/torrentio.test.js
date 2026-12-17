@@ -393,3 +393,54 @@ test('createTorrentioService does not cache upstream failures', async () => {
   assert.deepEqual(streams, []);
   assert.equal(calls, 2);
 });
+
+test('createTorrentioService leaves a foreground slot when a stale refresh is running', async () => {
+  let time = 1000;
+  const calls = {};
+  const gates = {};
+  const service = createTorrentioService({
+    baseUrl: 'https://torrentio.strem.fun',
+    pathPrefix: '',
+    timeoutMs: 1000,
+    cacheTtlMs: 100,
+    maxInflight: 2,
+    now: () => time,
+    fetchImpl: async (url) => {
+      const id = url.match(/\/(tt[^/]+)\.json$/)[1];
+      calls[id] = (calls[id] || 0) + 1;
+      return new Promise((resolve) => {
+        gates[id] = () => resolve(jsonResponse({ streams: [{ id }] }));
+      });
+    },
+    logger: silentLogger()
+  });
+
+  const get = (id) => service.getStreams({ type: 'movie', id });
+  const stalePromise = get('ttStale');
+  await Promise.resolve();
+  await Promise.resolve();
+  gates.ttStale();
+  assert.deepEqual(await stalePromise, [{ id: 'ttStale' }]);
+  assert.equal(calls.ttStale, 1);
+
+  time += 101;
+  const busyPromise = get('ttBusy');
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(calls.ttBusy, 1);
+
+  // Stale response is served, but the background refresh must not consume the
+  // last foreground slot while ttBusy is in flight.
+  assert.deepEqual(await get('ttStale'), [{ id: 'ttStale' }]);
+  await Promise.resolve();
+  assert.equal(calls.ttStale, 1);
+
+  const freshPromise = get('ttFresh');
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(calls.ttFresh, 1);
+  gates.ttBusy();
+  gates.ttFresh();
+  assert.deepEqual(await busyPromise, [{ id: 'ttBusy' }]);
+  assert.deepEqual(await freshPromise, [{ id: 'ttFresh' }]);
+});

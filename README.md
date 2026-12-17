@@ -5,8 +5,8 @@
 ## Moisa – Stremio addon for TorrServer
 
 Moisa is a small self-hosted Stremio addon that takes torrent stream
-candidates from Torrentio and points playback at a TorrServer instance you
-control. Playback uses your own TorrServer for buffering, metadata, and 4K
+candidates from Torrentio and Comet and points playback at a TorrServer
+instance you control. Playback uses your own TorrServer for buffering, metadata, and 4K
 streaming.
 
 This is the `Quad-Plex/moisa-addon` fork of
@@ -27,9 +27,16 @@ This is the `Quad-Plex/moisa-addon` fork of
   TorrServer on an isolated/private network, or place an authenticated reverse
   proxy or tunnel in front of it. Do not expose TorrServer directly to the
   Internet.
-- **Filename-based file resolution** for Torrentio's 0-based `fileIdx` vs
-  TorrServer's 1-based, path-sorted file IDs, plus a bounded Torrentio cache
+- **Filename-based file resolution** for Torrentio's/Comet's 0-based `fileIdx`
+  vs TorrServer's 1-based, path-sorted file IDs, plus bounded per-source caches
   with request coalescing.
+- **Second source and dedupe union:** Torrentio and Comet are queried in
+  parallel (failures of one do not block the other), merged in source order,
+  and deduplicated by infoHash + normalized filename before selection. Comet
+  movie years are cross-checked with a cached Cinemeta lookup to drop
+  cross-mapped wrong films. Optional `STREAM_SIZE_DEMOTION_GB` moves oversized
+  releases below smaller encodes in the same language group without dropping
+  them.
 - **Configurable stream selection:** language filtering/preference (default
   German before English), strict preferred-language fallback
   (`STREAM_LANGUAGE_FALLBACK_ONLY`), quality and seeder parsing, deterministic
@@ -37,6 +44,11 @@ This is the `Quad-Plex/moisa-addon` fork of
   (`STREAM_QUALITY_SEED_FLOORS`) and a heavy 4K-remux seeder threshold
   (`STREAM_HEAVY_REMUX_MIN_SEEDERS`) that demote low-seed heavy streams below
   healthy alternatives, and a capped result list (default 10).
+- **Probed codec labels:** every listed stream is probed with ffprobe through
+  TorrServer's loopback responsive stream endpoint (`?probe`) and the result is
+  appended to the existing `Audio:` line (video codec, bit depth, resolution;
+  audio codecs/layouts). Results are cached per hash+filename; unreachable
+  swarms show `Codec: unavailable` instead of guessed codec names.
 - **Faster first playback and live swarm health:** after `/stream`, Moisa
   warms TorrServer metadata for the top selected candidate(s)
   (`STREAM_PREFETCH_COUNT`) and polls new metadata every 100 ms by default, so
@@ -52,39 +64,45 @@ This is the `Quad-Plex/moisa-addon` fork of
 
 ### Features
 
-- Fetches Torrentio stream candidates and returns Stremio `/play` proxy URLs.
+- Fetches Torrentio and Comet stream candidates in parallel, deduplicates them by infoHash + normalized filename (Torrentio wins exact duplicates), validates Comet movie years against Cinemeta (fail-open), and returns Stremio `/play` proxy URLs. Comet rows without a seeder count are treated as unknown rather than zero; explicit zero-seeder rows still honor `STREAM_MIN_SEEDERS`.
 - Resolves the exact video file in TorrServer via its `file_stats` metadata,
   avoiding subtitle/readme mix-ups in multi-file torrents. Resolved
   `file_stats` are cached per torrent hash for up to 60 seconds (bounded to
   200 entries) and reused across `/play`/prefetch lookups, including multiple
   filenames of a multi-episode pack; TorrServer errors/missing lookups
   invalidate the entry.
-- Caches valid Torrentio responses in memory for 5 minutes by default, bounded
-  by entry count (200), byte budget (32 MiB), and concurrent upstream requests
-  (32 per process). Expired entries are served stale for up to 30 minutes while
-  one background refresh runs (capped at 4 concurrent background refreshes and
-  always reserving at least one foreground upstream slot); a failed refresh
-  enters a 30-second per-title cooldown while stale data keeps being served.
-  Concurrent requests for the same title are coalesced, and derived stream
-  selection is memoized per cached candidate array.
-- Reuses persistent HTTP(S) connections for Torrentio and TorrServer through a
-  built-in keep-alive transport (gzip/deflate/brotli decoding, streaming byte
-  limits, timeout aborts, redirect handling).
+- Caches valid Torrentio and Comet responses in memory for 5 minutes by default,
+  each bounded by entry count, byte budget (32 MiB), and concurrent upstream
+  requests (32 per process; Comet has its own cache/concurrency budget). Expired
+  entries are served stale for up to 30 minutes while one background refresh
+  runs (capped at 4 concurrent background refreshes and always reserving at
+  least one foreground upstream slot); a failed refresh enters a 30-second
+  per-title cooldown while stale data keeps being served. Concurrent requests
+  for the same title are coalesced, a failing source does not block the other
+  source, and derived stream selection is memoized per cached merged array.
+- Reuses persistent HTTP(S) connections for Torrentio, Comet, Cinemeta and
+  TorrServer through a built-in keep-alive transport (gzip/deflate/brotli
+  decoding, streaming byte limits, timeout aborts, redirect handling).
 - Environment-only configuration: request parameters cannot override the
   TorrServer URL, Torrentio path prefix, stream language/ranking rules, or any
   other setting.
-- Filters Torrentio candidates to German/English audio by default (German
-  ranked ahead of English), parses seeders and quality from Torrentio metadata,
+- Filters merged Torrentio/Comet candidates to German/English audio by default (German
+  ranked ahead of English), parses seeders, size and quality from source metadata,
   sorts deterministically, and caps results to 10 by default. Subtitle-only
   markers and explicitly foreign-language releases are excluded; releases with
   no recognizable language marker are excluded by default and can be appended
   after known languages with `STREAM_ALLOW_UNKNOWN_LANGUAGES=true`.
-- Rewrites each stream's Torrentio language-flag line to an explicit audio-only
+- Rewrites each stream's source language-flag line to an explicit audio-only
   line derived from the same dub/audio detector used for filtering, e.g.
   `Audio: 🇩🇪 German / 🇬🇧 English` or `Audio: 🇬🇧 English`. Subtitle-only
   language flags are removed from that display line (release titles and other
   Torrentio metadata are kept), and streams with no recognizable audio
-  evidence show `Audio: ❓ Unknown`.
+  evidence show `Audio: ❓ Unknown`. When `CODEC_PROBE_ENABLED=true`, the line
+  continues with the probed codecs, e.g. `Audio: 🇩🇪 German / 🇬🇧 English ·
+  Video: AV1 10-bit 3840x2160 · Audio codec: Opus 7.1, Opus 5.1`, or
+  `· Codec: probing` / `· Codec: unavailable` while/after probing. The line
+  comes from an actual ffprobe read of the listed torrent file, not from
+  source-codec text in the filename.
 - Prefetches metadata for the top `STREAM_PREFETCH_COUNT` selected streams
   asynchronously (default `1`, set `0` to disable; skipped for `HEAD`, bounded
   to 2 concurrent prefetch tasks and a 64-entry queue; duplicate queued/active
@@ -116,9 +134,14 @@ This is the `Quad-Plex/moisa-addon` fork of
 - Node.js **20 or newer** (current host compatibility; Node 22/24 LTS
   recommended) or Docker
 - A reachable TorrServer instance
-- Outbound HTTPS access to Torrentio from the Moisa host (direct egress; the
-  built-in keep-alive transport, like Node's native `fetch`, does not honor
-  `HTTP_PROXY`/`HTTPS_PROXY`)
+- Optional: `ffprobe` (part of ffmpeg) on the Moisa host when
+  `CODEC_PROBE_ENABLED=true`; the Autodarts unit uses `/usr/bin/ffprobe` and a
+  TorrServer build with the loopback `?probe` responsive-stream patch. The
+  stock `ghcr.io/yourok/torrserver:latest` Compose image and Moisa Docker image
+  lack that patch/ffprobe, so codec probing is disabled in Compose by default.
+- Outbound HTTPS access to Torrentio, Comet and Cinemeta from the Moisa host
+  (direct egress; the built-in keep-alive transport, like Node's native
+  `fetch`, does not honor `HTTP_PROXY`/`HTTPS_PROXY`)
 
 ### Configuration
 
@@ -136,16 +159,34 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `TORRENTIO_CACHE_TTL_MS` | `300000` | Torrentio result cache TTL in ms; `0` disables caching (`0-3600000`) |
 | `TORRENTIO_CACHE_MAX_ENTRIES` | `200` | Maximum cached Torrentio entries (`1-10000`) |
 | `TORRENTIO_CACHE_MAX_BYTES` | `33554432` | Maximum total cached Torrentio JSON bytes (`1024-268435456`) |
+| `COMET_ENABLED` | `true` | Enable the Comet torrent source alongside Torrentio |
+| `COMET_BASE` | `https://comet.feels.legal` | Comet service base URL (http/https) |
+| `COMET_PATH_PREFIX` | empty | Optional Comet path/config prefix; empty disables it |
+| `COMET_TIMEOUT_MS` | `8000` | Comet request timeout (`100-120000`) |
+| `COMET_CACHE_TTL_MS` | `300000` | Comet result cache TTL in ms; `0` disables caching (`0-3600000`) |
+| `COMET_CACHE_MAX_ENTRIES` | `100` | Maximum cached Comet entries (`1-10000`) |
+| `COMET_CACHE_MAX_BYTES` | `33554432` | Maximum total cached Comet JSON bytes (`1024-268435456`) |
+| `CINEMETA_ENABLED` | `true` | Enable cached Cinemeta movie-year validation for Comet candidates |
+| `CINEMETA_BASE` | `https://v3-cinemeta.strem.io` | Cinemeta service base URL |
+| `CINEMETA_TIMEOUT_MS` | `2500` | Cinemeta request timeout (`100-30000`); failures fail open |
 | `TORRSERVER_URL` | `http://127.0.0.1:8090` | TorrServer URL returned to Stremio in `/play` redirects; absolute URL or root-relative path like `/ts` resolved per request |
 | `TORRSERVER_INTERNAL_URL` | `http://127.0.0.1:8090` | TorrServer API URL called by Moisa to resolve file IDs (must be reachable from Moisa) |
 | `TORRSERVER_POLL_INTERVAL_MS` | `100` | Poll interval while waiting for TorrServer metadata after adding a torrent (`25-5000`) |
+| `FFPROBE_PATH` | `/usr/bin/ffprobe` | ffprobe executable used when codec probing is enabled |
+| `CODEC_PROBE_ENABLED` | `false` | Probe actual video/audio codecs for every listed stream and append them to the `Audio:` line (the Autodarts unit sets `true`) |
+| `CODEC_PROBE_WAIT_MS` | `3000` | Maximum time `/stream` waits for foreground codec results (`0-30000`); unfinished probes keep running in the background and fill the cache for the next listing |
+| `CODEC_PROBE_TIMEOUT_MS` | `30000` | Per-stream ffprobe timeout (`100-30000`); cold remux headers can take 10-25 s from slow swarms |
+| `CODEC_PROBE_METADATA_TIMEOUT_MS` | `15000` | Per-stream TorrServer metadata timeout before giving up on a codec probe (`100-30000`) |
+| `CODEC_PROBE_CONCURRENCY` | `4` | Maximum concurrent codec probes/ffprobe processes (`1-16`) |
 | `SELF_BASE_URL` | request `Host` | Optional public base URL for manifest logo and generated `/play` links (e.g. behind a path prefix) |
 | `STREAM_LANGUAGES` | `ger,eng` | Ordered language preference; streams must contain at least one of these audio languages, and the first matching language is always preferred over later ones. Aliases like `german`, `de`, `english`, `en` are accepted and normalized to `ger`/`eng`. |
 | `STREAM_ALLOW_UNKNOWN_LANGUAGES` | `false` | Whether candidates with no language evidence are included after known languages (explicitly foreign-language candidates are still excluded) |
 | `STREAM_LANGUAGE_FALLBACK_ONLY` | `false` | When `true`, lower-priority languages are only returned if no higher-priority language has candidates left after filtering (e.g. German-only unless no German stream survives, then English as fallback). When `false`, lower-priority languages fill remaining result slots up to `STREAM_MAX_RESULTS`. |
-| `STREAM_MIN_SEEDERS` | `0` | Minimum parsed seeder count required to include a stream (`0-1000000000`) |
+| `STREAM_MIN_SEEDERS` | `0` | Minimum parsed seeder count required to include a stream (`0-1000000000`). Explicit `👤 0` rows are filtered when >0; rows with no seeder count (Comet) are unknown and pass, then are checked by prefetch health. |
 | `STREAM_QUALITY_SEED_FLOORS` | empty (disabled) | Optional comma-separated `<resolution>:<minimumSeeders>` floors, e.g. `2160:5,1440:3,1080:2,720:1` (aliases: `2160`/`2160p`/`4k`/`uhd`, `1440`/`1440p`, `1080`/`1080p`, `720`/`720p`, `sd`/`480`/`480p`, `unknown`/`other`). Candidates below their tier's floor are demoted below healthy streams in the same language group, not dropped. |
 | `STREAM_HEAVY_REMUX_MIN_SEEDERS` | `0` (disabled) | Optional seeder floor for 2160p REMUX/BDRemux sources, which are borderline on slower links. Below this count they are demoted below healthy lighter-source candidates in the same language group, not dropped (`0-1000000000`). |
+| `STREAM_SIZE_DEMOTION_GB` | `0` (disabled) | Optional size threshold in GB. Parsed-size streams above it (Torrentio/Comet `💾 … GB` or `behaviorHints.videoSize`) are demoted below smaller candidates in the same language group, not dropped (`0-100000`). |
+| `STREAM_SOURCE_GRACE_MS` | `2000` | Maximum wait for optional Comet/Cinemeta after primary Torrentio settles (`100-30000`). Slow optional results continue in the background and cache for the next request; failed sources skip for a 30 s cooldown. |
 | `STREAM_SORT_KEYS` | `quality,seeders` | Ordered sort keys within each language preference group; supported keys are `quality` and `seeders` (e.g. `seeders,quality` to prioritize healthy torrents first) |
 | `STREAM_MAX_RESULTS` | `10` | Maximum streams returned per request (`1-100`); legacy `MAX_STREAMS` is accepted as an alias when `STREAM_MAX_RESULTS` is empty/unset (the bundled Compose file forwards both) |
 | `STREAM_PREFETCH_COUNT` | `1` | Number of top selected streams whose torrent metadata is warmed in TorrServer after `/stream` returns (`0-10`; `0` disables; never runs for `HEAD`) |
@@ -186,17 +227,22 @@ Stream selection is deterministic and language-first. By default:
 3. Within a language group, `STREAM_SORT_KEYS` controls sorting. `quality`
    ranks resolution (4K/2160p > 1440p > 1080p > 720p > SD), then source
    (REMUX > BluRay > WEB > HDTV/DVD) and HDR/Dolby Vision; `seeders` uses the
-   `👤 N` count from Torrentio metadata (missing counts as `0`). Default is
-   `quality,seeders`; set `seeders,quality` to prioritize healthy torrents.
+   `👤 N` count from source metadata. An **absent** count (e.g. Comet rows
+   that omit it) is unknown: it passes `STREAM_MIN_SEEDERS` and skips seeder
+   floors, while sorting as `0` when `seeders` is a sort key. An explicit
+   `👤` marker with an unparseable value is treated as known `0` and filtered
+   when `STREAM_MIN_SEEDERS=1`; explicit zero/low known counts are filtered or
+   floor-demoted. Default is `quality,seeders`; set `seeders,quality` to
+   prioritize healthy torrents.
 4. Confirmed dead swarms (two consecutive no-peer metadata timeouts in the
    recent health check) are excluded from results entirely, and the next
    eligible candidate backfills the slot. Within each language group, remaining
    candidates are ordered by health/source tier: healthy streams first, then
-   low-seed 2160p REMUX/BDRemux sources below
-   `STREAM_HEAVY_REMUX_MIN_SEEDERS`, then streams below their configured
-   `STREAM_QUALITY_SEED_FLOORS` tier floor. These floors only demote; they
-   never remove a candidate, so a low-seed heavy release can still appear lower
-   down as a fallback. Example: `STREAM_QUALITY_SEED_FLOORS=2160:5,1440:3,1080:2,720:1`
+   low-seed 2160p REMUX/BDRemux sources below `STREAM_HEAVY_REMUX_MIN_SEEDERS`,
+   then streams below their configured `STREAM_QUALITY_SEED_FLOORS` tier floor,
+   then streams above `STREAM_SIZE_DEMOTION_GB` last. These rules only demote;
+   they never remove a candidate, so a low-seed or oversize release can still
+   appear lower down as a fallback. Example: `STREAM_QUALITY_SEED_FLOORS=2160:5,1440:3,1080:2,720:1`
    lets a healthy 1080p 50-seed stream outrank a 3-seed 2160p stream in the
    same language group; `STREAM_HEAVY_REMUX_MIN_SEEDERS=15` lets healthy
    2160p WEB/BDRip or 1080p streams outrank a 2160p REMUX with fewer than 15
@@ -211,7 +257,7 @@ Stream selection is deterministic and language-first. By default:
    `STREAM_QUALITY_SEED_FLOORS`, and/or use `STREAM_SORT_KEYS=seeders,quality`
    if you prefer playable results over strict quality-first ordering.
 
-Language markers come from Torrentio's flags and release-title/filename tokens.
+Language markers come from Torrentio/Comet flags and release-title/filename tokens.
 Subtitle clauses (`Sub (...)`, `Subs: ...`, `German.Subs`, `ENG SUB`,
 `Multi Subs / …`, and similar forms) are never treated as audio languages.
 Plain flags are trusted when corroborated by audio-language text, or when a
@@ -225,7 +271,7 @@ whose title contains a language word).
 
 ### Behaviour and safety
 
-- `/stream/:type/:id.json` asks Torrentio for candidates and returns stream
+- `/stream/:type/:id.json` asks Torrentio and Comet for candidates in parallel, merges/dedupes them (Torrentio preferred on exact duplicates), applies Cinemeta year validation to Comet movies (fail-open), and returns stream
   entries whose URL points back to Moisa (`/play?...`). The redirect to
   TorrServer happens on playback. After a successful `GET /stream`, Moisa
   starts a background lookup/add (`POST /torrents` `get`/`add`, same resolver)
@@ -235,6 +281,30 @@ whose title contains a language word).
   its disconnect timeout. The prefetch is deduplicated per `infoHash:filename`
   for 20 s, does not block `/stream`, is skipped for `HEAD`, and errors are
   logged at debug level. Set `STREAM_PREFETCH_COUNT=0` to disable it.
+- When `CODEC_PROBE_ENABLED=true`, `GET /stream` probes every selected stream
+  before building its response: Moisa requests the file through
+  `TORRSERVER_INTERNAL_URL` using a shared metadata lookup (probe callers race
+  their own deadline without cancelling the shared work; prefetch/`/play`
+  reuse the same in-flight lookup), then runs
+  `FFPROBE_PATH` with a 2 MiB probesize / 2 s analyzeduration and a hard 30 s
+  timeout against `http://127.0.0.1:8090/stream/probe.mkv?link=<hash>&index=<id>&play&probe`.
+  The loopback-only `?probe` asks a patched TorrServer for responsive chunks so
+  ffprobe reads just the header without enabling global `ResponsiveMode` for
+  playback, and probe readers stay at read-ahead 0 so the 64 MB playback
+  read-ahead never applies to them. Probes run on a bounded queue
+  (`CODEC_PROBE_CONCURRENCY`, max 128 queued per priority) with one worker slot
+  reserved from background probes for foreground/top-stream work. The top
+  stream gets the full foreground wait (`CODEC_PROBE_WAIT_MS`, returned as soon
+  as its probe settles) so its codec usually appears in the first listing; the
+  remaining streams are queued immediately in the background with no extra
+  foreground wait and render `Codec: probing` until cached for the next listing
+  (queue-full entries also render probing, not unavailable). Parsed audio rows
+  are deduplicated and capped at 16 unique codec/layout entries. Successful codecs are cached per
+  `infoHash:filename` for 7 days (max 500 entries); failures (dead/unreachable
+  torrents, ffprobe errors) are cached for 60 seconds and displayed as
+  `Codec: unavailable`. `HEAD` requests do not probe. Each ffprobe process has
+  a hard timeout and bounded stdout; spawned children stay inside the Moisa
+  process namespace/cgroup and inherit its `TORRSERVER_INTERNAL_URL` network.
 - Prefetch and `/play` lookups also return TorrServer's peer/status fields
   (`active_peers`, `total_peers`, `connected_seeders`). Moisa records a
   bounded 5-minute health cache per `infoHash:filename`: successful metadata
@@ -246,7 +316,7 @@ whose title contains a language word).
   unhealthy candidates are removed from the next `/stream` response, with the
   next eligible candidate backfilling the result list (the selection cache is
   invalidated only when a candidate's unhealthy state changes), rather than
-  trusting Torrentio's stale seeder count forever. Transport errors are not
+  trusting a stale seeder count forever. Torrentio and Comet each have their own cache/cooldown; a failed source is skipped for a 30s cooldown and never blocks the other. Transport errors are not
   treated as dead swarms. Health entries expire after 5 minutes (so hidden dead
   entries can reappear after expiry and require two fresh timeouts again) and
   are capped at 300 entries.
@@ -339,11 +409,15 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `TORRSERVER_INTERNAL_URL` (defaults to `http://torrserver:8090`),
 `TORRSERVER_POLL_INTERVAL_MS`, `SELF_BASE_URL`, `STREAM_LANGUAGES`,
 `STREAM_ALLOW_UNKNOWN_LANGUAGES`, `STREAM_LANGUAGE_FALLBACK_ONLY`,
-`STREAM_MIN_SEEDERS`, `STREAM_QUALITY_SEED_FLOORS`, `STREAM_SORT_KEYS`,
-`STREAM_MAX_RESULTS` (plus legacy `MAX_STREAMS` when `STREAM_MAX_RESULTS` is
-empty), `STREAM_PREFETCH_COUNT`, and `LOG_LEVEL`. The 30-minute stale window
-for expired Torrentio cache entries is fixed; the TTL itself is controlled by
-`TORRENTIO_CACHE_TTL_MS`.
+`STREAM_MIN_SEEDERS`, `STREAM_QUALITY_SEED_FLOORS`,
+`STREAM_HEAVY_REMUX_MIN_SEEDERS`, `STREAM_SIZE_DEMOTION_GB`,
+`STREAM_SOURCE_GRACE_MS`, `STREAM_SORT_KEYS`, `STREAM_MAX_RESULTS` (plus legacy `MAX_STREAMS` when
+`STREAM_MAX_RESULTS` is empty), `STREAM_PREFETCH_COUNT`, `STREAM_PREFETCH_BYTES`,
+`COMET_ENABLED`, `COMET_BASE`, `COMET_PATH_PREFIX`, `COMET_TIMEOUT_MS`,
+`COMET_CACHE_TTL_MS`, `COMET_CACHE_MAX_ENTRIES`, `COMET_CACHE_MAX_BYTES`,
+`CINEMETA_ENABLED`, `CINEMETA_BASE`, `CINEMETA_TIMEOUT_MS`, and `LOG_LEVEL`. The 30-minute stale window
+for expired Torrentio/Comet cache entries is fixed; the TTL itself is controlled by
+`TORRENTIO_CACHE_TTL_MS` (Torrentio) and `COMET_CACHE_TTL_MS` (Comet).
 
 A standalone image can also be built directly:
 
@@ -367,13 +441,14 @@ npm test
 ```
 
 The test suite uses Node's built-in test runner and covers configuration
-validation (including stream filters/ranking and prefetch/poll settings),
-incremental response-size limits and timeouts, keep-alive connection reuse,
-gzip/brotli decoding, redirects and aborted response reads, Torrentio
-caching/coalescing/concurrency/byte budgets, language detection and
+validation (including stream filters/ranking, prefetch/poll and codec-probe
+settings), incremental response-size limits and timeouts, keep-alive connection reuse,
+gzip/brotli decoding, redirects and aborted response reads, Torrentio/Comet
+caching/coalescing/concurrency/byte budgets, merge/dedupe (including Unicode/path-vs-basename cases), Cinemeta year validation (title-year/resolution cases), source grace/cooldown and primary-failure fallback, language detection and
 subtitle/audio disambiguation, quality/seeder parsing and selection plus
 selection memoization and prefetch deduplication, TorrServer file-ID resolution
-and error handling, `/play` redirects (absolute and root-relative TorrServer
+and error handling, codec probing/parsing/cache/queue behavior and Audio-line
+codec formatting, `/play` redirects (absolute and root-relative TorrServer
 URLs), path-prefixed and `SELF_BASE_URL` deployments, static assets, input
 validation, server startup/shutdown, and HTTP error handling. GitHub Actions runs tests on Node 20, 22, and 24 plus
 `docker compose config` and `docker build`.
@@ -385,8 +460,13 @@ server.js                     Node HTTP server + graceful shutdown
 src/config.js                 Environment parsing and validation
 src/app.js                    Wires services, addon, and HTTP handler
 src/addon/index.js            Manifest, stream handler, /play URL resolution
-src/services/torrentio.js     Torrentio fetch + bounded TTL/LRU/byte cache
+src/services/streamSource.js  Shared cached fetch service (TTL/LRU/byte/concurrency)
+src/services/torrentio.js     Torrentio source adapter
+src/services/comet.js         Comet source adapter + stream normalization
+src/services/metadata.js      Cached Cinemeta movie-year lookup (fail-open)
+src/services/streamSources.js Parallel source merge, dedupe, year/size helpers
 src/services/torrserver.js    TorrServer metadata lookup, deadline, file-id picking
+src/services/codecProbe.js    Loopback TorrServer + ffprobe codec probe/cache
 src/services/streamSelector.js Language/quality/seeder filtering and ranking
 src/http/handler.js           HTTP routes, streaming assets, validation, headers
 src/http/configure.html       Configuration/install page
@@ -427,14 +507,22 @@ sequenceDiagram
     participant U as User
     participant S as Stremio
     participant M as Moisa Addon
-    participant T as Torrentio Addon (API)
+    participant T as Torrentio + Comet APIs
+    participant C as Cinemeta (year)
     participant R as TorrServer
 
     U->>S: Browses catalog and selects a title
     S->>M: GET /stream/{type}/{id}.json
-    M->>T: GET /stream/{type}/{id}.json (cached)
+    M->>T: GET /stream/{type}/{id}.json in parallel (cached per source)
     T-->>M: Returns stream candidates (infoHash, fileIdx, filename...)
-    M-->>S: Returns stream list with /play?infoHash=... URLs
+    M->>C: GET /meta/movie/{id}.json (cached, optional/gated)
+    C-->>M: Movie year for Comet validation
+    M->>M: Merge, dedupe, year-filter, rank, cap
+    opt CODEC_PROBE_ENABLED=true
+        M->>R: POST /torrents get/add; GET /stream/...&probe (ffprobe header)
+        R-->>M: Video/audio codec metadata (cached per hash+filename)
+    end
+    M-->>S: Returns stream list with /play?infoHash=... URLs and Audio codec labels
     U->>S: Starts playback for a chosen stream
     S->>M: GET /play?infoHash=...&filename=...&fileIndex=...
     M->>R: POST /torrents get/add; resolve file id by filename

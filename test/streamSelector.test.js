@@ -5,7 +5,9 @@ const assert = require('node:assert/strict');
 const {
   detectAudioLanguages,
   parseQualityScore,
+  parseSeederInfo,
   parseSeeders,
+  parseSizeBytes,
   selectStreamCandidates
 } = require('../src/services/streamSelector');
 const { silentLogger } = require('./helpers');
@@ -778,6 +780,131 @@ test('selectStreamCandidates demotes low-seed 4K remux sources below healthy can
       'GER-4K-REMUX-8',
       'GER-4K-WEB-5',
       'GER-1080p-50'
+    ]
+  );
+});
+
+test('parseSeederInfo distinguishes missing seeders from an explicit zero', () => {
+  assert.deepEqual(parseSeederInfo({ title: 'Movie without metrics' }), {
+    known: false,
+    count: 0
+  });
+  assert.deepEqual(parseSeederInfo({ title: 'Movie\n👤 0 💾 1 GB' }), {
+    known: true,
+    count: 0
+  });
+  assert.deepEqual(parseSeederInfo({ title: 'Movie\n👤 1.2K 💾 1 GB' }), {
+    known: true,
+    count: 1200
+  });
+  assert.deepEqual(parseSeederInfo({ title: 'Movie\n👤 nope 💾 1 GB' }), {
+    known: true,
+    count: 0
+  });
+});
+
+test('parseSizeBytes reads Torrentio/Comet byte sizes and videoSize fallback', () => {
+  assert.equal(parseSizeBytes({ title: 'Movie\n💾 3.8 GB 🔎' }), Math.round(3.8 * 1024 ** 3));
+  assert.equal(parseSizeBytes({ title: 'Movie\n💾 800 MB' }), 800 * 1024 ** 2);
+  assert.equal(parseSizeBytes({ title: 'Movie\n💾 1.5 TB' }), Math.round(1.5 * 1024 ** 4));
+  assert.equal(parseSizeBytes({ title: 'Movie\n💾 1,234.5 GB' }), Math.round(1234.5 * 1024 ** 3));
+  assert.equal(parseSizeBytes({ title: 'Movie\n💾 1.234,5 GB' }), Math.round(1234.5 * 1024 ** 3));
+  assert.equal(
+    parseSizeBytes({ title: 'Movie', behaviorHints: { videoSize: 4035020625 } }),
+    4035020625
+  );
+  assert.equal(parseSizeBytes({ title: 'Movie' }), null);
+  assert.equal(parseSizeBytes({ title: 'Movie\n💾 nope GB' }), null);
+  assert.equal(parseSizeBytes({ title: 'Movie\n💾 0 GB' }), null);
+  assert.equal(parseSizeBytes({ title: 'Movie', behaviorHints: { videoSize: -1 } }), null);
+});
+
+test('unknown seeder counts pass minSeeders and skip seeder floors, explicit zero is filtered', () => {
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'COMET-small-unknown',
+      title: 'Movie.2002.2160p.AV1.ENG\n💾 3.8 GB\n🇬🇧'
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'COMET-small-zero',
+      title: 'Movie.2002.2160p.AV1.ENG\n👤 0 💾 3.8 GB\n🇬🇧'
+    }),
+    candidate({
+      infoHash: HASH('3'),
+      name: 'COMET-4K-known-low',
+      title: 'Movie.2002.2160p.WEB-DL.ENG\n👤 3 💾 12 GB\n🇬🇧'
+    })
+  ];
+  const result = selectStreamCandidates(candidates, {
+    languages: ['eng'],
+    minSeeders: 1,
+    qualitySeedFloors: { 5: 5 },
+    sortKeys: ['quality', 'seeders'],
+    maxResults: 10
+  });
+  assert.deepEqual(
+    result.map((item) => item.name),
+    ['COMET-small-unknown', 'COMET-4K-known-low']
+  );
+});
+
+test('oversize candidates are demoted below smaller healthy streams', () => {
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'GER-4K-REMUX-50SEEDS-75GB',
+      title: 'Movie.2002.2160p.BluRay.REMUX.GERMAN\n👤 50 💾 75 GB\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'GER-4K-AV1-3.8GB',
+      title: 'Movie.2002.2160p.AV1.GERMAN\n💾 3.8 GB\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('3'),
+      name: 'GER-1080p-HEVC-2.7GB',
+      title: 'Movie.2002.1080p.BluRay.x265.GERMAN\n💾 2.7 GB\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('4'),
+      name: 'GER-4K-WEB-15GB',
+      title: 'Movie.2002.2160p.WEB-DL.GERMAN\n👤 8 💾 15 GB\n🇩🇪'
+    })
+  ];
+  const options = {
+    languages: ['ger'],
+    sortKeys: ['quality', 'seeders'],
+    maxResults: 10,
+    qualitySeedFloors: { 5: 5 },
+    sizeDemotionBytes: 20 * 1024 ** 3
+  };
+  const logger = silentLogger();
+  const result = selectStreamCandidates(candidates, options, logger);
+  assert.deepEqual(
+    result.map((item) => item.name),
+    [
+      'GER-4K-WEB-15GB',
+      'GER-4K-AV1-3.8GB',
+      'GER-1080p-HEVC-2.7GB',
+      'GER-4K-REMUX-50SEEDS-75GB'
+    ]
+  );
+  const summary = logger.entries.find(
+    (entry) => entry[1] === 'Stream candidates selected'
+  );
+  assert.equal(summary[2].oversizeDemotedCount, 1);
+
+  assert.deepEqual(
+    selectStreamCandidates(candidates, { ...options, sizeDemotionBytes: 0 }).map(
+      (item) => item.name
+    ),
+    [
+      'GER-4K-REMUX-50SEEDS-75GB',
+      'GER-4K-WEB-15GB',
+      'GER-4K-AV1-3.8GB',
+      'GER-1080p-HEVC-2.7GB'
     ]
   );
 });

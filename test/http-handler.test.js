@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
 const { createApp } = require('../src/app');
 const { createMoisaHandler } = require('../src/http/handler');
 const pkg = require('../package.json');
@@ -72,7 +73,10 @@ function makeTestApp(options = {}) {
     env: {
       LOG_LEVEL: 'silent',
       TORRENTIO_PATH_PREFIX: 'qualityfilter=test,1080p',
-      TORRENTIO_CACHE_TTL_MS: '60000'
+      TORRENTIO_CACHE_TTL_MS: '60000',
+      COMET_ENABLED: 'false',
+      CINEMETA_ENABLED: 'false',
+      ...(options.env || {})
     },
     config: {
       torrServerRequestTimeoutMs: 100,
@@ -83,6 +87,7 @@ function makeTestApp(options = {}) {
     },
     fetchImpl: fakeFetch.fetchImpl,
     logger,
+    spawnImpl: options.spawnImpl,
     sleep: options.sleep
   });
   return { app, logger, requests: fakeFetch.requests };
@@ -201,7 +206,6 @@ test('serves manifest, config, static assets and HTTP method/CORS handling', asy
   }
 });
 
-
 test('GET /stream prefetches top metadata while HEAD does not', async () => {
   const { app, requests } = makeTestApp({
     config: { streamPrefetchCount: 1 }
@@ -234,6 +238,34 @@ test('GET /stream prefetches top metadata while HEAD does not', async () => {
     );
     const prefetch = requests.find((request) => request.url.endsWith('/torrents'));
     assert.deepEqual(prefetch.body, { action: 'get', hash: HASH });
+  } finally {
+    await server.close();
+  }
+});
+
+test('HEAD /stream skips codec probing even when CODEC_PROBE_ENABLED is true', async () => {
+  let spawnCalls = 0;
+  const spawnImpl = () => {
+    spawnCalls += 1;
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {};
+    return child;
+  };
+  const { app } = makeTestApp({
+    env: { CODEC_PROBE_ENABLED: 'true', CODEC_PROBE_WAIT_MS: '10' },
+    spawnImpl
+  });
+  const server = await startHttpServer(app.handler);
+  try {
+    const res = await fetch(
+      `${server.baseUrl}/stream/movie/tt0133093.json`,
+      { method: 'HEAD' }
+    );
+    assert.equal(res.status, 200);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(spawnCalls, 0);
   } finally {
     await server.close();
   }

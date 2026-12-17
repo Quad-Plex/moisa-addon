@@ -98,16 +98,26 @@ function parseTorrServerUrl(env) {
   return normalizeHttpUrl(value, 'TORRSERVER_URL');
 }
 
-function parsePathPrefix(env) {
-  const raw = env.TORRENTIO_PATH_PREFIX;
-  if (raw === undefined) {
-    return 'qualityfilter=threed,480p,scr,cam,unknown';
-  }
+function parsePathPrefix(env, name, defaultValue) {
+  const raw = env[name];
+  if (raw === undefined) return defaultValue;
   const value = String(raw).trim().replace(/^\/+|\/+$/g, '');
-  if (/[\u0000-\u001f\u007f?#]/.test(value)) {
-    throw new ConfigError('TORRENTIO_PATH_PREFIX contains invalid characters');
+  if (
+    /[\s\\%?#\u0000-\u001f\u007f]/.test(value) ||
+    value.split('/').some((segment) => segment === '.' || segment === '..')
+  ) {
+    throw new ConfigError(`${name} contains invalid characters or dot segments`);
   }
   return value;
+}
+
+function parseFfprobePath(env) {
+  const raw =
+    env.FFPROBE_PATH === undefined ? '/usr/bin/ffprobe' : String(env.FFPROBE_PATH).trim();
+  if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) {
+    throw new ConfigError('FFPROBE_PATH must be a non-empty path');
+  }
+  return raw;
 }
 
 function parseLogLevel(env) {
@@ -249,7 +259,11 @@ function loadConfig(env = process.env) {
     port: parseInteger(env, 'PORT', 8080, { min: 1, max: 65535 }),
 
     torrentioBase: parseHttpUrl(env, 'TORRENTIO_BASE', 'https://torrentio.strem.fun'),
-    torrentioPathPrefix: parsePathPrefix(env),
+    torrentioPathPrefix: parsePathPrefix(
+      env,
+      'TORRENTIO_PATH_PREFIX',
+      'qualityfilter=threed,480p,scr,cam,unknown'
+    ),
     torrentioTimeoutMs: parseInteger(env, 'TORRENTIO_TIMEOUT_MS', 25000, {
       min: 100,
       max: 120000
@@ -267,6 +281,37 @@ function loadConfig(env = process.env) {
       max: 268435456
     }),
 
+    cometEnabled: parseBoolean(env, 'COMET_ENABLED', true),
+    cometBase: parseHttpUrl(env, 'COMET_BASE', 'https://comet.feels.legal'),
+    cometPathPrefix: parsePathPrefix(env, 'COMET_PATH_PREFIX', ''),
+    cometTimeoutMs: parseInteger(env, 'COMET_TIMEOUT_MS', 8000, {
+      min: 100,
+      max: 120000
+    }),
+    cometCacheTtlMs: parseInteger(env, 'COMET_CACHE_TTL_MS', 300000, {
+      min: 0,
+      max: 3600000
+    }),
+    cometCacheMaxEntries: parseInteger(env, 'COMET_CACHE_MAX_ENTRIES', 100, {
+      min: 1,
+      max: 10000
+    }),
+    cometCacheMaxBytes: parseInteger(env, 'COMET_CACHE_MAX_BYTES', 33554432, {
+      min: 1024,
+      max: 268435456
+    }),
+
+    cinemetaEnabled: parseBoolean(env, 'CINEMETA_ENABLED', true),
+    cinemetaBase: parseHttpUrl(
+      env,
+      'CINEMETA_BASE',
+      'https://v3-cinemeta.strem.io'
+    ),
+    cinemetaTimeoutMs: parseInteger(env, 'CINEMETA_TIMEOUT_MS', 2500, {
+      min: 100,
+      max: 30000
+    }),
+
     torrServerUrl: parseTorrServerUrl(env),
     torrServerInternalUrl: parseHttpUrl(
       env,
@@ -281,6 +326,26 @@ function loadConfig(env = process.env) {
       { min: 25, max: 5000 }
     ),
     torrServerResolveTimeoutMs: 8000,
+    ffprobePath: parseFfprobePath(env),
+    codecProbeEnabled: parseBoolean(env, 'CODEC_PROBE_ENABLED', false),
+    codecProbeWaitMs: parseInteger(env, 'CODEC_PROBE_WAIT_MS', 3000, {
+      min: 0,
+      max: 30000
+    }),
+    codecProbeTimeoutMs: parseInteger(env, 'CODEC_PROBE_TIMEOUT_MS', 30000, {
+      min: 100,
+      max: 30000
+    }),
+    codecProbeMetadataTimeoutMs: parseInteger(
+      env,
+      'CODEC_PROBE_METADATA_TIMEOUT_MS',
+      15000,
+      { min: 100, max: 30000 }
+    ),
+    codecProbeConcurrency: parseInteger(env, 'CODEC_PROBE_CONCURRENCY', 4, {
+      min: 1,
+      max: 16
+    }),
 
     selfBaseUrl: parseHttpUrl(env, 'SELF_BASE_URL', undefined, { optional: true }),
     streamLanguages: parseStreamLanguages(env),
@@ -305,6 +370,14 @@ function loadConfig(env = process.env) {
       0,
       { min: 0, max: 1000000000 }
     ),
+    streamSizeDemotionGb: parseInteger(env, 'STREAM_SIZE_DEMOTION_GB', 0, {
+      min: 0,
+      max: 100000
+    }),
+    streamSourceGraceMs: parseInteger(env, 'STREAM_SOURCE_GRACE_MS', 2000, {
+      min: 100,
+      max: 30000
+    }),
     streamSortKeys: parseStreamSortKeys(env),
     streamPrefetchCount: parseInteger(env, 'STREAM_PREFETCH_COUNT', 1, {
       min: 0,

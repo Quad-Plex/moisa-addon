@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createApp } = require('../src/app');
-const { streamResponse } = require('./helpers');
+const { jsonResponse, streamResponse } = require('./helpers');
 
 test('createApp wires streamWarmup to the internal TorrServer URL', async () => {
   let request;
@@ -34,4 +34,172 @@ test('createApp wires streamWarmup to the internal TorrServer URL', async () => 
   assert.equal(warmed, true);
   assert.ok(request.url.startsWith('http://127.0.0.1:9999/stream/Movie.mkv?'));
   assert.equal(request.init.headers.Range, 'bytes=0-9');
+});
+
+test('createApp fetches Torrentio and Comet, dedupes, filters years and orders comfortable streams first', async () => {
+  const HASH_DUP = 'd2f01619075ae960729b61c0445c97f62630fcd4';
+  const HASH_SMALL = 'b3b549fe0096f613d668813987702a6a9177e034';
+  const HASH_WRONG = 'e983318710bf282c8681030caa76d0effcb9a245';
+  const requests = [];
+  const app = createApp({
+    env: {
+      LOG_LEVEL: 'silent',
+      STREAM_PREFETCH_COUNT: '0',
+      STREAM_MIN_SEEDERS: '1',
+      STREAM_SIZE_DEMOTION_GB: '20',
+      STREAM_QUALITY_SEED_FLOORS: '2160:5,1440:3,1080:2,720:1',
+      STREAM_MAX_RESULTS: '10'
+    },
+    fetchImpl: async (url) => {
+      const requestUrl = String(url);
+      requests.push(requestUrl);
+      if (requestUrl.startsWith('https://torrentio.strem.fun/')) {
+        return jsonResponse({
+          streams: [
+            {
+              infoHash: HASH_DUP,
+              name: 'Torrentio\n4k HDR',
+              title:
+                'Harry Potter German 2002 [2160p] [HDR]\n👤 7 💾 75.05 GB ⚙️ T\n🇬🇧 / 🇩🇪',
+              fileIdx: 0,
+              behaviorHints: { filename: 'Harry.Potter.2002.2160p.mkv' }
+            }
+          ]
+        });
+      }
+      if (requestUrl.startsWith('https://comet.feels.legal/')) {
+        return jsonResponse({
+          streams: [
+            {
+              name: '[TORRENT🧲] Comet 2160p',
+              description:
+                '📄 Harry.Potter.2002.2160p.mkv\n💾 75.05 GB 🔎 StremThru\n🌎/🇬🇧/🇩🇪',
+              infoHash: HASH_DUP,
+              fileIdx: 0,
+              behaviorHints: { filename: 'Harry.Potter.2002.2160p.mkv' }
+            },
+            {
+              name: '[TORRENT🧲] Comet 2160p',
+              description:
+                '📄 [Alyh] Harry Potter 2002 [2160p AV1][GER+ENG].mkv\n💾 3.8 GB 🔎 StremThru\n🌎/🇬🇧/🇩🇪',
+              infoHash: HASH_SMALL,
+              fileIdx: 0,
+              behaviorHints: {
+                filename: '[Alyh] Harry Potter 2002 [2160p AV1][GER+ENG].mkv',
+                videoSize: 4035020625
+              }
+            },
+            {
+              name: '[TORRENT🧲] Comet 1080p',
+              description:
+                '📄 Wrong.2011.German.1080p.mkv\n💾 4.4 GB 🔎 Torrentio\n🌎/🇩🇪',
+              infoHash: HASH_WRONG,
+              fileIdx: 0,
+              behaviorHints: { filename: 'Wrong.2011.German.1080p.mkv' }
+            }
+          ]
+        });
+      }
+      if (requestUrl.startsWith('https://v3-cinemeta.strem.io/')) {
+        return jsonResponse({
+          meta: { name: 'Harry Potter and the Chamber of Secrets', year: '2002' }
+        });
+      }
+      throw new Error(`unexpected fetch: ${requestUrl}`);
+    }
+  });
+
+  assert.ok(app.comet);
+  assert.ok(app.metadata);
+  const result = await app.addon.handleStream({
+    type: 'movie',
+    id: 'tt0295297',
+    extra: { _base: 'http://addon.local' }
+  });
+
+  assert.deepEqual(
+    result.streams.map((stream) => stream.name),
+    ['Comet\n2160p', 'Torrentio\n4k HDR']
+  );
+  assert.equal(
+    new URL(result.streams[0].url).searchParams.get('infoHash'),
+    HASH_SMALL
+  );
+  assert.equal(
+    new URL(result.streams[1].url).searchParams.get('infoHash'),
+    HASH_DUP
+  );
+  const hashes = result.streams.map((stream) =>
+    new URL(stream.url).searchParams.get('infoHash')
+  );
+  assert.equal(new Set(hashes).size, hashes.length);
+  assert.equal(
+    requests.filter((url) => url.includes('/stream/movie/tt0295297.json')).length,
+    2
+  );
+  assert.ok(requests.some((url) => url.startsWith('https://v3-cinemeta.strem.io/')));
+});
+
+test('createApp disables Comet and Cinemeta when COMET_ENABLED=false', async () => {
+  const requests = [];
+  const app = createApp({
+    env: {
+      LOG_LEVEL: 'silent',
+      COMET_ENABLED: 'false',
+      STREAM_PREFETCH_COUNT: '0'
+    },
+    fetchImpl: async (url) => {
+      const requestUrl = String(url);
+      requests.push(requestUrl);
+      if (requestUrl.startsWith('https://torrentio.strem.fun/')) {
+        return jsonResponse({
+          streams: [
+            {
+              infoHash: 'a'.repeat(40),
+              name: 'Torrentio',
+              title: 'Movie.2002.1080p.GERMAN\n👤 5 💾 2 GB\n🇩🇪',
+              fileIdx: 0,
+              behaviorHints: { filename: 'Movie.mkv' }
+            }
+          ]
+        });
+      }
+      throw new Error(`unexpected fetch: ${requestUrl}`);
+    }
+  });
+
+  assert.equal(app.comet, null);
+  assert.equal(app.metadata, null);
+  const result = await app.addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.deepEqual(requests, [
+    'https://torrentio.strem.fun/qualityfilter=threed,480p,scr,cam,unknown/stream/movie/tt1.json'
+  ]);
+});
+
+test('createApp wires optional codec probing from environment', () => {
+  const disabled = createApp({
+    env: { LOG_LEVEL: 'silent' },
+    fetchImpl: async () => jsonResponse({ streams: [] })
+  });
+  assert.equal(disabled.config.codecProbeEnabled, false);
+  assert.equal(disabled.codecProbe, null);
+
+  const enabled = createApp({
+    env: {
+      LOG_LEVEL: 'silent',
+      CODEC_PROBE_ENABLED: 'true',
+      CODEC_PROBE_WAIT_MS: '1500',
+      FFPROBE_PATH: '/opt/bin/ffprobe'
+    },
+    fetchImpl: async () => jsonResponse({ streams: [] })
+  });
+  assert.equal(enabled.config.codecProbeEnabled, true);
+  assert.equal(enabled.config.codecProbeWaitMs, 1500);
+  assert.equal(enabled.config.ffprobePath, '/opt/bin/ffprobe');
+  assert.equal(typeof enabled.codecProbe.probeCandidates, 'function');
 });

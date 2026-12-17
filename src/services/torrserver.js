@@ -189,7 +189,7 @@ function createTorrServerResolver({
     return result;
   }
 
-  async function resolveFileOnce(infoHash, filename) {
+  async function resolveFileOnce(infoHash, filename, timeoutMs = resolveTimeoutMs) {
     const cachedStatus = getCachedFileStats(infoHash);
     if (cachedStatus) {
       const cachedId = fileIdFromStatus(cachedStatus, filename);
@@ -197,9 +197,9 @@ function createTorrServerResolver({
     }
 
     const startedAt = now();
-    const deadline = startedAt + resolveTimeoutMs;
+    const deadline = startedAt + timeoutMs;
 
-    const initialTimeout = Math.max(1, Math.min(requestTimeoutMs, resolveTimeoutMs));
+    const initialTimeout = Math.max(1, Math.min(requestTimeoutMs, timeoutMs));
     let status = await getStatus(infoHash, initialTimeout);
     let id = fileIdFromStatus(status, filename);
     if (id) return { id, status };
@@ -253,18 +253,50 @@ function createTorrServerResolver({
     }
   }
 
-  async function resolveFileIdWithStatus(infoHash, filename) {
-    const key = `${infoHash}:${filename || ''}`;
-    const pending = inflight.get(key);
-    if (pending) return pending;
+  function startResolveJob(key, infoHash, filename, timeoutMs) {
+    const job = resolveFileOnce(infoHash, filename, timeoutMs);
+    const entry = { promise: job, timeoutMs };
+    inflight.set(key, entry);
+    const cleanup = () => {
+      if (inflight.get(key) === entry) inflight.delete(key);
+    };
+    job.then(cleanup, cleanup);
+    return entry;
+  }
 
-    const job = resolveFileOnce(infoHash, filename);
-    inflight.set(key, job);
-    try {
-      return await job;
-    } finally {
-      if (inflight.get(key) === job) inflight.delete(key);
+  function waitWithTimeout(promise, timeoutMs) {
+    let timer;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ id: null, status: null }), timeoutMs);
+      timer.unref?.();
+    });
+    return Promise.race([promise, timeout]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
+  async function resolveFileIdWithStatus(infoHash, filename, options = {}) {
+    const requested =
+      options && typeof options === 'object' ? Number(options.timeoutMs) : NaN;
+    const requestedTimeout =
+      Number.isFinite(requested) && requested > 0
+        ? Math.min(120000, Math.max(1, Math.round(requested)))
+        : null;
+    const waitTimeout = requestedTimeout || resolveTimeoutMs;
+    const key = `${infoHash}:${filename || ''}`;
+    let entry = inflight.get(key);
+    if (!entry) {
+      // A probe may ask for a longer deadline than the default /play lookup;
+      // the shared job gets the longer deadline and every caller still races
+      // its own deadline without cancelling the shared work. When /play
+      // started the job first, probes join its existing 8 s deadline.
+      const jobTimeout = requestedTimeout
+        ? Math.max(resolveTimeoutMs, requestedTimeout)
+        : resolveTimeoutMs;
+      entry = startResolveJob(key, infoHash, filename, jobTimeout);
     }
+    if (waitTimeout >= entry.timeoutMs) return entry.promise;
+    return waitWithTimeout(entry.promise, waitTimeout);
   }
 
   async function resolveFileId(infoHash, filename) {

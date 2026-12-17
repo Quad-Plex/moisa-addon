@@ -3,8 +3,12 @@
 const { loadConfig } = require('./config');
 const { createLogger } = require('./utils/logger');
 const { createTorrentioService } = require('./services/torrentio');
+const { createCometService } = require('./services/comet');
+const { createMetadataService } = require('./services/metadata');
+const { createStreamSources } = require('./services/streamSources');
 const { createTorrServerResolver } = require('./services/torrserver');
 const { createStreamWarmup } = require('./services/streamWarmup');
+const { createCodecProbe } = require('./services/codecProbe');
 const { createAddon } = require('./addon');
 const { createMoisaHandler } = require('./http/handler');
 const { createKeepAliveFetch } = require('./utils/keepaliveFetch');
@@ -14,6 +18,7 @@ function createApp({
   config: configOverrides,
   fetchImpl,
   logger: loggerOverride,
+  spawnImpl,
   now = Date.now,
   sleep
 } = {}) {
@@ -36,6 +41,41 @@ function createApp({
     now
   });
 
+  const comet = config.cometEnabled
+    ? createCometService({
+        baseUrl: config.cometBase,
+        pathPrefix: config.cometPathPrefix,
+        timeoutMs: config.cometTimeoutMs,
+        cacheTtlMs: config.cometCacheTtlMs,
+        cacheMaxEntries: config.cometCacheMaxEntries,
+        cacheMaxBytes: config.cometCacheMaxBytes,
+        fetchImpl: requestFetch,
+        logger,
+        now
+      })
+    : null;
+
+  const metadata =
+    comet && config.cinemetaEnabled
+      ? createMetadataService({
+          baseUrl: config.cinemetaBase,
+          timeoutMs: config.cinemetaTimeoutMs,
+          fetchImpl: requestFetch,
+          logger,
+          now
+        })
+      : null;
+
+  const streamSources = createStreamSources({
+    sources: [
+      { name: 'torrentio', service: torrentio },
+      ...(comet ? [{ name: 'comet', service: comet, optional: true, timeoutMs: config.cometTimeoutMs }] : [])
+    ],
+    metadata,
+    logger,
+    sourceGraceMs: config.streamSourceGraceMs
+  });
+
   const torrServer = createTorrServerResolver({
     internalUrl: config.torrServerInternalUrl,
     requestTimeoutMs: config.torrServerRequestTimeoutMs,
@@ -52,11 +92,27 @@ function createApp({
     fetchImpl: requestFetch
   });
 
+  const codecProbe = config.codecProbeEnabled
+    ? createCodecProbe({
+        internalUrl: config.torrServerInternalUrl,
+        ffprobePath: config.ffprobePath,
+        waitMs: config.codecProbeWaitMs,
+        timeoutMs: config.codecProbeTimeoutMs,
+        metadataTimeoutMs: config.codecProbeMetadataTimeoutMs,
+        concurrency: config.codecProbeConcurrency,
+        torrServer,
+        spawnImpl,
+        logger,
+        now
+      })
+    : null;
+
   const addon = createAddon({
     config,
-    torrentio,
+    torrentio: streamSources,
     torrServer,
     streamWarmup,
+    codecProbe,
     logger,
     now
   });
@@ -66,8 +122,12 @@ function createApp({
     config,
     logger,
     torrentio,
+    comet,
+    metadata,
+    streamSources,
     torrServer,
     streamWarmup,
+    codecProbe,
     addon,
     handler
   };

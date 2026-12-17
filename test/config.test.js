@@ -16,11 +16,27 @@ test('loadConfig returns validated defaults', () => {
     torrentioCacheTtlMs: 300000,
     torrentioCacheMaxEntries: 200,
     torrentioCacheMaxBytes: 33554432,
+    cometEnabled: true,
+    cometBase: 'https://comet.feels.legal',
+    cometPathPrefix: '',
+    cometTimeoutMs: 8000,
+    cometCacheTtlMs: 300000,
+    cometCacheMaxEntries: 100,
+    cometCacheMaxBytes: 33554432,
+    cinemetaEnabled: true,
+    cinemetaBase: 'https://v3-cinemeta.strem.io',
+    cinemetaTimeoutMs: 2500,
     torrServerUrl: 'http://127.0.0.1:8090',
     torrServerInternalUrl: 'http://127.0.0.1:8090',
     torrServerRequestTimeoutMs: 3000,
     torrServerPollIntervalMs: 100,
     torrServerResolveTimeoutMs: 8000,
+    ffprobePath: '/usr/bin/ffprobe',
+    codecProbeEnabled: false,
+    codecProbeWaitMs: 3000,
+    codecProbeTimeoutMs: 30000,
+    codecProbeMetadataTimeoutMs: 15000,
+    codecProbeConcurrency: 4,
     selfBaseUrl: undefined,
     streamLanguages: ['ger', 'eng'],
     streamAllowUnknownLanguages: false,
@@ -28,6 +44,8 @@ test('loadConfig returns validated defaults', () => {
     streamMinSeeders: 0,
     streamQualitySeedFloors: {},
     streamHeavyRemuxMinSeeders: 0,
+    streamSizeDemotionGb: 0,
+    streamSourceGraceMs: 2000,
     streamSortKeys: ['quality', 'seeders'],
     streamPrefetchCount: 1,
     streamPrefetchBytes: 0,
@@ -50,9 +68,25 @@ test('loadConfig parses and normalizes environment overrides', () => {
     TORRENTIO_CACHE_TTL_MS: '0',
     TORRENTIO_CACHE_MAX_ENTRIES: '50',
     TORRENTIO_CACHE_MAX_BYTES: '1048576',
+    COMET_ENABLED: 'true',
+    COMET_BASE: 'https://comet.example/base/',
+    COMET_PATH_PREFIX: '/filter=1080p/',
+    COMET_TIMEOUT_MS: '6000',
+    COMET_CACHE_TTL_MS: '120000',
+    COMET_CACHE_MAX_ENTRIES: '25',
+    COMET_CACHE_MAX_BYTES: '2097152',
+    CINEMETA_ENABLED: 'true',
+    CINEMETA_BASE: 'https://meta.example/',
+    CINEMETA_TIMEOUT_MS: '2000',
     TORRSERVER_URL: 'http://192.168.2.206:8093/ts/',
     TORRSERVER_INTERNAL_URL: 'http://127.0.0.1:8090/',
     TORRSERVER_POLL_INTERVAL_MS: '250',
+    FFPROBE_PATH: '/opt/custom/ffprobe',
+    CODEC_PROBE_ENABLED: 'true',
+    CODEC_PROBE_WAIT_MS: '2500',
+    CODEC_PROBE_TIMEOUT_MS: '4000',
+    CODEC_PROBE_METADATA_TIMEOUT_MS: '1500',
+    CODEC_PROBE_CONCURRENCY: '2',
     SELF_BASE_URL: 'https://addon.example/moisa/',
     STREAM_LANGUAGES: 'ger, eng',
     STREAM_ALLOW_UNKNOWN_LANGUAGES: 'false',
@@ -60,6 +94,8 @@ test('loadConfig parses and normalizes environment overrides', () => {
     STREAM_MIN_SEEDERS: '3',
     STREAM_QUALITY_SEED_FLOORS: '2160:5, 1440:3, 1080:2, 720:1, sd:1, unknown:0',
     STREAM_HEAVY_REMUX_MIN_SEEDERS: '15',
+    STREAM_SIZE_DEMOTION_GB: '20',
+    STREAM_SOURCE_GRACE_MS: '1500',
     STREAM_SORT_KEYS: ' seeders , quality ',
     STREAM_PREFETCH_COUNT: '3',
     STREAM_PREFETCH_BYTES: '262144',
@@ -75,8 +111,24 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.equal(config.torrentioCacheTtlMs, 0);
   assert.equal(config.torrentioCacheMaxEntries, 50);
   assert.equal(config.torrentioCacheMaxBytes, 1048576);
+  assert.equal(config.cometEnabled, true);
+  assert.equal(config.cometBase, 'https://comet.example/base');
+  assert.equal(config.cometPathPrefix, 'filter=1080p');
+  assert.equal(config.cometTimeoutMs, 6000);
+  assert.equal(config.cometCacheTtlMs, 120000);
+  assert.equal(config.cometCacheMaxEntries, 25);
+  assert.equal(config.cometCacheMaxBytes, 2097152);
+  assert.equal(config.cinemetaEnabled, true);
+  assert.equal(config.cinemetaBase, 'https://meta.example');
+  assert.equal(config.cinemetaTimeoutMs, 2000);
   assert.equal(config.torrServerUrl, 'http://192.168.2.206:8093/ts');
   assert.equal(config.torrServerInternalUrl, 'http://127.0.0.1:8090');
+  assert.equal(config.ffprobePath, '/opt/custom/ffprobe');
+  assert.equal(config.codecProbeEnabled, true);
+  assert.equal(config.codecProbeWaitMs, 2500);
+  assert.equal(config.codecProbeTimeoutMs, 4000);
+  assert.equal(config.codecProbeMetadataTimeoutMs, 1500);
+  assert.equal(config.codecProbeConcurrency, 2);
   assert.equal(config.selfBaseUrl, 'https://addon.example/moisa');
   assert.deepEqual(config.streamLanguages, ['ger', 'eng']);
   assert.equal(config.streamAllowUnknownLanguages, false);
@@ -91,6 +143,8 @@ test('loadConfig parses and normalizes environment overrides', () => {
     5: 5
   });
   assert.equal(config.streamHeavyRemuxMinSeeders, 15);
+  assert.equal(config.streamSizeDemotionGb, 20);
+  assert.equal(config.streamSourceGraceMs, 1500);
   assert.deepEqual(config.streamSortKeys, ['seeders', 'quality']);
   assert.equal(config.torrServerPollIntervalMs, 250);
   assert.equal(config.streamPrefetchCount, 3);
@@ -163,6 +217,33 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ TORRSERVER_URL: '/ts?x=1' }, /root-relative/],
     [{ TORRSERVER_URL: '/../ts' }, /root-relative/],
     [{ TORRENTIO_PATH_PREFIX: 'filter?x=1' }, /invalid characters/],
+    [{ COMET_BASE: 'ftp://example.com' }, /must use http or https/],
+    [{ COMET_BASE: '' }, /must not be empty/],
+    [{ COMET_PATH_PREFIX: 'filter?x=1' }, /COMET_PATH_PREFIX contains invalid characters/],
+    [{ COMET_PATH_PREFIX: '../foo' }, /COMET_PATH_PREFIX contains invalid characters or dot segments/],
+    [{ COMET_PATH_PREFIX: 'a b' }, /COMET_PATH_PREFIX contains invalid characters or dot segments/],
+    [{ TORRENTIO_PATH_PREFIX: 'foo%20bar' }, /TORRENTIO_PATH_PREFIX contains invalid characters or dot segments/],
+    [{ TORRENTIO_PATH_PREFIX: 'foo\\bar' }, /TORRENTIO_PATH_PREFIX contains invalid characters or dot segments/],
+    [{ TORRENTIO_PATH_PREFIX: 'a/../b' }, /TORRENTIO_PATH_PREFIX contains invalid characters or dot segments/],
+    [{ COMET_TIMEOUT_MS: '10' }, /COMET_TIMEOUT_MS must be between/],
+    [{ COMET_CACHE_TTL_MS: '-1' }, /COMET_CACHE_TTL_MS/],
+    [{ COMET_CACHE_MAX_ENTRIES: '0' }, /COMET_CACHE_MAX_ENTRIES must be between/],
+    [{ COMET_CACHE_MAX_BYTES: '100' }, /COMET_CACHE_MAX_BYTES must be between/],
+    [{ COMET_ENABLED: 'maybe' }, /COMET_ENABLED must be a boolean/],
+    [{ CINEMETA_BASE: 'ftp://example.com' }, /must use http or https/],
+    [{ CINEMETA_TIMEOUT_MS: '50' }, /CINEMETA_TIMEOUT_MS must be between/],
+    [{ CINEMETA_ENABLED: 'maybe' }, /CINEMETA_ENABLED must be a boolean/],
+    [{ STREAM_SIZE_DEMOTION_GB: '-1' }, /STREAM_SIZE_DEMOTION_GB/],
+    [{ STREAM_SIZE_DEMOTION_GB: 'abc' }, /STREAM_SIZE_DEMOTION_GB must be an integer/],
+    [{ STREAM_SOURCE_GRACE_MS: '10' }, /STREAM_SOURCE_GRACE_MS must be between/],
+    [{ STREAM_SOURCE_GRACE_MS: '30001' }, /STREAM_SOURCE_GRACE_MS must be between/],
+    [{ STREAM_SOURCE_GRACE_MS: 'abc' }, /STREAM_SOURCE_GRACE_MS must be an integer/],
+    [{ CODEC_PROBE_WAIT_MS: '-1' }, /CODEC_PROBE_WAIT_MS must be an integer/],
+    [{ CODEC_PROBE_WAIT_MS: '30001' }, /CODEC_PROBE_WAIT_MS must be between/],
+    [{ CODEC_PROBE_TIMEOUT_MS: '99' }, /CODEC_PROBE_TIMEOUT_MS must be between/],
+    [{ CODEC_PROBE_METADATA_TIMEOUT_MS: '30001' }, /CODEC_PROBE_METADATA_TIMEOUT_MS must be between/],
+    [{ CODEC_PROBE_CONCURRENCY: '17' }, /CODEC_PROBE_CONCURRENCY must be between/],
+    [{ FFPROBE_PATH: '  ' }, /FFPROBE_PATH must be a non-empty path/],
     [{ TORRENTIO_TIMEOUT_MS: '10' }, /TORRENTIO_TIMEOUT_MS must be between/],
     [{ TORRENTIO_CACHE_TTL_MS: '-1' }, /TORRENTIO_CACHE_TTL_MS/],
     [{ TORRENTIO_CACHE_MAX_ENTRIES: '0' }, /TORRENTIO_CACHE_MAX_ENTRIES must be between/],
@@ -201,4 +282,17 @@ test('loadConfig rejects invalid values with ConfigError', () => {
       return true;
     });
   }
+});
+
+test('loadConfig can disable Comet and Cinemeta and clear prefixes', () => {
+  const config = loadConfig({
+    COMET_ENABLED: 'false',
+    COMET_PATH_PREFIX: '',
+    CINEMETA_ENABLED: '0',
+    STREAM_SIZE_DEMOTION_GB: '25'
+  });
+  assert.equal(config.cometEnabled, false);
+  assert.equal(config.cometPathPrefix, '');
+  assert.equal(config.cinemetaEnabled, false);
+  assert.equal(config.streamSizeDemotionGb, 25);
 });
