@@ -20,6 +20,8 @@ const SWARM_HEALTH_CACHE_LIMIT = 300;
 const SWARM_TIMEOUT_THRESHOLD = 2;
 const PREFETCH_MAX_CONCURRENCY = 2;
 const PREFETCH_QUEUE_LIMIT = 64;
+const WARMUP_MAX_CONCURRENCY = 2;
+const WARMUP_QUEUE_LIMIT = 32;
 const FLAG_CHAR_REGEX = /[\u{1F1E6}-\u{1F1FF}]{2}/u;
 const AUDIO_LANGUAGE_LABELS = Object.freeze([
   ['ger', '🇩🇪 German'],
@@ -213,9 +215,12 @@ function createAddon({
   const prefetchedAt = new Map();
   const prefetchQueue = [];
   const prefetchKeysInFlight = new Set();
+  const warmupQueue = [];
+  const warmupKeysInFlight = new Set();
   const processedHealthResults = new WeakSet();
   const swarmHealth = new Map();
   let activePrefetches = 0;
+  let activeWarmups = 0;
   let healthVersion = 0;
 
   function drainPrefetchQueue() {
@@ -250,6 +255,38 @@ function createAddon({
     prefetchKeysInFlight.add(key);
     prefetchQueue.push({ key, timestamp, task });
     drainPrefetchQueue();
+    return true;
+  }
+
+  function drainWarmupQueue() {
+    while (
+      activeWarmups < WARMUP_MAX_CONCURRENCY &&
+      warmupQueue.length > 0
+    ) {
+      const item = warmupQueue.shift();
+      if (!item) break;
+      if (now() - item.timestamp >= PREFETCH_TTL_MS) {
+        warmupKeysInFlight.delete(item.key);
+        continue;
+      }
+      activeWarmups += 1;
+      Promise.resolve()
+        .then(item.task)
+        .catch(() => {})
+        .then(() => {
+          activeWarmups -= 1;
+          warmupKeysInFlight.delete(item.key);
+          drainWarmupQueue();
+        });
+    }
+  }
+
+  function enqueueWarmup(key, timestamp, task) {
+    if (warmupKeysInFlight.has(key)) return false;
+    if (warmupQueue.length >= WARMUP_QUEUE_LIMIT) return false;
+    warmupKeysInFlight.add(key);
+    warmupQueue.push({ key, timestamp, task });
+    drainWarmupQueue();
     return true;
   }
 
@@ -485,7 +522,7 @@ function createAddon({
       const queued = enqueuePrefetch(key, timestamp, () =>
         Promise.resolve()
           .then(() => resolveFileWithHealth(infoHash, filename))
-          .then(async (result) => {
+          .then((result) => {
             const message =
               result.healthy === true
                 ? 'Swarm health check passed'
@@ -503,30 +540,34 @@ function createAddon({
 
             const warmBytes = Number(config.streamPrefetchBytes) || 0;
             if (
-              result.id !== null &&
-              result.id !== undefined &&
+              index === 0 &&
+              Number.isSafeInteger(result.id) &&
+              result.id > 0 &&
               warmBytes > 0 &&
               streamWarmup &&
               typeof streamWarmup.warm === 'function'
             ) {
-              try {
-                const warmed = await streamWarmup.warm({
-                  infoHash,
-                  filename,
-                  index: result.id,
-                  bytes: warmBytes
-                });
+              const warmQueued = enqueueWarmup(key, timestamp, async () => {
+                let warmed = false;
+                try {
+                  warmed = await streamWarmup.warm({
+                    infoHash,
+                    filename,
+                    index: result.id,
+                    bytes: warmBytes
+                  });
+                } catch {
+                  warmed = false;
+                }
                 logger?.debug?.(
-                  warmed
-                    ? 'Stream prefetch warmup completed'
-                    : 'Stream prefetch warmup failed',
-                  { type: context.type, id: context.id }
+                  warmed ? 'Stream warmup finished' : 'Stream warmup skipped',
+                  { type: context.type, id: context.id, bytes: warmBytes }
                 );
-              } catch (err) {
-                logger?.debug?.('Stream prefetch warmup failed', {
+              });
+              if (!warmQueued) {
+                logger?.debug?.('Stream warmup skipped (queue full)', {
                   type: context.type,
-                  id: context.id,
-                  message: err?.message || String(err)
+                  id: context.id
                 });
               }
             }

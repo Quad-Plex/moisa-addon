@@ -1,6 +1,6 @@
 {
   "name": "moisa",
-  "version": "2.9.0",
+  "version": "2.10.0",
   "description": "Stremio addon that resolves Torrentio streams through TorrServer with filename-based file selection, caching, and zero runtime dependencies.",
   "main": "server.js",
   "scripts": {

@@ -174,8 +174,6 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ STREAM_PREFETCH_BYTES: '-1' }, /STREAM_PREFETCH_BYTES must be (an integer|between)/],
     [{ STREAM_PREFETCH_BYTES: '16777217' }, /STREAM_PREFETCH_BYTES must be between/],
     [{ STREAM_PREFETCH_BYTES: 'abc' }, /STREAM_PREFETCH_BYTES must be an integer/],
-    [{ STREAM_PREFETCH_BYTES: '-1' }, /STREAM_PREFETCH_BYTES must be (an integer|between)/],
-    [{ STREAM_PREFETCH_BYTES: '16777217' }, /STREAM_PREFETCH_BYTES must be between/],
     [{ MAX_STREAMS: '101' }, /MAX_STREAMS must be between/],
     [{ STREAM_MAX_RESULTS: '0' }, /STREAM_MAX_RESULTS must be between/],
     [{ STREAM_LANGUAGES: '' }, /at least one language/],

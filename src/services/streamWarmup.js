@@ -1,5 +1,7 @@
 'use strict';
 
+const { validFilename, validInfoHash } = require('../utils/validation');
+
 const DEFAULT_WARMUP_TIMEOUT_MS = 5000;
 const MAX_WARMUP_BYTES = 16 * 1024 * 1024;
 
@@ -27,6 +29,33 @@ async function cancelBody(body) {
   }
 }
 
+function boundedResponseCanBeDrained(response, cappedBytes) {
+  if (!response || !response.headers || typeof response.headers.get !== 'function') {
+    return false;
+  }
+  const status = Number(response.status);
+  if (status === 206) {
+    const contentRange = response.headers.get('content-range');
+    if (typeof contentRange === 'string') {
+      const match = /^bytes\s+0-(\d+)\/(?:\d+|\*)$/i.exec(contentRange.trim());
+      if (match) {
+        const end = Number(match[1]);
+        if (Number.isSafeInteger(end) && end + 1 <= cappedBytes) return true;
+      }
+    }
+  }
+  if (status === 200 || status === 206) {
+    const contentLength = response.headers.get('content-length');
+    if (contentLength !== null && contentLength !== undefined) {
+      const length = Number(contentLength);
+      if (Number.isFinite(length) && length >= 0 && length <= cappedBytes) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function createStreamWarmup({
   baseUrl,
   fetchImpl = globalThis.fetch,
@@ -34,6 +63,14 @@ function createStreamWarmup({
   maxBytes = MAX_WARMUP_BYTES
 }) {
   const base = String(baseUrl || '').replace(/\/+$/, '');
+  const effectiveTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : DEFAULT_WARMUP_TIMEOUT_MS;
+  const effectiveMaxBytes =
+    Number.isSafeInteger(maxBytes) && maxBytes > 0
+      ? Math.min(maxBytes, MAX_WARMUP_BYTES)
+      : MAX_WARMUP_BYTES;
 
   /**
    * Ask TorrServer for the first bytes of a resolved stream so the initial
@@ -44,7 +81,10 @@ function createStreamWarmup({
     const limit = Number(bytes);
     if (
       !base ||
-      !infoHash ||
+      !validInfoHash(infoHash) ||
+      (filename !== undefined &&
+        filename !== null &&
+        !validFilename(filename)) ||
       !Number.isSafeInteger(index) ||
       index <= 0 ||
       !Number.isSafeInteger(limit) ||
@@ -52,13 +92,15 @@ function createStreamWarmup({
     ) {
       return false;
     }
-    const cappedBytes = Math.min(limit, maxBytes);
-    const safeName = encodeURIComponent(filename || 'video');
+    const cappedBytes = Math.min(limit, effectiveMaxBytes);
+    const safeName = encodeURIComponent(
+      typeof filename === 'string' && filename ? filename : 'video'
+    );
     const url =
       `${base}/stream/${safeName}` +
       `?link=${encodeURIComponent(infoHash)}&index=${index}&play`;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
 
     try {
       const response = await fetchImpl(url, {
@@ -77,16 +119,18 @@ function createStreamWarmup({
       const body = response.body;
       if (!body || typeof body.getReader !== 'function') {
         if (typeof response.arrayBuffer === 'function') {
-          await response.arrayBuffer();
-          return true;
+          const buffer = await response.arrayBuffer();
+          return Boolean(buffer && buffer.byteLength > 0);
         }
         return false;
       }
 
+      const drainToEnd = boundedResponseCanBeDrained(response, cappedBytes);
       const reader = body.getReader();
       let received = 0;
+      let cancelled = false;
       try {
-        while (received < cappedBytes) {
+        while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           const length =
@@ -96,13 +140,26 @@ function createStreamWarmup({
                 ? value.length
                 : 0;
           received += length;
+          if (received > cappedBytes) {
+            try {
+              await reader.cancel();
+            } catch {
+              // already closed
+            }
+            cancelled = true;
+            break;
+          }
+          if (received >= cappedBytes && !drainToEnd) {
+            try {
+              await reader.cancel();
+            } catch {
+              // already closed
+            }
+            cancelled = true;
+            break;
+          }
         }
       } finally {
-        try {
-          await reader.cancel();
-        } catch {
-          // already closed
-        }
         try {
           reader.releaseLock();
         } catch {

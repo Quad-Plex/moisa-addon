@@ -612,27 +612,39 @@ test('handleStream prefetches top streams once, honors prefetch:false and retrie
   assert.equal(attempts, 2);
 });
 
-test('handleStream warms the first bytes of a resolved prefetched stream', async () => {
-  const candidate = {
-    infoHash: HASH,
-    name: 'GER-4K',
-    title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 20\n🇩🇪',
-    behaviorHints: { filename: 'Movie.mkv' }
-  };
+test('handleStream warms the first bytes of only the top prefetched stream', async () => {
+  const candidates = [
+    {
+      infoHash: HASH,
+      name: 'GER-4K',
+      title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 20\n🇩🇪',
+      behaviorHints: { filename: 'Movie.mkv' }
+    },
+    {
+      infoHash: 'b'.repeat(40),
+      name: 'ENG-1080p',
+      title: 'Movie.2024.1080p.WEB-DL.ENGLISH\n👤 10\n🇬🇧',
+      behaviorHints: { filename: 'Movie.1080.mkv' }
+    }
+  ];
   const warmed = [];
   const addon = createAddon({
     config: baseConfig({
-      streamPrefetchCount: 1,
+      streamPrefetchCount: 2,
       streamPrefetchBytes: 524288
     }),
-    torrentio: { getStreams: async () => [candidate] },
+    torrentio: { getStreams: async () => candidates },
     torrServer: {
-      async resolveFileIdWithStatus() {
+      async resolveFileIdWithStatus(infoHash) {
         return {
-          id: 3,
+          id: infoHash === HASH ? 3 : 4,
           status: {
             file_stats: [
-              { id: 3, path: 'Movie.mkv', length: 1000 }
+              {
+                id: infoHash === HASH ? 3 : 4,
+                path: infoHash === HASH ? 'Movie.mkv' : 'Movie.1080.mkv',
+                length: 1000
+              }
             ],
             active_peers: 2,
             total_peers: 5,
@@ -657,10 +669,120 @@ test('handleStream warms the first bytes of a resolved prefetched stream', async
   });
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
 
   assert.deepEqual(warmed, [
     { infoHash: HASH, filename: 'Movie.mkv', index: 3, bytes: 524288 }
   ]);
+});
+
+test('handleStream does not wait for a slow background warmup', async () => {
+  const candidate = {
+    infoHash: HASH,
+    name: 'GER-4K',
+    title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 20\n🇩🇪',
+    behaviorHints: { filename: 'Movie.mkv' }
+  };
+  let release;
+  const pendingWarm = new Promise((resolve) => {
+    release = resolve;
+  });
+  let warmCalls = 0;
+  const addon = createAddon({
+    config: baseConfig({
+      streamPrefetchCount: 1,
+      streamPrefetchBytes: 524288
+    }),
+    torrentio: { getStreams: async () => [candidate] },
+    torrServer: {
+      async resolveFileIdWithStatus() {
+        return {
+          id: 3,
+          status: {
+            file_stats: [{ id: 3, path: 'Movie.mkv' }],
+            active_peers: 1,
+            total_peers: 1,
+            connected_seeders: 0
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm() {
+        warmCalls += 1;
+        return pendingWarm;
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(warmCalls, 1);
+  release(true);
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+test('slow warmup does not hold metadata prefetch slots', async () => {
+  const candidates = ['a', 'b', 'c'].map((char, index) => ({
+    infoHash: char.repeat(40),
+    name: `Stream ${index + 1}`,
+    title: `Movie.2024.2160p.WEB-DL.GERMAN\n👤 ${10 - index}\n🇩🇪`,
+    behaviorHints: { filename: `Movie.${index + 1}.mkv` }
+  }));
+  let resolved = 0;
+  let warmCalls = 0;
+  let release;
+  const pendingWarm = new Promise((resolve) => {
+    release = resolve;
+  });
+  const addon = createAddon({
+    config: baseConfig({
+      streamPrefetchCount: 3,
+      streamPrefetchBytes: 524288
+    }),
+    torrentio: { getStreams: async () => candidates },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash, filename) {
+        resolved += 1;
+        return {
+          id: resolved,
+          status: {
+            file_stats: [{ id: resolved, path: filename }],
+            active_peers: 1,
+            total_peers: 2,
+            connected_seeders: 0
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm() {
+        warmCalls += 1;
+        return pendingWarm;
+      }
+    },
+    logger: silentLogger()
+  });
+
+  await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  for (let i = 0; i < 10; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(resolved, 3);
+  assert.equal(warmCalls, 1);
+  release(true);
+  await new Promise((resolve) => setImmediate(resolve));
 });
 
 test('handleStream does not warm bytes when prefetch is disabled or resolution fails', async () => {
@@ -679,7 +801,15 @@ test('handleStream does not warm bytes when prefetch is disabled or resolution f
     torrentio: { getStreams: async () => [candidate] },
     torrServer: {
       async resolveFileIdWithStatus() {
-        return { id: null, status: { file_stats: [], active_peers: 0, total_peers: 0, connected_seeders: 0 } };
+        return {
+          id: null,
+          status: {
+            file_stats: [],
+            active_peers: 0,
+            total_peers: 0,
+            connected_seeders: 0
+          }
+        };
       }
     },
     streamWarmup: {
@@ -705,64 +835,8 @@ test('handleStream does not warm bytes when prefetch is disabled or resolution f
     extra: { _base: 'http://host' }
   });
   await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(warmed, 0);
-});
-
-test('handleStream warms the first bytes after successful metadata prefetch', async () => {
-  const candidate = {
-    infoHash: HASH,
-    name: 'GER-4K',
-    title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 20\n🇩🇪',
-    behaviorHints: { filename: 'Movie.mkv' }
-  };
-  const warmed = [];
-  let mode = 'healthy';
-  const addon = createAddon({
-    config: baseConfig({
-      streamPrefetchCount: 1,
-      streamPrefetchBytes: 524288
-    }),
-    torrentio: { getStreams: async () => [candidate] },
-    torrServer: {
-      async resolveFileIdWithStatus() {
-        if (mode === 'healthy') {
-          return { id: 3, status: { file_stats: [{ id: 3, path: 'Movie.mkv' }] } };
-        }
-        return {
-          id: null,
-          status: { file_stats: [], active_peers: 0, total_peers: 0, connected_seeders: 0 }
-        };
-      }
-    },
-    streamWarmup: {
-      async warm(args) {
-        warmed.push(args);
-        return true;
-      }
-    },
-    logger: silentLogger()
-  });
-
-  await addon.handleStream({
-    type: 'movie',
-    id: 'tt1',
-    extra: { _base: 'http://host' }
-  });
-  await new Promise((resolve) => setImmediate(resolve));
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(warmed, [
-    { infoHash: HASH, filename: 'Movie.mkv', index: 3, bytes: 524288 }
-  ]);
-
-  mode = 'dead';
-  await addon.handleStream({
-    type: 'movie',
-    id: 'tt1',
-    extra: { _base: 'http://host' }
-  });
-  await new Promise((resolve) => setImmediate(resolve));
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(warmed.length, 1);
 });
 
 test('resolvePlayUrl uses the resolved TorrServer id and absolute URLs', async () => {

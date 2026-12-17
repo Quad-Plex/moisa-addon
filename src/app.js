@@ -67,6 +67,7 @@ function createApp({
     logger,
     torrentio,
     torrServer,
+    streamWarmup,
     addon,
     handler
   };
