@@ -10,6 +10,9 @@ const {
 const {
   detectAudioLanguages,
   normalizeVideoCodec,
+  parseQualityScore,
+  parseSeederInfo,
+  parseSizeBytes,
   selectStreamCandidates
 } = require('../services/streamSelector');
 const { codecCacheKey } = require('../services/codecProbe');
@@ -481,7 +484,9 @@ function createAddon({
   function deleteHealthEntry(key, entry = swarmHealth.get(key)) {
     if (!entry) return;
     swarmHealth.delete(key);
-    if (entry.healthy === false || entry.slow === true) healthVersion += 1;
+    // Any removed health record can affect ranking (dead/slow filtering,
+    // observed peer promotion), so invalidate the cached selection version.
+    healthVersion += 1;
   }
 
   function healthTtl(entry) {
@@ -684,9 +689,8 @@ function createAddon({
     const peerCountsChanged =
       isHealthy &&
       (!existing ||
-        existing.activePeers !== record.activePeers ||
-        existing.totalPeers !== record.totalPeers ||
-        existing.connectedSeeders !== record.connectedSeeders);
+        (Number(existing.connectedSeeders) || 0) !==
+          (Number(record.connectedSeeders) || 0));
     if (
       wasUnhealthy !== isUnhealthy ||
       wasSlow !== isSlow ||
@@ -1200,7 +1204,7 @@ function createAddon({
       const metadataNeededForSelection = Boolean(
         config.streamInferOriginalLanguage ||
         config.streamTitleFilterEnabled ||
-        Number(config.streamMaxBitrateMbps) > 0
+        (type === 'movie' && Number(config.streamMaxBitrateMbps) > 0)
       );
       const metadataPromise =
         metadataNeededForSelection &&
@@ -1291,13 +1295,13 @@ function createAddon({
           logger
         );
       const applySelection = (codecsMap) => {
-        selectionHealthVersion = healthVersion;
         selectedCandidates = selectCandidates(codecsMap);
         cachedSelection = {
           version: `${healthVersion}:${currentCodecVersion()}:${selectionMetadataKey}`,
           selectedCandidates
         };
         selectedCandidatesCache.set(candidates, cachedSelection);
+        selectionHealthVersion = healthVersion;
         return selectedCandidates;
       };
 
@@ -1689,6 +1693,89 @@ function createAddon({
             id,
             message: err?.message || String(err)
           });
+        }
+      }
+
+      // Verify a few unselected unknown-seed Comet rows in the background so
+      // they are not permanently starved behind healthy Torrentio results: a
+      // metadata resolve records observed connected seeders in swarm health,
+      // letting a verified Comet release enter the selected list next time.
+      if (
+        prefetchEnabled &&
+        codecProbe &&
+        typeof codecProbe.probeCandidates === 'function'
+      ) {
+        const selectedKeys = new Set(
+          selectedCandidates.map((candidate) => {
+            const infoHash =
+              typeof candidate?.infoHash === 'string'
+                ? candidate.infoHash.trim().toLowerCase()
+                : '';
+            return `${infoHash}:${candidateFilename(candidate)}`;
+          })
+        );
+        const seenWatch = new Set();
+        const watch = [];
+        for (const candidate of candidates) {
+          if (!candidate || candidate.source !== 'comet') continue;
+          const infoHash =
+            typeof candidate.infoHash === 'string'
+              ? candidate.infoHash.trim().toLowerCase()
+              : '';
+          if (!validInfoHash(infoHash)) continue;
+          const filename = candidateFilename(candidate);
+          const key = `${infoHash}:${filename}`;
+          if (selectedKeys.has(key) || seenWatch.has(key)) continue;
+          seenWatch.add(key);
+          if (parseSeederInfo(candidate).known) continue;
+          const health = getHealthEntry(healthKey(infoHash, filename));
+          if (
+            health &&
+            (health.healthy !== null || health.slow === true)
+          ) {
+            continue;
+          }
+          const detected = detectAudioLanguages(candidate, { ignoreTitles });
+          let languageRank = config.streamLanguages.findIndex((language) =>
+            detected.languages.has(language)
+          );
+          if (
+            languageRank === -1 &&
+            detected.languages.size === 0 &&
+            config.streamInferOriginalLanguage &&
+            originalLanguage &&
+            config.streamLanguages.includes(originalLanguage)
+          ) {
+            languageRank = config.streamLanguages.indexOf(originalLanguage);
+          }
+          if (languageRank === -1) continue;
+          const sizeBytes = parseSizeBytes(candidate);
+          watch.push({
+            infoHash,
+            filename,
+            languageRank,
+            quality: parseQualityScore(candidate),
+            size: sizeBytes === null ? Number.POSITIVE_INFINITY : sizeBytes
+          });
+        }
+        watch.sort(
+          (a, b) =>
+            a.languageRank - b.languageRank ||
+            b.quality - a.quality ||
+            a.size - b.size
+        );
+        const watchList = watch
+          .slice(0, 3)
+          .map(({ infoHash, filename }) => ({ infoHash, filename }));
+        if (watchList.length > 0) {
+          Promise.resolve()
+            .then(() =>
+              codecProbe.probeCandidates(watchList, {
+                waitMs: 0,
+                foreground: false
+              })
+            )
+            .catch(() => {});
         }
       }
 

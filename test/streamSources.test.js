@@ -1082,4 +1082,25 @@ test('extracts Latin fallback tokens from bilingual localized release titles', (
     ).titleFilteredCount,
     0
   );
+
+  const leadingMarker = candidate({
+    infoHash: HASH('f'),
+    title: '📄 [Group] 4K 中文 Harry.Potter.and.the.Half-Blood.Prince.2009.1080p',
+    behaviorHints: {}
+  });
+  assert.equal(
+    filterCandidatesByTitle(
+      [leadingMarker],
+      ['Harry Potter and the Half-Blood Prince']
+    ).titleFilteredCount,
+    0
+  );
+
+  // Numeric channel/codec tokens must not create false title matches.
+  const wrong = candidate({
+    infoHash: HASH('9'),
+    title: '中文 4K Wrong.Film.2020.1080p.x265.5.1.YTS',
+    behaviorHints: {}
+  });
+  assert.equal(filterCandidatesByTitle([wrong], ['5']).titleFilteredCount, 1);
 });

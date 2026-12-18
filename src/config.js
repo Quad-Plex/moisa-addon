@@ -10,6 +10,7 @@ const VIDEO_CODECS = new Set([
   'vc1',
   'hevc',
   'h264',
+  'vp8',
   'vp9',
   'mpeg2',
   'mpeg4'

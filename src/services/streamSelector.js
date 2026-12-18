@@ -44,13 +44,13 @@ const WEB_SOURCE_REGEX = /\b(?:web-dl|webrip|web)\b/i;
 const HDTV_SOURCE_REGEX = /\b(?:hdtv|hdtvrip|dvdrip|dvd)\b/i;
 const HDR_REGEX = /\b(?:hdr|hdr10\+?|dolby vision|dovi|dv)\b/i;
 const VIDEO_CODEC_PATTERNS = Object.freeze([
-  ['av1', /(?:^|[^a-z0-9])av1(?=[^a-z0-9]|$)/i],
-  ['vc1', /(?:^|[^a-z0-9])vc-?1(?=[^a-z0-9]|$)/i],
-  ['hevc', /(?:^|[^a-z0-9])(?:hevc|h[. ]?265|x[. ]?265)(?=[^a-z0-9]|$)/i],
-  ['h264', /(?:^|[^a-z0-9])(?:avc|h[. ]?264|x[. ]?264)(?=[^a-z0-9]|$)/i],
-  ['vp9', /(?:^|[^a-z0-9])vp9(?=[^a-z0-9]|$)/i],
-  ['mpeg2', /(?:^|[^a-z0-9])mpeg-?2(?=[^a-z0-9]|$)/i],
-  ['mpeg4', /(?:^|[^a-z0-9])(?:mpeg-?4|xvid|divx)(?=[^a-z0-9]|$)/i]
+  ['av1', /(?:^|[^a-z0-9])av1(?![a-z])/i],
+  ['vc1', /(?:^|[^a-z0-9])vc-?1(?![a-z])/i],
+  ['hevc', /(?:^|[^a-z0-9])(?:hevc|h[. ]?265|x[. ]?265)(?![a-z])/i],
+  ['h264', /(?:^|[^a-z0-9])(?:avc|h[. ]?264|x[. ]?264)(?![a-z])/i],
+  ['vp9', /(?:^|[^a-z0-9])vp9(?![a-z])/i],
+  ['mpeg2', /(?:^|[^a-z0-9])mpeg-?2(?![a-z])/i],
+  ['mpeg4', /(?:^|[^a-z0-9])(?:mpeg-?4|xvid|divx)(?![a-z])/i]
 ]);
 const VIDEO_CODEC_ALIASES = Object.freeze({
   av1: 'av1',
@@ -64,6 +64,7 @@ const VIDEO_CODEC_ALIASES = Object.freeze({
   avc: 'h264',
   'h.264': 'h264',
   x264: 'h264',
+  vp8: 'vp8',
   vp9: 'vp9',
   mpeg2: 'mpeg2',
   mpeg2video: 'mpeg2',
@@ -590,7 +591,7 @@ function normalizeVideoCodec(value) {
   if (typeof value !== 'string') return null;
   const raw = value.trim().toLowerCase();
   if (!raw) return null;
-  return VIDEO_CODEC_ALIASES[raw] || raw;
+  return VIDEO_CODEC_ALIASES[raw] || null;
 }
 
 function parseVideoCodec(candidate) {
@@ -767,21 +768,16 @@ function selectStreamCandidates(
     const seederInfo = parseSeederInfo(candidate);
     let seeders = seederInfo.count;
     let seedersKnown = seederInfo.known;
-    // Comet rows omit seeders. Once metadata has been resolved, use the
-    // observed connected peers/seeds as a conservative effective count so a
-    // verified Comet release can rank alongside known Torrentio swarms while
-    // untested Comet rows stay demoted.
+    // Comet rows omit seeders. Once metadata has been resolved, use observed
+    // connected seeders (not active peers, which include leechers) as a
+    // conservative effective count so a verified Comet release can rank
+    // alongside known Torrentio swarms while untested rows stay demoted.
     if (!seedersKnown && typeof getSwarmHealth === 'function') {
       const health = getSwarmHealth(candidate, infoHash, filename);
-      if (health && health.healthy === true) {
-        const observed = Math.max(
-          Number(health.connectedSeeders) || 0,
-          Number(health.activePeers) || 0
-        );
-        if (observed > 0) {
-          seeders = observed;
-          seedersKnown = true;
-        }
+      const connected = Number(health?.connectedSeeders) || 0;
+      if (health && health.healthy === true && connected > 0) {
+        seeders = connected;
+        seedersKnown = true;
       }
     }
     if (seedersKnown && seeders < minSeeders) {

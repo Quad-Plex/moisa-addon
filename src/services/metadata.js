@@ -92,7 +92,8 @@ function parseYear(value) {
 function parseRuntimeMinutes(value) {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     // Cinemeta uses a string like "153 min"; accept numbers as minutes when
-    // they are plausible for a single title and as seconds otherwise.
+    // plausible for a single title (<=10 h) and as seconds otherwise. The
+    // 600-unit cutoff is a heuristic for raw numeric metadata.
     const minutes = value > 600 ? value / 60 : value;
     const rounded = Math.round(minutes);
     return rounded > 0 && rounded <= 10000 ? rounded : null;
@@ -102,7 +103,8 @@ function parseRuntimeMinutes(value) {
   if (!text) return null;
   let minutes = 0;
   let matched = false;
-  const hoursMatch = /(\d+(?:[.,]\d+)?)\s*h(?:ours?|rs?)?\b/.exec(text);
+  const hoursMatch =
+    /(\d+(?:[.,]\d+)?)\s*h(?:ours?|rs?)?(?![a-z])/.exec(text);
   if (hoursMatch) {
     const hours = Number(hoursMatch[1].replace(',', '.'));
     if (Number.isFinite(hours) && hours > 0) {
@@ -110,7 +112,8 @@ function parseRuntimeMinutes(value) {
       matched = true;
     }
   }
-  const minutesMatch = /(\d+(?:[.,]\d+)?)\s*m(?:in(?:utes?)?)?\b/.exec(text);
+  const minutesMatch =
+    /(\d+(?:[.,]\d+)?)\s*m(?:in(?:ute)?s?)?(?![a-z])/.exec(text);
   if (minutesMatch) {
     const mins = Number(minutesMatch[1].replace(',', '.'));
     if (Number.isFinite(mins) && mins > 0) {
@@ -119,7 +122,7 @@ function parseRuntimeMinutes(value) {
     }
   }
   if (!matched) {
-    const plain = /^(\d+(?:[.,]\d+)?)\b/.exec(text);
+    const plain = /^(\d+(?:[.,]\d+)?)$/.exec(text);
     if (plain) {
       const mins = Number(plain[1].replace(',', '.'));
       if (Number.isFinite(mins) && mins > 0) {

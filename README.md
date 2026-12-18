@@ -226,8 +226,8 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_ALLOW_UNKNOWN_LANGUAGES` | `false` | Whether remaining candidates with no language evidence are included after known languages (explicitly foreign-language candidates are still excluded) |
 | `STREAM_LANGUAGE_FALLBACK_ONLY` | `false` | When `true`, lower-priority languages are only returned if no higher-priority language has candidates left after filtering (e.g. German-only unless no German stream survives, then English as fallback). When `false`, lower-priority languages fill remaining result slots up to `STREAM_MAX_RESULTS`. |
 | `STREAM_MIN_SEEDERS` | `0` | Minimum parsed seeder count required to include a stream (`0-1000000000`). Explicit `👤 0` rows are filtered when >0; rows with no seeder count (Comet) are unknown and pass, then are checked by prefetch health. |
-| `STREAM_QUALITY_SEED_FLOORS` | empty (disabled) | Optional comma-separated `<resolution>:<minimumSeeders>` floors, e.g. `2160:5,1440:3,1080:2,720:1` (aliases: `2160`/`2160p`/`4k`/`uhd`, `1440`/`1440p`, `1080`/`1080p`, `720`/`720p`, `sd`/`480`/`480p`, `unknown`/`other`). Candidates below their tier's floor are demoted below healthy streams in the same language group, not dropped. |
-| `STREAM_HEAVY_REMUX_MIN_SEEDERS` | `0` (disabled) | Optional seeder floor for 2160p REMUX/BDRemux sources, which are borderline on slower links. Below this count they are demoted below healthy lighter-source candidates in the same language group, not dropped (`0-1000000000`). |
+| `STREAM_QUALITY_SEED_FLOORS` | empty (disabled) | Optional comma-separated `<resolution>:<minimumSeeders>` floors, e.g. `2160:5,1440:3,1080:2,720:1` (aliases: `2160`/`2160p`/`4k`/`uhd`, `1440`/`1440p`, `1080`/`1080p`, `720`/`720p`, `sd`/`480`/`480p`, `unknown`/`other`). Candidates below their tier's floor are demoted below healthy streams in the same feasibility tier/pass, not dropped. |
+| `STREAM_HEAVY_REMUX_MIN_SEEDERS` | `0` (disabled) | Optional seeder floor for 2160p REMUX/BDRemux sources, which are borderline on slower links. Below this count they are demoted below healthy lighter-source candidates in the same feasibility tier, not dropped (`0-1000000000`). |
 | `STREAM_SIZE_DEMOTION_GB` | `0` (disabled) | Optional size threshold in GB. Parsed-size streams above it (Torrentio/Comet `💾 … GB` or `behaviorHints.videoSize`) are demoted below smaller candidates, not dropped (`0-100000`). Used when `STREAM_MAX_BITRATE_MBPS` cannot estimate a movie bitrate (no Cinemeta runtime) and for series. |
 | `STREAM_MAX_BITRATE_MBPS` | `0` (disabled) | Optional estimated-bitrate budget in Mbps for movies (`0-1000`). Computed from parsed file size and Cinemeta runtime; streams above it are demoted (never dropped) below playable candidates, e.g. `30` demotes 60 Mbps 4K remuxes on a ~60 Mbps link. |
 | `STREAM_DEMOTE_VIDEO_CODECS` | empty (disabled) | Comma-separated video codecs to demote below compatible encodes (`av1`, `vc1`, `hevc`, `h264`, `vp9`, `mpeg2`, `mpeg4`; aliases like `vc-1`, `x265`, `x264` accepted). Title/filename heuristics are used before probing; probed codec results override them and trigger reselection. |
@@ -251,7 +251,7 @@ Moisa are exposed on the same reverse-proxy origin (for example Caddy routes
 
 ### Stream selection
 
-Stream selection is deterministic and language-first. By default:
+Stream selection is deterministic and ranks playback feasibility before language preference. By default:
 
 1. Only streams advertising or inferring German or English audio are kept;
    subtitle-only markers such as `Sub (Rus Eng Deu Heb)` and `Multi Subs / 🇩🇪`

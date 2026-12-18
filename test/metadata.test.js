@@ -304,12 +304,35 @@ test('createMetadataService bounds concurrent Cinemeta requests', async () => {
 test('parseRuntimeMinutes parses Cinemeta runtime strings and numbers', () => {
   assert.equal(parseRuntimeMinutes('153 min'), 153);
   assert.equal(parseRuntimeMinutes('2 h 22 min'), 142);
+  assert.equal(parseRuntimeMinutes('2h22m'), 142);
+  assert.equal(parseRuntimeMinutes('1h30min'), 90);
+  assert.equal(parseRuntimeMinutes('2 hours 22 mins'), 142);
   assert.equal(parseRuntimeMinutes('1h'), 60);
   assert.equal(parseRuntimeMinutes('45'), 45);
   assert.equal(parseRuntimeMinutes(120), 120);
   assert.equal(parseRuntimeMinutes(7200), 120);
+  assert.equal(parseRuntimeMinutes('1 season'), null);
   assert.equal(parseRuntimeMinutes('unknown'), null);
   assert.equal(parseRuntimeMinutes(''), null);
   assert.equal(parseRuntimeMinutes(0), null);
   assert.equal(parseRuntimeMinutes(null), null);
+});
+
+test('createMetadataService stores Cinemeta runtime minutes', async () => {
+  const service = createMetadataService({
+    baseUrl: 'https://meta.example',
+    timeoutMs: 1000,
+    fetchImpl: async () =>
+      jsonResponse({
+        meta: {
+          name: 'Film',
+          year: '2009',
+          country: 'United States',
+          runtime: '153 min'
+        }
+      }),
+    logger: silentLogger()
+  });
+  const info = await service.getTitleInfo({ type: 'movie', id: 'tt1' });
+  assert.equal(info.runtimeMinutes, 153);
 });

@@ -4,8 +4,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   detectAudioLanguages,
+  normalizeVideoCodec,
   parseQualityScore,
   parseSeederInfo,
+  parseVideoCodec,
   parseSeeders,
   parseSizeBytes,
   selectStreamCandidates
@@ -1493,5 +1495,49 @@ test('uses swarm health peer counts for Comet candidates with unknown seeders', 
   assert.deepEqual(
     result.map((item) => item.name),
     ['COMET-verified', 'COMET-known-low', 'COMET-unverified']
+  );
+});
+
+test('parseVideoCodec and normalizeVideoCodec handle common release tags', () => {
+  assert.equal(parseVideoCodec({ title: 'Movie.HEVC10.1080p' }), 'hevc');
+  assert.equal(parseVideoCodec({ title: 'Movie.AVC1.1080p' }), 'h264');
+  assert.equal(parseVideoCodec({ title: 'Movie.x264.DTS' }), 'h264');
+  assert.equal(parseVideoCodec({ title: 'Movie.x265.10bit' }), 'hevc');
+  assert.equal(parseVideoCodec({ title: 'Movie.AV1.HDR' }), 'av1');
+  assert.equal(parseVideoCodec({ title: 'Movie.VC-1.REMUX' }), 'vc1');
+  assert.equal(parseVideoCodec({ title: 'Movie.nAV1gator.mkv' }), null);
+  assert.equal(normalizeVideoCodec('x265'), 'hevc');
+  assert.equal(normalizeVideoCodec('vc-1'), 'vc1');
+  assert.equal(normalizeVideoCodec('mpeg2video'), 'mpeg2');
+  assert.equal(normalizeVideoCodec('weirdcodec'), null);
+});
+
+test('active peers alone do not count as connected seeders for Comet promotion', () => {
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'COMET-known-low',
+      title: 'Movie.2009.1080p.BluRay.HEVC.GERMAN\n👤 3 💾 3 GB\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'COMET-leechers-only',
+      title: 'Movie.2009.2160p.WEB-DL.HEVC.GERMAN\n💾 8 GB\n🇩🇪'
+    })
+  ];
+  const result = selectStreamCandidates(candidates, {
+    languages: ['ger'],
+    sortKeys: ['quality', 'seeders'],
+    maxResults: 10,
+    qualitySeedFloors: { 5: 8, 3: 4 },
+    getSwarmHealth: () => ({
+      healthy: true,
+      activePeers: 12,
+      connectedSeeders: 0
+    })
+  });
+  assert.deepEqual(
+    result.map((item) => item.name),
+    ['COMET-known-low', 'COMET-leechers-only']
   );
 });

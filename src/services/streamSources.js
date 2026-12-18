@@ -344,22 +344,37 @@ function extractAllLatinTitleTokens(source) {
   const cleaned = String(source || '')
     .replace(/^\s*(?:(?:\[[^\]]*\]|\([^)]*\))\s*)+/, '')
     .replace(/\.(?:mkv|mp4|avi|mov|webm|m4v|ts|m2ts|mpg|mpeg|wmv)$/i, '');
+  const rawTokens = titleTokens(cleaned);
+  // Only bilingual localized titles need the fallback scan.
+  if (!rawTokens.some((token) => /[^\x00-\x7f]/.test(token))) return [];
+  let lastNonLatin = -1;
+  for (let index = 0; index < rawTokens.length; index += 1) {
+    if (/[^\x00-\x7f]/.test(rawTokens[index])) lastNonLatin = index;
+  }
+  if (lastNonLatin === -1) return [];
   const tokens = [];
-  for (const token of titleTokens(cleaned)) {
+  for (let index = lastNonLatin + 1; index < rawTokens.length; index += 1) {
+    const token = rawTokens[index];
+    if (RELEASE_TITLE_BOUNDARY_REGEX.test(token)) {
+      if (tokens.length === 0) continue;
+      break;
+    }
+    if (RELEASE_TITLE_YEAR_REGEX.test(token)) {
+      if (tokens.length === 0) {
+        tokens.push(token);
+        continue;
+      }
+      break;
+    }
     if (
-      RELEASE_TITLE_YEAR_REGEX.test(token) ||
-      RELEASE_TITLE_BOUNDARY_REGEX.test(token) ||
-      GENERIC_RELEASE_TITLE_TOKENS.has(token)
+      GENERIC_RELEASE_TITLE_TOKENS.has(token) ||
+      /^\d+$/.test(token) ||
+      token.length < 2 ||
+      !/^[a-z0-9]+$/i.test(token)
     ) {
       continue;
     }
-    // Bilingual release titles often put the English title after a localized
-    // prefix and the resolution marker (e.g. "中文 4K Harry.Potter..."). Scan
-    // Latin tokens anywhere in the line so those rows are not dropped as
-    // untranslatable foreign titles.
-    if (/^[a-z0-9]+$/i.test(token) && !tokens.includes(token)) {
-      tokens.push(token);
-    }
+    if (!tokens.includes(token)) tokens.push(token);
   }
   return tokens;
 }
@@ -382,12 +397,10 @@ function extractReleaseTitleTokens(candidate) {
     for (const token of prefixTokens) {
       if (!tokens.includes(token)) tokens.push(token);
     }
-    // Only bilingual titles whose leading title tokens are non-Latin need the
-    // Latin fallback scan; English release titles stay parsed as before.
-    if (prefixTokens.some((token) => /[^\x00-\x7f]/.test(token))) {
-      for (const token of extractAllLatinTitleTokens(source)) {
-        if (!tokens.includes(token)) tokens.push(token);
-      }
+    // Bilingual localized titles keep the embedded Latin title span after
+    // the localized prefix; English release titles stay parsed as before.
+    for (const token of extractAllLatinTitleTokens(source)) {
+      if (!tokens.includes(token)) tokens.push(token);
     }
   }
   const meaningful = tokens.filter(

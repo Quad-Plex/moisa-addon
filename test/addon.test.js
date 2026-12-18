@@ -3543,26 +3543,55 @@ test('handleStream uses Cinemeta runtime bitrate budget and probed codec to rank
     ['GER-4K-ENCODE-8GB', 'GER-4K-REMUX-66GB']
   );
 
-  // A probed AV1 result overrides a title that has no codec keyword.
+  // A probed AV1 result overrides a title with no codec keyword and demotes
+  // it below a compatible HEVC stream; the label shows the probed codec.
+  const av1Hash = 'c'.repeat(40);
+  const hevcHash = 'd'.repeat(40);
   const av1Candidates = [
     {
-      infoHash: 'c'.repeat(40),
+      infoHash: av1Hash,
       name: 'GER-4K-A',
       title: 'Movie.2009.2160p.WEB-DL.GERMAN\n👤 50 💾 3 GB\n🇩🇪',
       behaviorHints: { filename: 'A.mkv' }
+    },
+    {
+      infoHash: hevcHash,
+      name: 'GER-1080p-B',
+      title: 'Movie.2009.1080p.WEB-DL.GERMAN\n👤 50 💾 2 GB\n🇩🇪',
+      behaviorHints: { filename: 'B.mkv' }
     }
   ];
+  const probeResults = {
+    [`${av1Hash}:A.mkv`]: {
+      status: 'ok',
+      video: { codec: 'av1', width: 3840, height: 2160, bitDepth: 10 },
+      audio: []
+    },
+    [`${hevcHash}:B.mkv`]: {
+      status: 'ok',
+      video: { codec: 'hevc', width: 1920, height: 1080, bitDepth: 10 },
+      audio: []
+    }
+  };
   const probedAddon = createAddon({
-    config: baseConfig({ maxStreams: 10, streamDemoteVideoCodecs: ['av1'] }),
+    config: baseConfig({
+      maxStreams: 10,
+      codecProbeWaitMs: 0,
+      streamDemoteVideoCodecs: ['av1']
+    }),
     torrentio: { getStreams: async () => av1Candidates },
     torrServer: { resolveFileId: async () => 1 },
     codecProbe: {
-      getCachedResult(infoHash) {
-        return infoHash === 'c'.repeat(40)
-          ? { status: 'ok', video: { codec: 'av1' }, audio: [] }
-          : undefined;
-      },
-      getVersion: () => 1
+      setResolveObserver() {},
+      getVersion: () => 1,
+      async probeCandidates(items) {
+        const result = new Map();
+        for (const item of items) {
+          const value = probeResults[`${item.infoHash}:${item.filename}`];
+          if (value) result.set(`${item.infoHash}:${item.filename}`, value);
+        }
+        return result;
+      }
     },
     logger: silentLogger()
   });
@@ -3571,6 +3600,150 @@ test('handleStream uses Cinemeta runtime bitrate budget and probed codec to rank
     id: 'tt1',
     extra: { _base: 'http://host' }
   });
-  assert.equal(probed.streams.length, 1);
-  assert.match(probed.streams[0].title, /Codec: unavailable|Video: AV1|Audio:/);
+  assert.deepEqual(
+    probed.streams.map((stream) => stream.name),
+    ['GER-1080p-B', 'GER-4K-A']
+  );
+  assert.match(probed.streams[1].title, /Video: AV1 10-bit 3840x2160/);
+});
+
+test('expired healthy swarm health invalidates cached selection order', async () => {
+  let clock = 1000;
+  const promotedHash = 'a'.repeat(40);
+  const unverifiedHash = 'b'.repeat(40);
+  const candidates = [
+    {
+      infoHash: promotedHash,
+      name: 'COMET-1080p-A',
+      title: 'Movie.2009.1080p.BluRay.HEVC.GERMAN\n💾 3 GB\n🇩🇪',
+      behaviorHints: { filename: 'A.mkv' },
+      source: 'comet'
+    },
+    {
+      infoHash: unverifiedHash,
+      name: 'COMET-4K-B',
+      title: 'Movie.2009.2160p.BluRay.HEVC.GERMAN\n💾 8 GB\n🇩🇪',
+      behaviorHints: { filename: 'B.mkv' },
+      source: 'comet'
+    }
+  ];
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 10,
+      streamPrefetchCount: 0,
+      streamQualitySeedFloors: { 5: 8, 3: 4 }
+    }),
+    torrentio: { getStreams: async () => candidates },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash, filename) {
+        if (infoHash === promotedHash) {
+          return {
+            id: 1,
+            status: {
+              file_stats: [{ id: 1, path: filename, length: 1000 }],
+              active_peers: 10,
+              total_peers: 20,
+              connected_seeders: 10
+            }
+          };
+        }
+        return { id: null, status: null };
+      }
+    },
+    logger: silentLogger(),
+    now: () => clock
+  });
+  const extra = { _base: 'http://host' };
+
+  // Establish healthy observed-peer health for A via /play.
+  const playUrl = await addon.resolvePlayUrl({
+    type: 'movie',
+    id: 'tt1',
+    infoHash: promotedHash,
+    filename: 'A.mkv',
+    fileIndex: 0
+  });
+  assert.ok(playUrl);
+  const first = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.deepEqual(
+    first.streams.map((stream) => stream.name),
+    ['COMET-1080p-A', 'COMET-4K-B']
+  );
+
+  // After the 5-minute health TTL the promoted row reverts to unknown-seed
+  // tier and the cached selection version must be invalidated.
+  clock += 5 * 60_000 + 1;
+  const second = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.deepEqual(
+    second.streams.map((stream) => stream.name),
+    ['COMET-4K-B', 'COMET-1080p-A']
+  );
+});
+
+test('handleStream schedules background verification for unselected Comet candidates', async () => {
+  const healthyCandidates = [
+    {
+      infoHash: 'a'.repeat(40),
+      name: 'ENG-4K-100',
+      title: 'Movie.2009.2160p.WEB-DL.HEVC\n👤 100 💾 8 GB\n🇬🇧',
+      behaviorHints: { filename: 'Eng.mkv' }
+    },
+    {
+      infoHash: 'b'.repeat(40),
+      name: 'ENG-1080p-90',
+      title: 'Movie.2009.1080p.WEB-DL.HEVC\n👤 90 💾 3 GB\n🇬🇧',
+      behaviorHints: { filename: 'Eng2.mkv' }
+    }
+  ];
+  const cometHash = 'c'.repeat(40);
+  const germanComet = {
+    infoHash: cometHash,
+    name: 'COMET-German-1080p',
+    title: 'Movie.2009.1080p.BluRay.HEVC.GERMAN\n💾 2 GB\n🇩🇪',
+    behaviorHints: { filename: 'German.mkv' },
+    source: 'comet'
+  };
+  const probeCalls = [];
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 1,
+      streamPrefetchCount: 0,
+      codecProbeWaitMs: 0,
+      streamDemoteVideoCodecs: []
+    }),
+    metadata: {
+      async getTitleInfo() {
+        return {
+          name: 'Movie',
+          year: 2009,
+          titles: ['Movie'],
+          originalLanguage: 'eng',
+          runtimeMinutes: null
+        };
+      }
+    },
+    torrentio: { getStreams: async () => [...healthyCandidates, germanComet] },
+    torrServer: { resolveFileId: async () => 1 },
+    codecProbe: {
+      setResolveObserver() {},
+      getVersion: () => 0,
+      async probeCandidates(items, options) {
+        probeCalls.push({ items, options });
+        return new Map();
+      }
+    },
+    logger: silentLogger()
+  });
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.ok(
+    probeCalls.some((call) =>
+      call.items.some((item) => item.infoHash === cometHash)
+    ),
+    'the unselected Comet candidate should be queued for metadata verification'
+  );
 });
