@@ -6,6 +6,7 @@ const {
   createMetadataService,
   inferOriginalLanguage,
   parseCountries,
+  parseRuntimeMinutes,
   parseYear
 } = require('../src/services/metadata');
 const { jsonResponse, silentLogger } = require('./helpers');
@@ -109,7 +110,8 @@ test('createMetadataService fetches, caches and normalizes Cinemeta movie info',
     name: 'Harry Potter and the Chamber of Secrets',
     year: 2002,
     titles: ['Harry Potter and the Chamber of Secrets'],
-    originalLanguage: null
+    originalLanguage: null,
+    runtimeMinutes: null
   });
   assert.equal(cached, info);
   assert.deepEqual(urls, ['https://meta.example/meta/movie/tt0295297.json']);
@@ -159,7 +161,8 @@ test('createMetadataService uses releaseInfo fallback and strips series episode 
     name: 'Series',
     year: 2011,
     titles: ['Series'],
-    originalLanguage: null
+    originalLanguage: null,
+    runtimeMinutes: null
   });
   assert.deepEqual(urls, ['https://meta.example/meta/series/tt123.json']);
 });
@@ -296,4 +299,17 @@ test('createMetadataService bounds concurrent Cinemeta requests', async () => {
   release();
   const results = await Promise.all(requests.slice(0, 16));
   assert.ok(results.every((info) => info && info.year === 2002));
+});
+
+test('parseRuntimeMinutes parses Cinemeta runtime strings and numbers', () => {
+  assert.equal(parseRuntimeMinutes('153 min'), 153);
+  assert.equal(parseRuntimeMinutes('2 h 22 min'), 142);
+  assert.equal(parseRuntimeMinutes('1h'), 60);
+  assert.equal(parseRuntimeMinutes('45'), 45);
+  assert.equal(parseRuntimeMinutes(120), 120);
+  assert.equal(parseRuntimeMinutes(7200), 120);
+  assert.equal(parseRuntimeMinutes('unknown'), null);
+  assert.equal(parseRuntimeMinutes(''), null);
+  assert.equal(parseRuntimeMinutes(0), null);
+  assert.equal(parseRuntimeMinutes(null), null);
 });

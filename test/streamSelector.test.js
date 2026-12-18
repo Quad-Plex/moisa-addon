@@ -730,11 +730,11 @@ test('quality seed floors demote low-seed high-resolution streams below healthy 
 
   assert.deepEqual(
     select().map((item) => item.name),
-    ['GER-1080p-50', 'GER-4K-3', 'ENG-1080p-100', 'ENG-4K-2']
+    ['GER-1080p-50', 'ENG-1080p-100', 'GER-4K-3', 'ENG-4K-2']
   );
   assert.deepEqual(
     select({ maxResults: 2 }).map((item) => item.name),
-    ['GER-1080p-50', 'GER-4K-3']
+    ['GER-1080p-50', 'ENG-1080p-100']
   );
   assert.deepEqual(
     select({ qualitySeedFloors: {} }).map((item) => item.name),
@@ -823,7 +823,7 @@ test('selectStreamCandidates removes confirmed unhealthy swarms and backfills', 
   );
   assert.deepEqual(
     result.map((item) => item.name),
-    ['GER-1080p-50', 'GER-4K-3', 'ENG-1080p-80']
+    ['GER-1080p-50', 'ENG-1080p-80', 'GER-4K-3']
   );
   assert.ok(
     logger.entries.some(
@@ -970,7 +970,7 @@ test('unknown seeder counts pass minSeeders and skip seeder floors, explicit zer
   });
   assert.deepEqual(
     result.map((item) => item.name),
-    ['COMET-small-unknown', 'COMET-4K-known-low']
+    ['COMET-4K-known-low', 'COMET-small-unknown']
   );
 });
 
@@ -1405,5 +1405,93 @@ test('detectAudioLanguages caps ignore-title token and character lengths', () =>
       'ger'
     ),
     true
+  );
+});
+
+test('demotes incompatible video codecs and excessive bitrate below playable encodes', () => {
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'GER-4K-AV1-3.4GB',
+      title: 'Movie.2009.2160p.AV1.GERMAN\n💾 3.4 GB\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'GER-4K-REMUX-66GB',
+      title: 'Movie.2009.2160p.BluRay.REMUX.HEVC.GERMAN\n👤 20 💾 66.7 GB\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('3'),
+      name: 'GER-4K-HEVC-18GB',
+      title: 'Movie.2009.2160p.WEB-DL.HEVC.GERMAN\n👤 50 💾 18 GB\n🇩🇪'
+    })
+  ];
+  const options = {
+    languages: ['ger'],
+    sortKeys: ['quality', 'seeders'],
+    maxResults: 10,
+    qualitySeedFloors: { 5: 8 },
+    heavyRemuxMinSeeders: 15,
+    runtimeMinutes: 153,
+    maxBitrateMbps: 30,
+    demoteVideoCodecs: ['av1', 'vc1']
+  };
+  const logger = silentLogger();
+  const result = selectStreamCandidates(candidates, options, logger);
+  assert.deepEqual(
+    result.map((item) => item.name),
+    ['GER-4K-HEVC-18GB', 'GER-4K-AV1-3.4GB', 'GER-4K-REMUX-66GB']
+  );
+  const summary = logger.entries.find(
+    (entry) => entry[1] === 'Stream candidates selected'
+  );
+  assert.equal(summary[2].codecDemotedCount, 1);
+  assert.equal(summary[2].bitrateDemotedCount, 1);
+
+  // Without the bitrate budget and codec demotion the old quality-first order
+  // would put the remux first; explicit options keep that behavior available.
+  const legacy = selectStreamCandidates(candidates, {
+    ...options,
+    maxBitrateMbps: 0,
+    demoteVideoCodecs: [],
+    sizeDemotionBytes: 0
+  });
+  assert.deepEqual(
+    legacy.map((item) => item.name),
+    ['GER-4K-REMUX-66GB', 'GER-4K-HEVC-18GB', 'GER-4K-AV1-3.4GB']
+  );
+});
+
+test('uses swarm health peer counts for Comet candidates with unknown seeders', () => {
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'COMET-known-low',
+      title: 'Movie.2009.1080p.BluRay.HEVC.GERMAN\n👤 3 💾 3 GB\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'COMET-unverified',
+      title: 'Movie.2009.1080p.BluRay.HEVC.GERMAN\n💾 3 GB\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('3'),
+      name: 'COMET-verified',
+      title: 'Movie.2009.2160p.WEB-DL.HEVC.GERMAN\n💾 8 GB\n🇩🇪'
+    })
+  ];
+  const result = selectStreamCandidates(candidates, {
+    languages: ['ger'],
+    sortKeys: ['quality', 'seeders'],
+    maxResults: 10,
+    qualitySeedFloors: { 5: 8, 3: 4 },
+    getSwarmHealth: (_candidate, infoHash) =>
+      infoHash === HASH('3')
+        ? { healthy: true, activePeers: 12, connectedSeeders: 10 }
+        : null
+  });
+  assert.deepEqual(
+    result.map((item) => item.name),
+    ['COMET-verified', 'COMET-known-low', 'COMET-unverified']
   );
 });

@@ -9,6 +9,7 @@ const {
 } = require('../utils/validation');
 const {
   detectAudioLanguages,
+  normalizeVideoCodec,
   selectStreamCandidates
 } = require('../services/streamSelector');
 const { codecCacheKey } = require('../services/codecProbe');
@@ -676,9 +677,24 @@ function createAddon({
 
     const wasUnhealthy = Boolean(existing && existing.healthy === false);
     const isUnhealthy = record.healthy === false;
+    const wasHealthy = Boolean(existing && existing.healthy === true);
+    const isHealthy = record.healthy === true;
     const wasSlow = Boolean(existing && existing.slow === true);
     const isSlow = record.slow === true;
-    if (wasUnhealthy !== isUnhealthy || wasSlow !== isSlow) healthVersion += 1;
+    const peerCountsChanged =
+      isHealthy &&
+      (!existing ||
+        existing.activePeers !== record.activePeers ||
+        existing.totalPeers !== record.totalPeers ||
+        existing.connectedSeeders !== record.connectedSeeders);
+    if (
+      wasUnhealthy !== isUnhealthy ||
+      wasSlow !== isSlow ||
+      wasHealthy !== isHealthy ||
+      peerCountsChanged
+    ) {
+      healthVersion += 1;
+    }
     return record;
   }
 
@@ -1015,6 +1031,19 @@ function createAddon({
     return probedAudioLanguageInfo(codec);
   }
 
+  function lookupProbedVideoCodec(infoHash, filename, codecsMap) {
+    const codec = lookupCodecResult(infoHash, filename, codecsMap);
+    if (
+      !codec ||
+      codec.status !== 'ok' ||
+      !codec.video ||
+      typeof codec.video.codec !== 'string'
+    ) {
+      return null;
+    }
+    return normalizeVideoCodec(codec.video.codec);
+  }
+
   function currentCodecVersion() {
     return codecProbe && typeof codecProbe.getVersion === 'function'
       ? codecProbe.getVersion()
@@ -1065,6 +1094,20 @@ function createAddon({
     return configuredPresent;
   }
 
+  function probedSnapshotEntry(infoHash, filename, codecsMap) {
+    return {
+      audio: lookupProbedLanguageInfo(infoHash, filename, codecsMap),
+      video: lookupProbedVideoCodec(infoHash, filename, codecsMap)
+    };
+  }
+
+  function sameProbedSnapshotEntry(left, right) {
+    return (
+      sameProbedLanguageInfo(left?.audio || null, right?.audio || null) &&
+      (left?.video || null) === (right?.video || null)
+    );
+  }
+
   function captureProbedSnapshot(candidateList, codecsMap) {
     const snapshot = new Map();
     for (const candidate of candidateList) {
@@ -1075,7 +1118,7 @@ function createAddon({
       const filename = candidateFilename(candidate);
       snapshot.set(
         `${infoHash}:${filename}`,
-        lookupProbedLanguageInfo(infoHash, filename, codecsMap)
+        probedSnapshotEntry(infoHash, filename, codecsMap)
       );
     }
     return snapshot;
@@ -1089,9 +1132,16 @@ function createAddon({
           : '';
       const filename = candidateFilename(candidate);
       const previous = snapshot.get(`${infoHash}:${filename}`) || null;
-      const current = lookupProbedLanguageInfo(infoHash, filename, codecsMap);
-      if (sameProbedLanguageInfo(previous, current)) return false;
-      return requiresProbedReselection(candidate, codecsMap);
+      const current = probedSnapshotEntry(infoHash, filename, codecsMap);
+      if (sameProbedSnapshotEntry(previous, current)) return false;
+      const audioChanged = !sameProbedLanguageInfo(
+        previous?.audio || null,
+        current.audio
+      );
+      if (audioChanged && requiresProbedReselection(candidate, codecsMap)) {
+        return true;
+      }
+      return (previous?.video || null) !== (current.video || null);
     });
   }
 
@@ -1148,7 +1198,9 @@ function createAddon({
           : Math.max(0, requestDeadline - now());
 
       const metadataNeededForSelection = Boolean(
-        config.streamInferOriginalLanguage || config.streamTitleFilterEnabled
+        config.streamInferOriginalLanguage ||
+        config.streamTitleFilterEnabled ||
+        Number(config.streamMaxBitrateMbps) > 0
       );
       const metadataPromise =
         metadataNeededForSelection &&
@@ -1181,14 +1233,23 @@ function createAddon({
         config.streamLanguages.includes(titleInfo.originalLanguage)
           ? titleInfo.originalLanguage
           : null;
+      const runtimeMinutes =
+        type === 'movie' &&
+        titleInfo &&
+        Number.isFinite(titleInfo.runtimeMinutes) &&
+        titleInfo.runtimeMinutes > 0
+          ? titleInfo.runtimeMinutes
+          : null;
       const selectionMetadataKey = JSON.stringify([
         ignoreTitles,
         originalLanguage,
-        Boolean(config.streamInferOriginalLanguage)
+        Boolean(config.streamInferOriginalLanguage),
+        runtimeMinutes
       ]);
 
       pruneHealth(now());
       const codecVersionAtStart = currentCodecVersion();
+      let selectionHealthVersion = healthVersion;
       const baseSelectionVersion = `${healthVersion}:${codecVersionAtStart}:${selectionMetadataKey}`;
       let cachedSelection = selectedCandidatesCache.get(candidates);
       let selectedCandidates;
@@ -1204,12 +1265,22 @@ function createAddon({
             heavyRemuxMinSeeders: config.streamHeavyRemuxMinSeeders || 0,
             sizeDemotionBytes:
               Math.max(0, Number(config.streamSizeDemotionGb) || 0) * 1024 ** 3,
+            maxBitrateMbps: Math.max(
+              0,
+              Number(config.streamMaxBitrateMbps) || 0
+            ),
+            demoteVideoCodecs: config.streamDemoteVideoCodecs || [],
+            runtimeMinutes,
             isUnhealthy: (candidate, infoHash, filename) =>
               isUnhealthySwarm(infoHash, filename),
             isSlow: (candidate, infoHash, filename) =>
               isSlowSwarm(infoHash, filename),
             getProbedLanguageInfo: (candidate, infoHash, filename) =>
               lookupProbedLanguageInfo(infoHash, filename, codecsMap),
+            getProbedVideoCodec: (candidate, infoHash, filename) =>
+              lookupProbedVideoCodec(infoHash, filename, codecsMap),
+            getSwarmHealth: (candidate, infoHash, filename) =>
+              getHealthEntry(healthKey(infoHash, filename)),
             ignoreTitles,
             originalLanguage,
             inferOriginalLanguage: Boolean(config.streamInferOriginalLanguage),
@@ -1220,6 +1291,7 @@ function createAddon({
           logger
         );
       const applySelection = (codecsMap) => {
+        selectionHealthVersion = healthVersion;
         selectedCandidates = selectCandidates(codecsMap);
         cachedSelection = {
           version: `${healthVersion}:${currentCodecVersion()}:${selectionMetadataKey}`,
@@ -1397,6 +1469,7 @@ function createAddon({
                 }
               }
               if (
+                healthVersion !== selectionHealthVersion ||
                 needsProbedReselection(
                   selectedCandidates,
                   codecs,
@@ -1485,6 +1558,7 @@ function createAddon({
 
             let selectionChanged = false;
             if (
+              healthVersion !== selectionHealthVersion ||
               needsProbedReselection(selectedCandidates, codecs, probedSnapshot)
             ) {
               applySelection(codecs);
@@ -1522,6 +1596,7 @@ function createAddon({
                 }
               }
               if (
+                healthVersion !== selectionHealthVersion ||
                 needsProbedReselection(selectedCandidates, codecs, probedSnapshot)
               ) {
                 applySelection(codecs);
@@ -1562,6 +1637,7 @@ function createAddon({
             }
 
             if (
+              healthVersion !== selectionHealthVersion ||
               needsProbedReselection(selectedCandidates, codecs, probedSnapshot)
             ) {
               applySelection(codecs);

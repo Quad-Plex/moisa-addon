@@ -43,6 +43,36 @@ const BLURAY_SOURCE_REGEX = /\b(?:bluray|blu-ray|bdrip|brrip|bdremux)\b/i;
 const WEB_SOURCE_REGEX = /\b(?:web-dl|webrip|web)\b/i;
 const HDTV_SOURCE_REGEX = /\b(?:hdtv|hdtvrip|dvdrip|dvd)\b/i;
 const HDR_REGEX = /\b(?:hdr|hdr10\+?|dolby vision|dovi|dv)\b/i;
+const VIDEO_CODEC_PATTERNS = Object.freeze([
+  ['av1', /(?:^|[^a-z0-9])av1(?=[^a-z0-9]|$)/i],
+  ['vc1', /(?:^|[^a-z0-9])vc-?1(?=[^a-z0-9]|$)/i],
+  ['hevc', /(?:^|[^a-z0-9])(?:hevc|h[. ]?265|x[. ]?265)(?=[^a-z0-9]|$)/i],
+  ['h264', /(?:^|[^a-z0-9])(?:avc|h[. ]?264|x[. ]?264)(?=[^a-z0-9]|$)/i],
+  ['vp9', /(?:^|[^a-z0-9])vp9(?=[^a-z0-9]|$)/i],
+  ['mpeg2', /(?:^|[^a-z0-9])mpeg-?2(?=[^a-z0-9]|$)/i],
+  ['mpeg4', /(?:^|[^a-z0-9])(?:mpeg-?4|xvid|divx)(?=[^a-z0-9]|$)/i]
+]);
+const VIDEO_CODEC_ALIASES = Object.freeze({
+  av1: 'av1',
+  vc1: 'vc1',
+  'vc-1': 'vc1',
+  hevc: 'hevc',
+  h265: 'hevc',
+  'h.265': 'hevc',
+  x265: 'hevc',
+  h264: 'h264',
+  avc: 'h264',
+  'h.264': 'h264',
+  x264: 'h264',
+  vp9: 'vp9',
+  mpeg2: 'mpeg2',
+  mpeg2video: 'mpeg2',
+  'mpeg-2': 'mpeg2',
+  mpeg4: 'mpeg4',
+  'mpeg-4': 'mpeg4',
+  xvid: 'mpeg4',
+  divx: 'mpeg4'
+});
 const MAX_TRUSTED_AUDIO_FLAGS = 6;
 const DUAL_AUDIO_REGEX = /\bdual\b/i;
 const MAX_IGNORE_PATTERN_CACHE = 100;
@@ -556,6 +586,33 @@ function parseQualityScore(candidate) {
   return parseQualityBreakdown(candidate).qualityScore;
 }
 
+function normalizeVideoCodec(value) {
+  if (typeof value !== 'string') return null;
+  const raw = value.trim().toLowerCase();
+  if (!raw) return null;
+  return VIDEO_CODEC_ALIASES[raw] || raw;
+}
+
+function parseVideoCodec(candidate) {
+  if (!candidate || typeof candidate !== 'object') return null;
+  const behaviorHints =
+    candidate.behaviorHints && typeof candidate.behaviorHints === 'object'
+      ? candidate.behaviorHints
+      : {};
+  const haystack = [
+    candidate.name,
+    candidate.title,
+    behaviorHints.filename,
+    behaviorHints.bingeGroup
+  ]
+    .filter((value) => typeof value === 'string')
+    .join('\n');
+  for (const [codec, pattern] of VIDEO_CODEC_PATTERNS) {
+    if (pattern.test(haystack)) return codec;
+  }
+  return null;
+}
+
 function selectStreamCandidates(
   candidates,
   {
@@ -566,10 +623,15 @@ function selectStreamCandidates(
     qualitySeedFloors = {},
     heavyRemuxMinSeeders = 0,
     sizeDemotionBytes = 0,
+    maxBitrateMbps = 0,
+    demoteVideoCodecs = [],
+    runtimeMinutes = null,
     isUnhealthy = null,
     isSlow = null,
     isLanguageMismatched = null,
     getProbedLanguageInfo = null,
+    getProbedVideoCodec = null,
+    getSwarmHealth = null,
     ignoreTitles = [],
     originalLanguage = null,
     inferOriginalLanguage = false,
@@ -589,6 +651,19 @@ function selectStreamCandidates(
   let probedLanguagePromotedCount = 0;
   let originLanguageInferredCount = 0;
   let untrustedLanguageFilteredCount = 0;
+  const maxBitrate = Number(maxBitrateMbps) > 0 ? Number(maxBitrateMbps) : 0;
+  const runtime =
+    Number.isFinite(runtimeMinutes) && runtimeMinutes > 0
+      ? Number(runtimeMinutes)
+      : null;
+  const demotedCodecs = new Set(
+    (Array.isArray(demoteVideoCodecs)
+      ? demoteVideoCodecs
+      : [demoteVideoCodecs]
+    )
+      .map((codec) => normalizeVideoCodec(codec))
+      .filter(Boolean)
+  );
 
   for (let index = 0; index < candidates.length; index += 1) {
     const candidate = candidates[index];
@@ -690,8 +765,25 @@ function selectStreamCandidates(
     }
 
     const seederInfo = parseSeederInfo(candidate);
-    const seeders = seederInfo.count;
-    const seedersKnown = seederInfo.known;
+    let seeders = seederInfo.count;
+    let seedersKnown = seederInfo.known;
+    // Comet rows omit seeders. Once metadata has been resolved, use the
+    // observed connected peers/seeds as a conservative effective count so a
+    // verified Comet release can rank alongside known Torrentio swarms while
+    // untested Comet rows stay demoted.
+    if (!seedersKnown && typeof getSwarmHealth === 'function') {
+      const health = getSwarmHealth(candidate, infoHash, filename);
+      if (health && health.healthy === true) {
+        const observed = Math.max(
+          Number(health.connectedSeeders) || 0,
+          Number(health.activePeers) || 0
+        );
+        if (observed > 0) {
+          seeders = observed;
+          seedersKnown = true;
+        }
+      }
+    }
     if (seedersKnown && seeders < minSeeders) {
       seederFilteredCount += 1;
       continue;
@@ -718,23 +810,47 @@ function selectStreamCandidates(
       sourceRank >= 4 &&
       heavyRemuxMinSeeders > 0 &&
       seeders < heavyRemuxMinSeeders;
+    const probedCodec =
+      typeof getProbedVideoCodec === 'function'
+        ? normalizeVideoCodec(
+            getProbedVideoCodec(candidate, infoHash, filename)
+          )
+        : null;
+    const codec = probedCodec || parseVideoCodec(candidate);
+    const incompatibleCodec = Boolean(
+      codec && demotedCodecs.has(codec)
+    );
     const sizeBytes = parseSizeBytes(candidate);
+    const bitrateMbps =
+      sizeBytes !== null && runtime !== null
+        ? (sizeBytes * 8) / (runtime * 60 * 1000000)
+        : null;
+    const useBitrate = maxBitrate > 0 && bitrateMbps !== null;
+    const bitrateExceeded =
+      useBitrate && bitrateMbps > maxBitrate;
     const oversize =
+      !useBitrate &&
       sizeDemotionBytes > 0 &&
       sizeBytes !== null &&
       sizeBytes > sizeDemotionBytes;
+    const unknownSeeders = !seedersKnown;
 
     entries.push({
       candidate,
       languageRank,
       seeders,
       seedersKnown,
+      unknownSeeders,
       qualityScore,
       seedFloorFailed,
       slow,
       remuxBelowFloor,
       sizeBytes,
+      bitrateMbps,
+      bitrateExceeded,
       oversize,
+      codec,
+      incompatibleCodec,
       originalIndex: index
     });
   }
@@ -755,19 +871,30 @@ function selectStreamCandidates(
   }
 
   const demotionRank = (entry) => {
-    if (entry.oversize) return 4;
-    if (entry.seedFloorFailed) return 3;
-    if (entry.remuxBelowFloor) return 2;
-    if (entry.slow) return 1;
+    // Playback feasibility/reliability comes before quality or language so an
+    // incompatible codec or a swarm/bitrate that cannot stream smoothly never
+    // crowds a playable encode out of the result list.
+    if (entry.bitrateExceeded) return 8;
+    if (entry.incompatibleCodec) return 7;
+    if (entry.oversize) return 6;
+    if (entry.unknownSeeders) return 5;
+    if (entry.seedFloorFailed) return 4;
+    if (entry.remuxBelowFloor) return 3;
+    if (entry.slow) return 2;
     return 0;
   };
 
+  for (const entry of consideredEntries) {
+    entry.demotionRank = demotionRank(entry);
+  }
+
   consideredEntries.sort((a, b) => {
+    if (a.demotionRank !== b.demotionRank) {
+      return a.demotionRank - b.demotionRank;
+    }
     if (a.languageRank !== b.languageRank) {
       return a.languageRank - b.languageRank;
     }
-    const demotionDiff = demotionRank(a) - demotionRank(b);
-    if (demotionDiff !== 0) return demotionDiff;
     for (const key of sortKeys) {
       if (key === 'quality') {
         const diff = b.qualityScore - a.qualityScore;
@@ -790,6 +917,15 @@ function selectStreamCandidates(
   const oversizeDemotedCount = selected.filter(
     (entry) => entry.oversize
   ).length;
+  const bitrateDemotedCount = selected.filter(
+    (entry) => entry.bitrateExceeded
+  ).length;
+  const codecDemotedCount = selected.filter(
+    (entry) => entry.incompatibleCodec
+  ).length;
+  const unknownSeederDemotedCount = selected.filter(
+    (entry) => entry.unknownSeeders
+  ).length;
   const slowMetadataDemotedCount = selected.filter(
     (entry) => entry.slow
   ).length;
@@ -810,6 +946,9 @@ function selectStreamCandidates(
     seedFloorDemotedCount,
     remuxLowSeedDemotedCount,
     oversizeDemotedCount,
+    bitrateDemotedCount,
+    codecDemotedCount,
+    unknownSeederDemotedCount,
     slowMetadataDemotedCount
   };
   if (selected.length === 0) {
@@ -823,9 +962,11 @@ function selectStreamCandidates(
 
 module.exports = {
   detectAudioLanguages,
+  normalizeVideoCodec,
   parseQualityScore,
   parseSeederInfo,
   parseSeeders,
   parseSizeBytes,
+  parseVideoCodec,
   selectStreamCandidates
 };

@@ -340,6 +340,30 @@ function extractTitleTokensFromSource(source) {
   return title;
 }
 
+function extractAllLatinTitleTokens(source) {
+  const cleaned = String(source || '')
+    .replace(/^\s*(?:(?:\[[^\]]*\]|\([^)]*\))\s*)+/, '')
+    .replace(/\.(?:mkv|mp4|avi|mov|webm|m4v|ts|m2ts|mpg|mpeg|wmv)$/i, '');
+  const tokens = [];
+  for (const token of titleTokens(cleaned)) {
+    if (
+      RELEASE_TITLE_YEAR_REGEX.test(token) ||
+      RELEASE_TITLE_BOUNDARY_REGEX.test(token) ||
+      GENERIC_RELEASE_TITLE_TOKENS.has(token)
+    ) {
+      continue;
+    }
+    // Bilingual release titles often put the English title after a localized
+    // prefix and the resolution marker (e.g. "中文 4K Harry.Potter..."). Scan
+    // Latin tokens anywhere in the line so those rows are not dropped as
+    // untranslatable foreign titles.
+    if (/^[a-z0-9]+$/i.test(token) && !tokens.includes(token)) {
+      tokens.push(token);
+    }
+  }
+  return tokens;
+}
+
 function extractReleaseTitleTokens(candidate) {
   const filename =
     candidate &&
@@ -354,8 +378,16 @@ function extractReleaseTitleTokens(candidate) {
   const tokens = [];
   for (const source of [filename, titleLine]) {
     if (!source) continue;
-    for (const token of extractTitleTokensFromSource(source)) {
+    const prefixTokens = extractTitleTokensFromSource(source);
+    for (const token of prefixTokens) {
       if (!tokens.includes(token)) tokens.push(token);
+    }
+    // Only bilingual titles whose leading title tokens are non-Latin need the
+    // Latin fallback scan; English release titles stay parsed as before.
+    if (prefixTokens.some((token) => /[^\x00-\x7f]/.test(token))) {
+      for (const token of extractAllLatinTitleTokens(source)) {
+        if (!tokens.includes(token)) tokens.push(token);
+      }
     }
   }
   const meaningful = tokens.filter(

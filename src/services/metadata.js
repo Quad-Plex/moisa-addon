@@ -89,6 +89,50 @@ function parseYear(value) {
   return match ? Number(match[1]) : null;
 }
 
+function parseRuntimeMinutes(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    // Cinemeta uses a string like "153 min"; accept numbers as minutes when
+    // they are plausible for a single title and as seconds otherwise.
+    const minutes = value > 600 ? value / 60 : value;
+    const rounded = Math.round(minutes);
+    return rounded > 0 && rounded <= 10000 ? rounded : null;
+  }
+  if (typeof value !== 'string') return null;
+  const text = value.trim().toLowerCase();
+  if (!text) return null;
+  let minutes = 0;
+  let matched = false;
+  const hoursMatch = /(\d+(?:[.,]\d+)?)\s*h(?:ours?|rs?)?\b/.exec(text);
+  if (hoursMatch) {
+    const hours = Number(hoursMatch[1].replace(',', '.'));
+    if (Number.isFinite(hours) && hours > 0) {
+      minutes += hours * 60;
+      matched = true;
+    }
+  }
+  const minutesMatch = /(\d+(?:[.,]\d+)?)\s*m(?:in(?:utes?)?)?\b/.exec(text);
+  if (minutesMatch) {
+    const mins = Number(minutesMatch[1].replace(',', '.'));
+    if (Number.isFinite(mins) && mins > 0) {
+      minutes += mins;
+      matched = true;
+    }
+  }
+  if (!matched) {
+    const plain = /^(\d+(?:[.,]\d+)?)\b/.exec(text);
+    if (plain) {
+      const mins = Number(plain[1].replace(',', '.'));
+      if (Number.isFinite(mins) && mins > 0) {
+        minutes = mins;
+        matched = true;
+      }
+    }
+  }
+  if (!matched) return null;
+  const rounded = Math.round(minutes);
+  return rounded > 0 && rounded <= 10000 ? rounded : null;
+}
+
 function baseIdOf(id) {
   return String(id || '').split(':')[0];
 }
@@ -171,7 +215,8 @@ function createMetadataService({
       }
       const year = parseYear(meta.year) ?? parseYear(meta.releaseInfo);
       const originalLanguage = inferOriginalLanguage(meta.country);
-      const info = { name, year, titles, originalLanguage };
+      const runtimeMinutes = parseRuntimeMinutes(meta.runtime);
+      const info = { name, year, titles, originalLanguage, runtimeMinutes };
       cacheSet(
         key,
         info,
@@ -221,5 +266,6 @@ module.exports = {
   createMetadataService,
   inferOriginalLanguage,
   parseCountries,
+  parseRuntimeMinutes,
   parseYear
 };

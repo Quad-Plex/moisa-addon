@@ -1,9 +1,19 @@
 'use strict';
 
 const { normalizeConfiguredLanguage } = require('./utils/languages');
+const { normalizeVideoCodec } = require('./services/streamSelector');
 
 const LOG_LEVELS = new Set(['debug', 'info', 'warn', 'error', 'silent']);
 const SORT_KEYS = new Set(['quality', 'seeders']);
+const VIDEO_CODECS = new Set([
+  'av1',
+  'vc1',
+  'hevc',
+  'h264',
+  'vp9',
+  'mpeg2',
+  'mpeg4'
+]);
 const QUALITY_TIER_ALIASES = new Map([
   ['2160', 5],
   ['2160p', 5],
@@ -236,6 +246,32 @@ function parseStreamQualitySeedFloors(env) {
   return Object.freeze(floors);
 }
 
+function parseStreamDemoteVideoCodecs(env) {
+  if (env.STREAM_DEMOTE_VIDEO_CODECS === undefined) {
+    return Object.freeze([]);
+  }
+  const parts = String(env.STREAM_DEMOTE_VIDEO_CODECS)
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean);
+  const codecs = [];
+  for (const part of parts) {
+    const normalized = normalizeVideoCodec(part);
+    if (!normalized || !VIDEO_CODECS.has(normalized)) {
+      throw new ConfigError(
+        `STREAM_DEMOTE_VIDEO_CODECS contains unsupported codec "${part}" (supported: ${[...VIDEO_CODECS].join(', ')})`
+      );
+    }
+    if (codecs.includes(normalized)) {
+      throw new ConfigError(
+        `STREAM_DEMOTE_VIDEO_CODECS contains duplicate ${normalized}`
+      );
+    }
+    codecs.push(normalized);
+  }
+  return Object.freeze(codecs);
+}
+
 function parseStreamMaxResults(env) {
   const hasValue = (name) =>
     env[name] !== undefined && String(env[name]).trim() !== '';
@@ -385,6 +421,11 @@ function loadConfig(env = process.env) {
       min: 0,
       max: 100000
     }),
+    streamMaxBitrateMbps: parseInteger(env, 'STREAM_MAX_BITRATE_MBPS', 0, {
+      min: 0,
+      max: 1000
+    }),
+    streamDemoteVideoCodecs: parseStreamDemoteVideoCodecs(env),
     streamSourceGraceMs: parseInteger(env, 'STREAM_SOURCE_GRACE_MS', 2000, {
       min: 100,
       max: 30000

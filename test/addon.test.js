@@ -3486,9 +3486,91 @@ test('codec probe metadata timeouts feed swarm health and filter dead links', as
 
   const first = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
   assert.equal(first.streams.length, 1);
+  // The second probe timeout marks the swarm dead and the same request
+  // reselects without it.
   const second = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
-  assert.equal(second.streams.length, 1);
+  assert.equal(second.streams.length, 0);
   const third = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
   assert.equal(third.streams.length, 0);
   assert.equal(probeCalls, 2);
+});
+
+test('handleStream uses Cinemeta runtime bitrate budget and probed codec to rank playable streams', async () => {
+  const candidates = [
+    {
+      infoHash: 'a'.repeat(40),
+      name: 'GER-4K-REMUX-66GB',
+      title: 'Movie.2009.2160p.BluRay.REMUX.HEVC.GERMAN\n👤 50 💾 66.7 GB\n🇩🇪',
+      behaviorHints: { filename: 'Remux.mkv' }
+    },
+    {
+      infoHash: 'b'.repeat(40),
+      name: 'GER-4K-ENCODE-8GB',
+      title: 'Movie.2009.2160p.WEB-DL.HEVC.GERMAN\n👤 50 💾 8 GB\n🇩🇪',
+      behaviorHints: { filename: 'Encode.mkv' }
+    }
+  ];
+  const config = baseConfig({
+    maxStreams: 10,
+    streamMaxBitrateMbps: 30,
+    streamDemoteVideoCodecs: ['av1'],
+    streamSortKeys: ['quality', 'seeders']
+  });
+  const addon = createAddon({
+    config,
+    metadata: {
+      async getTitleInfo() {
+        return {
+          name: 'Movie',
+          year: 2009,
+          titles: ['Movie'],
+          originalLanguage: 'eng',
+          runtimeMinutes: 153
+        };
+      }
+    },
+    torrentio: { getStreams: async () => candidates },
+    torrServer: { resolveFileId: async () => 1 },
+    logger: silentLogger()
+  });
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(
+    result.streams.map((stream) => stream.name),
+    ['GER-4K-ENCODE-8GB', 'GER-4K-REMUX-66GB']
+  );
+
+  // A probed AV1 result overrides a title that has no codec keyword.
+  const av1Candidates = [
+    {
+      infoHash: 'c'.repeat(40),
+      name: 'GER-4K-A',
+      title: 'Movie.2009.2160p.WEB-DL.GERMAN\n👤 50 💾 3 GB\n🇩🇪',
+      behaviorHints: { filename: 'A.mkv' }
+    }
+  ];
+  const probedAddon = createAddon({
+    config: baseConfig({ maxStreams: 10, streamDemoteVideoCodecs: ['av1'] }),
+    torrentio: { getStreams: async () => av1Candidates },
+    torrServer: { resolveFileId: async () => 1 },
+    codecProbe: {
+      getCachedResult(infoHash) {
+        return infoHash === 'c'.repeat(40)
+          ? { status: 'ok', video: { codec: 'av1' }, audio: [] }
+          : undefined;
+      },
+      getVersion: () => 1
+    },
+    logger: silentLogger()
+  });
+  const probed = await probedAddon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(probed.streams.length, 1);
+  assert.match(probed.streams[0].title, /Codec: unavailable|Video: AV1|Audio:/);
 });

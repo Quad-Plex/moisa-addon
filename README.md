@@ -49,17 +49,25 @@ This is the `Quad-Plex/moisa-addon` fork of
   and deduplicated by infoHash + normalized filename before selection. Movie
   rows are cross-checked against cached Cinemeta year/title metadata (Comet
   year validation plus title/original/alias matching for both sources) to drop
-  cross-mapped wrong films. Optional `STREAM_SIZE_DEMOTION_GB` moves oversized
-  releases below smaller encodes in the same language group without dropping
-  them.
-- **Configurable stream selection:** language filtering/preference (default
-  German before English), original-language inference for untagged releases
-  (`STREAM_INFER_ORIGINAL_LANGUAGE`), strict preferred-language fallback
-  (`STREAM_LANGUAGE_FALLBACK_ONLY`), quality and seeder parsing, deterministic
-  sorting, minimum-seeder filtering, optional per-resolution seeder floors
-  (`STREAM_QUALITY_SEED_FLOORS`) and a heavy 4K-remux seeder threshold
-  (`STREAM_HEAVY_REMUX_MIN_SEEDERS`) that demote low-seed heavy streams below
-  healthy alternatives, and a capped result list (default 10).
+  cross-mapped wrong films. Bilingual/localized titles keep Latin title tokens
+  after a non-Latin prefix so e.g. Chinese+CJK titles with an embedded English
+  release name are not falsely filtered. Optional
+  `STREAM_SIZE_DEMOTION_GB` moves oversized releases below smaller encodes
+  without dropping them.
+- **Configurable stream selection:** playback feasibility is ranked before
+  quality or language: incompatible video codecs
+  (`STREAM_DEMOTE_VIDEO_CODECS`), estimated bitrate above
+  `STREAM_MAX_BITRATE_MBPS` (from size and Cinemeta runtime for movies) or
+  oversized files, unverified unknown-seed Comet rows, below-floor seed tiers
+  (`STREAM_QUALITY_SEED_FLOORS`), heavy 4K-remux seeder floors
+  (`STREAM_HEAVY_REMUX_MIN_SEEDERS`) and slow metadata swarms are demoted
+  (never dropped) below healthy playable streams. Within the same feasibility
+  tier, German/English language preference comes first, then
+  `STREAM_SORT_KEYS` (default `quality,seeders`; `seeders,quality` prioritizes
+  reliable swarms). Also supports original-language inference for untagged
+  releases (`STREAM_INFER_ORIGINAL_LANGUAGE`), strict preferred-language
+  fallback (`STREAM_LANGUAGE_FALLBACK_ONLY`), minimum-seeder filtering and a
+  capped result list (default 10).
 - **Probed codec labels:** every listed stream is probed with ffprobe through
   TorrServer's loopback responsive stream endpoint (`?probe`) and the result is
   appended to the existing `Audio:` line (video codec, bit depth, resolution;
@@ -220,10 +228,12 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_MIN_SEEDERS` | `0` | Minimum parsed seeder count required to include a stream (`0-1000000000`). Explicit `👤 0` rows are filtered when >0; rows with no seeder count (Comet) are unknown and pass, then are checked by prefetch health. |
 | `STREAM_QUALITY_SEED_FLOORS` | empty (disabled) | Optional comma-separated `<resolution>:<minimumSeeders>` floors, e.g. `2160:5,1440:3,1080:2,720:1` (aliases: `2160`/`2160p`/`4k`/`uhd`, `1440`/`1440p`, `1080`/`1080p`, `720`/`720p`, `sd`/`480`/`480p`, `unknown`/`other`). Candidates below their tier's floor are demoted below healthy streams in the same language group, not dropped. |
 | `STREAM_HEAVY_REMUX_MIN_SEEDERS` | `0` (disabled) | Optional seeder floor for 2160p REMUX/BDRemux sources, which are borderline on slower links. Below this count they are demoted below healthy lighter-source candidates in the same language group, not dropped (`0-1000000000`). |
-| `STREAM_SIZE_DEMOTION_GB` | `0` (disabled) | Optional size threshold in GB. Parsed-size streams above it (Torrentio/Comet `💾 … GB` or `behaviorHints.videoSize`) are demoted below smaller candidates in the same language group, not dropped (`0-100000`). |
+| `STREAM_SIZE_DEMOTION_GB` | `0` (disabled) | Optional size threshold in GB. Parsed-size streams above it (Torrentio/Comet `💾 … GB` or `behaviorHints.videoSize`) are demoted below smaller candidates, not dropped (`0-100000`). Used when `STREAM_MAX_BITRATE_MBPS` cannot estimate a movie bitrate (no Cinemeta runtime) and for series. |
+| `STREAM_MAX_BITRATE_MBPS` | `0` (disabled) | Optional estimated-bitrate budget in Mbps for movies (`0-1000`). Computed from parsed file size and Cinemeta runtime; streams above it are demoted (never dropped) below playable candidates, e.g. `30` demotes 60 Mbps 4K remuxes on a ~60 Mbps link. |
+| `STREAM_DEMOTE_VIDEO_CODECS` | empty (disabled) | Comma-separated video codecs to demote below compatible encodes (`av1`, `vc1`, `hevc`, `h264`, `vp9`, `mpeg2`, `mpeg4`; aliases like `vc-1`, `x265`, `x264` accepted). Title/filename heuristics are used before probing; probed codec results override them and trigger reselection. |
 | `STREAM_SOURCE_GRACE_MS` | `2000` | Maximum wait for optional Comet/Cinemeta after primary Torrentio settles when `STREAM_RESULT_WAIT_MS=0` (`100-30000`). Slow optional results continue in the background and cache for the next request; failed sources skip for a 30 s cooldown. With a result wait budget the caller's absolute deadline caps primary, optional and metadata waits; a hanging optional source may consume the remaining budget, leaving less time for probing. |
 | `STREAM_RESULT_WAIT_MS` | `10000` | Total `/stream` wait budget from request start (`0-30000`; `0` disables and uses legacy `CODEC_PROBE_WAIT_MS` top-only wait + background rest). When non-zero, primary/optional source and metadata waits are capped at the deadline, all selected streams are probed within the remaining budget (top foreground, rest background queue), probed promotions/foreign filtering trigger reselection and backfilled candidates are probed within the same budget; returns early when probes settle. |
-| `STREAM_SORT_KEYS` | `quality,seeders` | Ordered sort keys within each language preference group; supported keys are `quality` and `seeders` (e.g. `seeders,quality` to prioritize healthy torrents first) |
+| `STREAM_SORT_KEYS` | `quality,seeders` | Ordered sort keys within each feasibility tier and language preference; supported keys are `quality` and `seeders` (e.g. `seeders,quality` to prioritize reliable swarms first) |
 | `STREAM_MAX_RESULTS` | `10` | Maximum streams returned per request (`1-100`); legacy `MAX_STREAMS` is accepted as an alias when `STREAM_MAX_RESULTS` is empty/unset (the bundled Compose file forwards both) |
 | `STREAM_PREFETCH_COUNT` | `1` | Number of top selected streams whose torrent metadata is warmed in TorrServer after `/stream` returns (`0-10`; `0` disables; never runs for `HEAD`) |
 | `STREAM_PREFETCH_BYTES` | `0` | After metadata resolves for the top prefetched stream, fetch up to this many initial bytes from TorrServer into its cache in the background (`0` disables, max `16777216`; warmup is capped at 5 s after metadata resolves; byte warmup applies only to the top selected stream) |
@@ -276,41 +286,36 @@ Stream selection is deterministic and language-first. By default:
    Unknown languages (when `STREAM_ALLOW_UNKNOWN_LANGUAGES=true`) follow the
    same fallback-only rule. Confirmed dead streams are removed before this
    choice, so dead German entries never block English fallback.
-3. Within a language group, `STREAM_SORT_KEYS` controls sorting. `quality`
-   ranks resolution (4K/2160p > 1440p > 1080p > 720p > SD), then source
-   (REMUX > BluRay > WEB > HDTV/DVD) and HDR/Dolby Vision; `seeders` uses the
-   `👤 N` count from source metadata. An **absent** count (e.g. Comet rows
-   that omit it) is unknown: it passes `STREAM_MIN_SEEDERS` and skips seeder
-   floors, while sorting as `0` when `seeders` is a sort key. An explicit
-   `👤` marker with an unparseable value is treated as known `0` and filtered
-   when `STREAM_MIN_SEEDERS=1`; explicit zero/low known counts are filtered or
-   floor-demoted. Default is `quality,seeders`; set `seeders,quality` to
-   prioritize healthy torrents.
-4. Confirmed dead swarms (two consecutive no-peer metadata timeouts in the
+3. Candidates are ranked by **playback feasibility tier first**, then language
+   preference, then `STREAM_SORT_KEYS`. The demotion tiers (higher number =
+   ranked later, never dropped) are: bitrate above `STREAM_MAX_BITRATE_MBPS`
+   (8), incompatible codec in `STREAM_DEMOTE_VIDEO_CODECS` (7), size above
+   `STREAM_SIZE_DEMOTION_GB` when no bitrate estimate applies (6), unverified
+   unknown-seed Comet candidate (5), below its `STREAM_QUALITY_SEED_FLOORS`
+   tier floor (4), low-seed 2160p REMUX/BDRemux below
+   `STREAM_HEAVY_REMUX_MIN_SEEDERS` (3), slow-metadata swarm (2), otherwise
+   healthy (0). Comet rows omit seeders; once health knows metadata resolved,
+   their observed `active_peers`/`connected_seeders` count is used as an
+   effective seeder count, so a verified Comet release can enter tier 0 while
+   untested ones stay demoted. This means a German remux or AV1 release never
+   outranks a playable English 1080p/4K encode; German remains preferred
+   within the same feasibility tier.
+4. Within a feasibility tier, `STREAM_SORT_KEYS` controls ordering after the
+   language rank. `quality` ranks resolution (4K/2160p > 1440p > 1080p > 720p
+   > SD), then source (REMUX > BluRay > WEB > HDTV/DVD) and HDR/Dolby Vision;
+   `seeders` uses the `👤 N` count from source metadata (or observed Comet
+   peers after health verification). Unknown Comet counts pass
+   `STREAM_MIN_SEEDERS` and skip seeder floors, while sorting as `0`.
+   Default is `quality,seeders`; `seeders,quality` prioritizes reliable
+   swarms first.
+5. Confirmed dead swarms (two consecutive no-peer metadata timeouts in the
    recent health check) are excluded from results entirely, and the next
    eligible candidate backfills the slot. Swarms with repeated metadata
    timeouts despite connected peers are marked slow and demoted below streams
-   with confirmed metadata. Within each language group, remaining candidates
-   are ordered by health/source tier: healthy streams first, then slow-metadata
-   swarms, low-seed 2160p REMUX/BDRemux sources below
-   `STREAM_HEAVY_REMUX_MIN_SEEDERS`, then streams below their configured
-   `STREAM_QUALITY_SEED_FLOORS` tier floor, then streams above
-   `STREAM_SIZE_DEMOTION_GB` last. These rules only demote;
-   they never remove a candidate, so a low-seed or oversize release can still
-   appear lower down as a fallback. Example: `STREAM_QUALITY_SEED_FLOORS=2160:5,1440:3,1080:2,720:1`
-   lets a healthy 1080p 50-seed stream outrank a 3-seed 2160p stream in the
-   same language group; `STREAM_HEAVY_REMUX_MIN_SEEDERS=15` lets healthy
-   2160p WEB/BDRip or 1080p streams outrank a 2160p REMUX with fewer than 15
-   seeds. Language preference still comes first, so live German streams remain
-   ahead of English ones.
-5. Streams below `STREAM_MIN_SEEDERS` are dropped, then the list is capped to
-   `STREAM_MAX_RESULTS` (default `10`). The cap is global after GER-first
-   grouping, so if at least 10 German candidates qualify, no English candidates
-   appear in the result list. The default seeder floor is `0`; a dead 2160p
-   remux can therefore outrank a healthy 1080p stream — set
-   `STREAM_MIN_SEEDERS=1` (or higher), configure
-   `STREAM_QUALITY_SEED_FLOORS`, and/or use `STREAM_SORT_KEYS=seeders,quality`
-   if you prefer playable results over strict quality-first ordering.
+   with confirmed metadata. Streams below `STREAM_MIN_SEEDERS` are dropped,
+   then the list is capped to `STREAM_MAX_RESULTS` (default `10`) across all
+   language ranks so English/other candidates fill leftover slots instead of
+   forcing low-quality preferred-language dumps.
 
 Language markers come from Torrentio/Comet flags and release-title/filename tokens.
 Subtitle clauses (`Sub (...)`, `Subs: ...`, `German.Subs`, `ENG SUB`,
@@ -500,6 +505,7 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `STREAM_LANGUAGE_FALLBACK_ONLY`,
 `STREAM_MIN_SEEDERS`, `STREAM_QUALITY_SEED_FLOORS`,
 `STREAM_HEAVY_REMUX_MIN_SEEDERS`, `STREAM_SIZE_DEMOTION_GB`,
+`STREAM_MAX_BITRATE_MBPS`, `STREAM_DEMOTE_VIDEO_CODECS`,
 `STREAM_SOURCE_GRACE_MS`, `STREAM_RESULT_WAIT_MS`,
 `STREAM_SORT_KEYS`, `STREAM_MAX_RESULTS` (plus legacy `MAX_STREAMS` when
 `STREAM_MAX_RESULTS` is empty), `STREAM_PREFETCH_COUNT`, `STREAM_PREFETCH_BYTES`,

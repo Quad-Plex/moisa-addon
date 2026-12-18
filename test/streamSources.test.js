@@ -1064,3 +1064,22 @@ test('createStreamSources caps hanging Cinemeta metadata at the caller deadline'
   assert.ok(elapsed >= 45, `expected metadata deadline wait, got ${elapsed}ms`);
   assert.ok(elapsed < 300, `metadata deadline blocked too long: ${elapsed}ms`);
 });
+
+test('extracts Latin fallback tokens from bilingual localized release titles', () => {
+  const bilingual = candidate({
+    infoHash: HASH('e'),
+    title:
+      '📄 [47BT]哈利·波特与混血王子 4K Harry.Potter.and.the.Half-Blood.Prince.2009.2160p.BluRay.H265.10bit.AAC',
+    behaviorHints: {}
+  });
+  const tokens = extractReleaseTitleTokens(bilingual);
+  assert.ok(tokens.includes('harry'));
+  assert.ok(tokens.includes('potter'));
+  assert.equal(
+    filterCandidatesByTitle(
+      [bilingual],
+      ['Harry Potter and the Half-Blood Prince']
+    ).titleFilteredCount,
+    0
+  );
+});

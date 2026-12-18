@@ -47,6 +47,8 @@ test('loadConfig returns validated defaults', () => {
     streamQualitySeedFloors: {},
     streamHeavyRemuxMinSeeders: 0,
     streamSizeDemotionGb: 0,
+    streamMaxBitrateMbps: 0,
+    streamDemoteVideoCodecs: [],
     streamSourceGraceMs: 2000,
     streamResultWaitMs: 10000,
     streamSortKeys: ['quality', 'seeders'],
@@ -102,6 +104,8 @@ test('loadConfig parses and normalizes environment overrides', () => {
     STREAM_QUALITY_SEED_FLOORS: '2160:5, 1440:3, 1080:2, 720:1, sd:1, unknown:0',
     STREAM_HEAVY_REMUX_MIN_SEEDERS: '15',
     STREAM_SIZE_DEMOTION_GB: '20',
+    STREAM_MAX_BITRATE_MBPS: '30',
+    STREAM_DEMOTE_VIDEO_CODECS: 'AV1, vc-1',
     STREAM_SOURCE_GRACE_MS: '1500',
     STREAM_RESULT_WAIT_MS: '12000',
     STREAM_SORT_KEYS: ' seeders , quality ',
@@ -155,6 +159,8 @@ test('loadConfig parses and normalizes environment overrides', () => {
   });
   assert.equal(config.streamHeavyRemuxMinSeeders, 15);
   assert.equal(config.streamSizeDemotionGb, 20);
+  assert.equal(config.streamMaxBitrateMbps, 30);
+  assert.deepEqual(config.streamDemoteVideoCodecs, ['av1', 'vc1']);
   assert.equal(config.streamSourceGraceMs, 1500);
   assert.equal(config.streamResultWaitMs, 12000);
   assert.deepEqual(config.streamSortKeys, ['seeders', 'quality']);
@@ -262,6 +268,10 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ CODEC_PROBE_WAIT_MS: '30001' }, /CODEC_PROBE_WAIT_MS must be between/],
     [{ CODEC_PROBE_TIMEOUT_MS: '99' }, /CODEC_PROBE_TIMEOUT_MS must be between/],
     [{ CODEC_PROBE_METADATA_TIMEOUT_MS: '30001' }, /CODEC_PROBE_METADATA_TIMEOUT_MS must be between/],
+    [{ STREAM_MAX_BITRATE_MBPS: '-1' }, /STREAM_MAX_BITRATE_MBPS must be an integer/],
+    [{ STREAM_MAX_BITRATE_MBPS: '1001' }, /STREAM_MAX_BITRATE_MBPS must be between/],
+    [{ STREAM_DEMOTE_VIDEO_CODECS: 'wmv3' }, /STREAM_DEMOTE_VIDEO_CODECS contains unsupported codec/],
+    [{ STREAM_DEMOTE_VIDEO_CODECS: 'av1,av1' }, /STREAM_DEMOTE_VIDEO_CODECS contains duplicate/],
     [{ TORRSERVER_PLAY_METADATA_WAIT_MS: '-1' }, /TORRSERVER_PLAY_METADATA_WAIT_MS must be an integer/],
     [{ TORRSERVER_PLAY_METADATA_WAIT_MS: '120001' }, /TORRSERVER_PLAY_METADATA_WAIT_MS must be between/],
     [{ CODEC_PROBE_CONCURRENCY: '17' }, /CODEC_PROBE_CONCURRENCY must be between/],
