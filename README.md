@@ -205,7 +205,7 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `TORRSERVER_PLAY_METADATA_WAIT_MS` | `22000` | When `/play` finds metadata still pending and peers connected, wait up to this long longer (on top of the initial lookup timeout, default 8 s) before returning a retryable `503` instead of guessing a file index (`0-120000`); `0` returns `503` after the initial lookup timeout |
 | `FFPROBE_PATH` | `/usr/bin/ffprobe` | ffprobe executable used when codec probing is enabled |
 | `CODEC_PROBE_ENABLED` | `false` | Probe actual video/audio codecs for every listed stream and append them to the `Audio:` line (the Autodarts unit sets `true`) |
-| `CODEC_PROBE_WAIT_MS` | `3000` | Maximum time `/stream` waits for foreground codec results (`0-30000`); unfinished probes keep running in the background and fill the cache for the next listing |
+| `CODEC_PROBE_WAIT_MS` | `3000` | Legacy top-stream foreground probe wait (`0-30000`), used only when `STREAM_RESULT_WAIT_MS=0`; unfinished probes keep running in the background and fill the cache for the next listing |
 | `CODEC_PROBE_TIMEOUT_MS` | `30000` | Per-stream ffprobe timeout (`100-30000`); cold remux headers can take 10-25 s from slow swarms |
 | `CODEC_PROBE_METADATA_TIMEOUT_MS` | `15000` | Per-stream TorrServer metadata timeout before a codec probe is cached as `pending`/`metadata_pending` for 5 s and retried (`100-30000`) |
 | `CODEC_PROBE_CONCURRENCY` | `4` | Maximum concurrent codec probes/ffprobe processes (`1-16`) |
@@ -218,7 +218,8 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_QUALITY_SEED_FLOORS` | empty (disabled) | Optional comma-separated `<resolution>:<minimumSeeders>` floors, e.g. `2160:5,1440:3,1080:2,720:1` (aliases: `2160`/`2160p`/`4k`/`uhd`, `1440`/`1440p`, `1080`/`1080p`, `720`/`720p`, `sd`/`480`/`480p`, `unknown`/`other`). Candidates below their tier's floor are demoted below healthy streams in the same language group, not dropped. |
 | `STREAM_HEAVY_REMUX_MIN_SEEDERS` | `0` (disabled) | Optional seeder floor for 2160p REMUX/BDRemux sources, which are borderline on slower links. Below this count they are demoted below healthy lighter-source candidates in the same language group, not dropped (`0-1000000000`). |
 | `STREAM_SIZE_DEMOTION_GB` | `0` (disabled) | Optional size threshold in GB. Parsed-size streams above it (Torrentio/Comet `💾 … GB` or `behaviorHints.videoSize`) are demoted below smaller candidates in the same language group, not dropped (`0-100000`). |
-| `STREAM_SOURCE_GRACE_MS` | `2000` | Maximum wait for optional Comet/Cinemeta after primary Torrentio settles (`100-30000`). Slow optional results continue in the background and cache for the next request; failed sources skip for a 30 s cooldown. |
+| `STREAM_SOURCE_GRACE_MS` | `2000` | Maximum wait for optional Comet/Cinemeta after primary Torrentio settles when `STREAM_RESULT_WAIT_MS=0` (`100-30000`). Slow optional results continue in the background and cache for the next request; failed sources skip for a 30 s cooldown. With a result wait budget the caller's absolute deadline caps primary, optional and metadata waits; a hanging optional source may consume the remaining budget, leaving less time for probing. |
+| `STREAM_RESULT_WAIT_MS` | `10000` | Total `/stream` wait budget from request start (`0-30000`; `0` disables and uses legacy `CODEC_PROBE_WAIT_MS` top-only wait + background rest). When non-zero, primary/optional source and metadata waits are capped at the deadline, all selected streams are probed within the remaining budget (top foreground, rest background queue), probed promotions/foreign filtering trigger reselection and backfilled candidates are probed within the same budget; returns early when probes settle. |
 | `STREAM_SORT_KEYS` | `quality,seeders` | Ordered sort keys within each language preference group; supported keys are `quality` and `seeders` (e.g. `seeders,quality` to prioritize healthy torrents first) |
 | `STREAM_MAX_RESULTS` | `10` | Maximum streams returned per request (`1-100`); legacy `MAX_STREAMS` is accepted as an alias when `STREAM_MAX_RESULTS` is empty/unset (the bundled Compose file forwards both) |
 | `STREAM_PREFETCH_COUNT` | `1` | Number of top selected streams whose torrent metadata is warmed in TorrServer after `/stream` returns (`0-10`; `0` disables; never runs for `HEAD`) |
@@ -348,14 +349,19 @@ Multi Audio `MULTi` rows.
   playback, and probe readers stay at read-ahead 0 so the 64 MB playback
   read-ahead never applies to them. Probes run on a bounded queue
   (`CODEC_PROBE_CONCURRENCY`, max 128 queued per priority) with one worker slot
-  reserved from background probes for foreground/top-stream work. The top
-  stream gets the foreground wait (`CODEC_PROBE_WAIT_MS`, returned as soon as
-  its probe settles) only when TorrServer metadata is already cached from a
-  previous prefetch; cold metadata is probed in the background so `/stream` is
-  not held for it. The remaining streams are queued immediately in the
-  background with no extra foreground wait and render `Codec: probing` until
-  cached for the next listing (queue-full entries also render probing, not
-  unavailable). The top prefetch starts before the background codec probes. ffprobe requests
+  reserved from background probes for foreground/top-stream work. With the
+  default `STREAM_RESULT_WAIT_MS=10000`, the request deadline is shared across
+  source/metadata waits, probing and reselection: all selected streams are
+  probed within the remaining budget (the top candidate runs foreground and
+  the rest use the background queue), completed probes promote/filter and
+  backfill new candidates in up to 20 waves while time remains, and the
+  response returns early when probes settle. Prefetch starts after probing
+  settles so a stream filtered by its probe is not warmed. With
+  `STREAM_RESULT_WAIT_MS=0` the legacy behavior applies: the top stream gets
+  the `CODEC_PROBE_WAIT_MS` foreground wait only when TorrServer metadata is
+  already cached; cold metadata and all remaining streams are queued in the
+  background and render `Codec: probing` until cached for the next listing
+  (queue-full entries also render probing, not unavailable). ffprobe requests
   audio `language` tags alongside codecs: parsed audio rows are deduplicated by
   codec/layout/language and capped at 16 unique entries. Successful codecs and
   actual track languages are cached per `infoHash:filename` for 7 days (max
@@ -482,7 +488,8 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `STREAM_LANGUAGE_FALLBACK_ONLY`,
 `STREAM_MIN_SEEDERS`, `STREAM_QUALITY_SEED_FLOORS`,
 `STREAM_HEAVY_REMUX_MIN_SEEDERS`, `STREAM_SIZE_DEMOTION_GB`,
-`STREAM_SOURCE_GRACE_MS`, `STREAM_SORT_KEYS`, `STREAM_MAX_RESULTS` (plus legacy `MAX_STREAMS` when
+`STREAM_SOURCE_GRACE_MS`, `STREAM_RESULT_WAIT_MS`,
+`STREAM_SORT_KEYS`, `STREAM_MAX_RESULTS` (plus legacy `MAX_STREAMS` when
 `STREAM_MAX_RESULTS` is empty), `STREAM_PREFETCH_COUNT`, `STREAM_PREFETCH_BYTES`,
 `STREAM_PREFETCH_METADATA_TIMEOUT_MS`, `STREAM_TITLE_FILTER_ENABLED`,
 `COMET_ENABLED`, `COMET_BASE`, `COMET_PATH_PREFIX`, `COMET_TIMEOUT_MS`,

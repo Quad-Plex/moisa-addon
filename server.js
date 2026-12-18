@@ -41,6 +41,9 @@ function startServer({ env = process.env } = {}) {
   server.timeout = Math.max(
     30_000,
     config.torrentioTimeoutMs + 15_000,
+    config.cometTimeoutMs + 15_000,
+    config.cinemetaTimeoutMs + 15_000,
+    config.streamResultWaitMs + 15_000,
     playBudgetMs + 15_000
   );
 

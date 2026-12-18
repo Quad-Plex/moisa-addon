@@ -48,6 +48,7 @@ test('loadConfig returns validated defaults', () => {
     streamHeavyRemuxMinSeeders: 0,
     streamSizeDemotionGb: 0,
     streamSourceGraceMs: 2000,
+    streamResultWaitMs: 10000,
     streamSortKeys: ['quality', 'seeders'],
     streamPrefetchCount: 1,
     streamPrefetchBytes: 0,
@@ -102,6 +103,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
     STREAM_HEAVY_REMUX_MIN_SEEDERS: '15',
     STREAM_SIZE_DEMOTION_GB: '20',
     STREAM_SOURCE_GRACE_MS: '1500',
+    STREAM_RESULT_WAIT_MS: '12000',
     STREAM_SORT_KEYS: ' seeders , quality ',
     STREAM_PREFETCH_COUNT: '3',
     STREAM_PREFETCH_BYTES: '262144',
@@ -154,6 +156,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.equal(config.streamHeavyRemuxMinSeeders, 15);
   assert.equal(config.streamSizeDemotionGb, 20);
   assert.equal(config.streamSourceGraceMs, 1500);
+  assert.equal(config.streamResultWaitMs, 12000);
   assert.deepEqual(config.streamSortKeys, ['seeders', 'quality']);
   assert.equal(config.torrServerPollIntervalMs, 250);
   assert.equal(config.torrServerPlayMetadataWaitMs, 15000);
@@ -252,6 +255,9 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ STREAM_SOURCE_GRACE_MS: '10' }, /STREAM_SOURCE_GRACE_MS must be between/],
     [{ STREAM_SOURCE_GRACE_MS: '30001' }, /STREAM_SOURCE_GRACE_MS must be between/],
     [{ STREAM_SOURCE_GRACE_MS: 'abc' }, /STREAM_SOURCE_GRACE_MS must be an integer/],
+    [{ STREAM_RESULT_WAIT_MS: '-1' }, /STREAM_RESULT_WAIT_MS must be an integer/],
+    [{ STREAM_RESULT_WAIT_MS: '30001' }, /STREAM_RESULT_WAIT_MS must be between/],
+    [{ STREAM_RESULT_WAIT_MS: 'abc' }, /STREAM_RESULT_WAIT_MS must be an integer/],
     [{ CODEC_PROBE_WAIT_MS: '-1' }, /CODEC_PROBE_WAIT_MS must be an integer/],
     [{ CODEC_PROBE_WAIT_MS: '30001' }, /CODEC_PROBE_WAIT_MS must be between/],
     [{ CODEC_PROBE_TIMEOUT_MS: '99' }, /CODEC_PROBE_TIMEOUT_MS must be between/],

@@ -950,3 +950,117 @@ test('title filter warns when it removes every candidate', async () => {
     )
   );
 });
+
+test('createStreamSources honors a caller deadline to include late optional results', async () => {
+  const torrentioStreams = [
+    candidate({ infoHash: HASH('f'), name: 'Torrentio-fast' })
+  ];
+  let releaseComet;
+  const cometResult = new Promise((resolve) => {
+    releaseComet = resolve;
+  });
+  const service = createStreamSources({
+    sources: [
+      { name: 'torrentio', service: { getStreams: async () => torrentioStreams } },
+      { name: 'comet', optional: true, service: { getStreams: () => cometResult } }
+    ],
+    metadata: null,
+    sourceGraceMs: 20,
+    logger: silentLogger()
+  });
+  const started = Date.now();
+  const deadline = started + 140;
+  setTimeout(() => {
+    releaseComet([
+      candidate({ infoHash: HASH('e'), name: 'Comet-late' })
+    ]);
+  }, 70);
+  const streams = await service.getStreams({
+    type: 'movie',
+    id: 'tt1',
+    deadline
+  });
+  const elapsed = Date.now() - started;
+  assert.deepEqual(
+    streams.map((item) => item.name).sort(),
+    ['Comet-late', 'Torrentio-fast']
+  );
+  assert.ok(elapsed >= 60, `expected to wait for late Comet, got ${elapsed}ms`);
+  assert.ok(elapsed < 500, `deadline wait blocked too long: ${elapsed}ms`);
+});
+
+test('createStreamSources caps hanging optional sources at the caller deadline', async () => {
+  const torrentioStreams = [
+    candidate({ infoHash: HASH('f'), name: 'Torrentio-fast' })
+  ];
+  const never = new Promise(() => {});
+  const service = createStreamSources({
+    sources: [
+      { name: 'torrentio', service: { getStreams: async () => torrentioStreams } },
+      { name: 'comet', optional: true, service: { getStreams: () => never } }
+    ],
+    metadata: null,
+    sourceGraceMs: 5000,
+    logger: silentLogger()
+  });
+  const started = Date.now();
+  const streams = await service.getStreams({
+    type: 'movie',
+    id: 'tt1',
+    deadline: started + 60
+  });
+  const elapsed = Date.now() - started;
+  assert.deepEqual(streams.map((item) => item.name), ['Torrentio-fast']);
+  assert.ok(elapsed >= 45, `expected deadline wait, got ${elapsed}ms`);
+  assert.ok(elapsed < 300, `deadline wait blocked too long: ${elapsed}ms`);
+});
+
+test('createStreamSources caps hanging primary and fallback sources at the caller deadline', async () => {
+  const never = new Promise(() => {});
+  const service = createStreamSources({
+    sources: [
+      { name: 'torrentio', service: { getStreams: () => never } },
+      { name: 'comet', optional: true, service: { getStreams: () => never } }
+    ],
+    metadata: null,
+    sourceGraceMs: 5000,
+    logger: silentLogger()
+  });
+  const started = Date.now();
+  await assert.rejects(
+    () =>
+      service.getStreams({
+        type: 'movie',
+        id: 'tt1',
+        deadline: started + 60
+      }),
+    /All stream sources failed/
+  );
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 45, `expected deadline wait, got ${elapsed}ms`);
+  assert.ok(elapsed < 300, `deadline wait blocked too long: ${elapsed}ms`);
+});
+
+test('createStreamSources caps hanging Cinemeta metadata at the caller deadline', async () => {
+  const torrentioStreams = [
+    candidate({ infoHash: HASH('f'), name: 'Torrentio-fast' })
+  ];
+  const never = new Promise(() => {});
+  const service = createStreamSources({
+    sources: [
+      { name: 'torrentio', service: { getStreams: async () => torrentioStreams } }
+    ],
+    metadata: { getTitleInfo: () => never },
+    logger: silentLogger()
+  });
+  const started = Date.now();
+  const streams = await service.getStreams({
+    type: 'movie',
+    id: 'tt1',
+    deadline: started + 60
+  });
+  const elapsed = Date.now() - started;
+  assert.deepEqual(streams.map((item) => item.name), ['Torrentio-fast']);
+  assert.ok(elapsed >= 45, `expected metadata deadline wait, got ${elapsed}ms`);
+  assert.ok(elapsed < 300, `metadata deadline blocked too long: ${elapsed}ms`);
+});

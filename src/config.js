@@ -389,6 +389,10 @@ function loadConfig(env = process.env) {
       min: 100,
       max: 30000
     }),
+    streamResultWaitMs: parseInteger(env, 'STREAM_RESULT_WAIT_MS', 10000, {
+      min: 0,
+      max: 30000
+    }),
     streamSortKeys: parseStreamSortKeys(env),
     streamPrefetchCount: parseInteger(env, 'STREAM_PREFETCH_COUNT', 1, {
       min: 0,

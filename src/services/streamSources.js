@@ -579,10 +579,12 @@ function createStreamSources({
     });
   }
 
-  async function getStreams({ type, id }) {
+  async function getStreams({ type, id, deadline }) {
     if (sourceList.length === 0) return [];
     const key = `${type}:${id}`;
     const current = now();
+    const hardDeadline =
+      Number.isFinite(deadline) && deadline > 0 ? deadline : null;
 
     const metadataEntry =
       metadata &&
@@ -650,14 +652,24 @@ function createStreamSources({
 
     const primary = entries.filter((entry) => !entry.source.optional);
     const optional = entries.filter((entry) => entry.source.optional);
-    await Promise.all(primary.map((entry) => entry.promise || Promise.resolve()));
+    if (hardDeadline !== null) {
+      await waitUntil(primary, hardDeadline);
+    } else {
+      await Promise.all(
+        primary.map((entry) => entry.promise || Promise.resolve())
+      );
+    }
     const primaryProduced = primary.some(
       (entry) => entry.result && entry.result.status === 'fulfilled'
     );
     // Grace is measured from when primary sources settle, not from request
-    // start. If no primary source succeeded, give optional sources their own
-    // configured timeout so Comet can still serve as a fallback.
-    const postPrimaryDeadline = now() + graceMs;
+    // start. If the caller supplied an absolute request deadline (the
+    // /stream result wait budget), honor that deadline across optional
+    // sources and metadata instead. If no primary source succeeded, give
+    // optional sources their own configured timeout so Comet can still serve
+    // as a fallback, capped by the caller deadline when present.
+    const postPrimaryDeadline =
+      hardDeadline !== null ? hardDeadline : now() + graceMs;
     let optionalDeadline = postPrimaryDeadline;
     if (!primaryProduced) {
       const sourceTimeouts = optional
@@ -666,7 +678,11 @@ function createStreamSources({
       const fallbackTimeout = sourceTimeouts.length > 0
         ? Math.max(...sourceTimeouts)
         : DEFAULT_OPTIONAL_FALLBACK_TIMEOUT_MS;
-      optionalDeadline = now() + fallbackTimeout + 100;
+      const fallbackDeadline = now() + fallbackTimeout + 100;
+      optionalDeadline =
+        hardDeadline !== null
+          ? Math.min(fallbackDeadline, hardDeadline)
+          : fallbackDeadline;
     }
     await waitUntil(optional, optionalDeadline);
 

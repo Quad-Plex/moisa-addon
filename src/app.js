@@ -77,7 +77,8 @@ function createApp({
     metadata,
     logger,
     sourceGraceMs: config.streamSourceGraceMs,
-    titleFilterEnabled: config.streamTitleFilterEnabled
+    titleFilterEnabled: config.streamTitleFilterEnabled,
+    now
   });
 
   const torrServer = createTorrServerResolver({

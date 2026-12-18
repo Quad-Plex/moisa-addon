@@ -960,7 +960,13 @@ function createAddon({
     const normalized = normalizeFilenameHint(filename);
     const key = codecCacheKey(infoHash, normalized);
     if (codecsMap instanceof Map && codecsMap.has(key)) {
-      return codecsMap.get(key);
+      const local = codecsMap.get(key);
+      if (!local || local.status !== 'pending') return local;
+      if (codecProbe && typeof codecProbe.getCachedResult === 'function') {
+        const cached = codecProbe.getCachedResult(infoHash, normalized);
+        if (cached && cached.status !== 'pending') return cached;
+      }
+      return local;
     }
     if (codecProbe && typeof codecProbe.getCachedResult === 'function') {
       return codecProbe.getCachedResult(infoHash, normalized);
@@ -1053,6 +1059,27 @@ function createAddon({
     });
   }
 
+  function awaitWithDeadline(promise, deadline) {
+    if (deadline === null) return Promise.resolve(promise);
+    const remaining = deadline - now();
+    if (remaining <= 0) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(value);
+      };
+      timer = setTimeout(() => finish(null), remaining);
+      Promise.resolve(promise).then(
+        (value) => finish(value),
+        () => finish(null)
+      );
+    });
+  }
+
   async function handleStream({ type, id, extra }) {
     try {
       if (!validType(type) || !validId(id)) {
@@ -1073,6 +1100,17 @@ function createAddon({
         return { streams: [] };
       }
 
+      const prefetchEnabled = !extra || extra.prefetch !== false;
+      const resultWaitMs = prefetchEnabled
+        ? Math.max(0, Number(config.streamResultWaitMs) || 0)
+        : 0;
+      const requestDeadline =
+        resultWaitMs > 0 ? now() + resultWaitMs : null;
+      const remainingWaitMs = () =>
+        requestDeadline === null
+          ? 0
+          : Math.max(0, requestDeadline - now());
+
       const metadataNeededForSelection = Boolean(
         config.streamInferOriginalLanguage || config.streamTitleFilterEnabled
       );
@@ -1084,13 +1122,18 @@ function createAddon({
               .then(() => metadata.getTitleInfo({ type, id }))
               .catch(() => null)
           : Promise.resolve(null);
-      const candidates = await torrentio.getStreams({ type, id });
+      const streamRequest = { type, id };
+      if (requestDeadline !== null) streamRequest.deadline = requestDeadline;
+      const candidates = await torrentio.getStreams(streamRequest);
       if (!candidates.length) {
         logger?.warn?.('No streams returned from stream sources', { type, id });
         return { streams: [] };
       }
 
-      const titleInfo = await metadataPromise;
+      const titleInfo = await awaitWithDeadline(
+        metadataPromise,
+        requestDeadline
+      );
       const ignoreTitles =
         titleInfo && Array.isArray(titleInfo.titles)
           ? titleInfo.titles.filter((value) => typeof value === 'string')
@@ -1159,7 +1202,6 @@ function createAddon({
         return { streams: [] };
       }
 
-      const prefetchEnabled = !extra || extra.prefetch !== false;
       let codecs;
       let prefetchStarted = false;
       if (
@@ -1185,159 +1227,341 @@ function createAddon({
                 filename: normalizeFilenameHint(rawFilename)
               };
             });
+        const warnAllFiltered = () =>
+          logger?.warn?.(
+            'All candidates filtered after probed language check',
+            { type, id }
+          );
         try {
           codecs = new Map();
-          let probeCandidates = buildProbeList();
-          let probedSnapshot = captureProbedSnapshot(selectedCandidates, null);
-          if (probeCandidates.length > 0) {
-            // Give the top stream a foreground wait only when its metadata is
-            // already cached (e.g. by a previous prefetch); cold metadata is
-            // probed in the background so /stream is not held for it.
-            const topHash = probeCandidates[0].infoHash;
-            const metadataWarm =
-              typeof torrServer?.hasCachedFileStats === 'function'
-                ? torrServer.hasCachedFileStats(topHash)
-                : true;
-            const top = metadataWarm
-              ? await codecProbe.probeCandidates([probeCandidates[0]], {
-                  waitMs: config.codecProbeWaitMs
-                })
-              : await codecProbe.probeCandidates([probeCandidates[0]], {
-                  waitMs: 0,
-                  foreground: true
-                });
-            if (top instanceof Map) {
-              for (const [key, value] of top) codecs.set(key, value);
-            }
-          }
-
-          let selectionChanged = false;
-          if (
-            needsProbedReselection(selectedCandidates, codecs, probedSnapshot)
-          ) {
-            applySelection(codecs);
-            selectionChanged = true;
-            if (!selectedCandidates.length) {
-              logger?.warn?.(
-                'All candidates filtered after probed language check',
-                { type, id }
-              );
-              return { streams: [] };
-            }
-            probeCandidates = buildProbeList();
-            probedSnapshot = captureProbedSnapshot(selectedCandidates, codecs);
-          }
-
-          // Start the top prefetch before queuing background codec probes so
-          // their metadata adds do not compete with the prefetch target.
-          prefetchSelected(selectedCandidates, { type, id }, prefetchEnabled);
-          prefetchStarted = true;
-
-          if (selectionChanged && probeCandidates.length > 0) {
-            const newTop = probeCandidates[0];
-            const cachedTop = lookupCodecResult(
-              newTop.infoHash,
-              newTop.filename,
-              codecs
-            );
-            if (cachedTop) {
-              const key = codecCacheKey(newTop.infoHash, newTop.filename);
-              if (!codecs.has(key)) codecs.set(key, cachedTop);
-            } else {
-              const probedTop = await codecProbe.probeCandidates([newTop], {
-                waitMs: 0,
-                foreground: true
-              });
-              if (probedTop instanceof Map) {
-                for (const [key, value] of probedTop) codecs.set(key, value);
-              }
-            }
-            if (
-              needsProbedReselection(selectedCandidates, codecs, probedSnapshot)
-            ) {
-              applySelection(codecs);
-              if (!selectedCandidates.length) {
-                logger?.warn?.(
-                  'All candidates filtered after probed language check',
-                  { type, id }
+          if (requestDeadline !== null) {
+            // Budgeted path: use the request wait budget to probe all selected
+            // streams concurrently, reselect/promote/filter, and backfill.
+            // Prefetch waits until probing settles so a filtered top stream is
+            // not warmed.
+            const probeBudgetBatch = async (items, waitBudget) => {
+              const results = new Map();
+              const merge = (map) => {
+                if (!(map instanceof Map)) return;
+                for (const [key, value] of map) results.set(key, value);
+              };
+              if (waitBudget <= 0) {
+                merge(
+                  await codecProbe.probeCandidates(items, {
+                    waitMs: 0,
+                    foreground: false
+                  })
                 );
-                return { streams: [] };
+                return results;
               }
-              probeCandidates = buildProbeList();
-              probedSnapshot = captureProbedSnapshot(
+              const [topCandidate, ...restCandidates] = items;
+              if (restCandidates.length > 0) {
+                merge(
+                  await codecProbe.probeCandidates(restCandidates, {
+                    waitMs: 0,
+                    foreground: false
+                  })
+                );
+              }
+              merge(
+                await codecProbe.probeCandidates([topCandidate], {
+                  waitMs: waitBudget,
+                  foreground: true
+                })
+              );
+              if (restCandidates.length > 0) {
+                merge(
+                  await codecProbe.probeCandidates(restCandidates, {
+                    waitMs: remainingWaitMs(),
+                    foreground: false
+                  })
+                );
+              }
+              return results;
+            };
+            const settledProbeKeys = new Set();
+            let iterations = 0;
+            const maxIterations = Math.max(
+              2,
+              Math.min(
+                20,
+                Math.ceil(
+                  candidates.length / Math.max(1, config.maxStreams)
+                ) + 2
+              )
+            );
+            let firstPass = true;
+            while (iterations < maxIterations) {
+              iterations += 1;
+              const probeCandidates = buildProbeList();
+              const pendingCandidates = probeCandidates.filter(
+                (probeCandidate) =>
+                  !settledProbeKeys.has(
+                    codecCacheKey(
+                      probeCandidate.infoHash,
+                      probeCandidate.filename
+                    )
+                  )
+              );
+              if (pendingCandidates.length === 0) break;
+              const waitBudget = remainingWaitMs();
+              if (!firstPass && waitBudget <= 0) break;
+              firstPass = false;
+              const snapshotBefore = captureProbedSnapshot(
                 selectedCandidates,
                 codecs
               );
-            }
-          }
-
-          if (probeCandidates.length > 1) {
-            const rest = await codecProbe.probeCandidates(
-              probeCandidates.slice(1),
-              { waitMs: 0 }
-            );
-            if (rest instanceof Map) {
-              for (const [key, value] of rest) codecs.set(key, value);
-            }
-          }
-
-          for (const probeCandidate of probeCandidates) {
-            const key = codecCacheKey(
-              probeCandidate.infoHash,
-              probeCandidate.filename
-            );
-            if (codecs.has(key)) continue;
-            const cached = lookupCodecResult(
-              probeCandidate.infoHash,
-              probeCandidate.filename,
-              codecs
-            );
-            if (cached) codecs.set(key, cached);
-          }
-
-          if (
-            needsProbedReselection(selectedCandidates, codecs, probedSnapshot)
-          ) {
-            applySelection(codecs);
-            if (!selectedCandidates.length) {
-              logger?.warn?.(
-                'All candidates filtered after probed language check',
-                { type, id }
+              const probed = await probeBudgetBatch(
+                pendingCandidates,
+                waitBudget
               );
-              return { streams: [] };
+              let progress = false;
+              let queueFullSeen = false;
+              for (const [key, value] of probed) {
+                const existing = codecs.get(key);
+                if (
+                  existing &&
+                  existing.status !== 'pending' &&
+                  value &&
+                  value.status === 'pending'
+                ) {
+                  continue;
+                }
+                if (value) codecs.set(key, value);
+                if (value && value.status !== 'pending') {
+                  if (!settledProbeKeys.has(key)) progress = true;
+                  settledProbeKeys.add(key);
+                } else if (value && value.reason === 'queue_full') {
+                  queueFullSeen = true;
+                }
+              }
+              for (const probeCandidate of probeCandidates) {
+                const key = codecCacheKey(
+                  probeCandidate.infoHash,
+                  probeCandidate.filename
+                );
+                const current = codecs.get(key);
+                if (current && current.status !== 'pending') continue;
+                const cached = lookupCodecResult(
+                  probeCandidate.infoHash,
+                  probeCandidate.filename,
+                  codecs
+                );
+                if (cached && cached.status !== 'pending') {
+                  codecs.set(key, cached);
+                  if (!settledProbeKeys.has(key)) {
+                    settledProbeKeys.add(key);
+                    progress = true;
+                  }
+                } else if (cached && !codecs.has(key)) {
+                  codecs.set(key, cached);
+                }
+              }
+              if (
+                needsProbedReselection(
+                  selectedCandidates,
+                  codecs,
+                  snapshotBefore
+                )
+              ) {
+                applySelection(codecs);
+                if (!selectedCandidates.length) {
+                  warnAllFiltered();
+                  return { streams: [] };
+                }
+                progress = true;
+              }
+              const hasUnsettled = buildProbeList().some(
+                (probeCandidate) =>
+                  !settledProbeKeys.has(
+                    codecCacheKey(
+                      probeCandidate.infoHash,
+                      probeCandidate.filename
+                    )
+                  )
+              );
+              if (iterations >= maxIterations) break;
+              if (remainingWaitMs() <= 0) break;
+              if (progress) continue;
+              if (hasUnsettled) {
+                if (queueFullSeen) {
+                  await new Promise((resolve) =>
+                    setTimeout(
+                      resolve,
+                      Math.min(25, Math.max(1, remainingWaitMs()))
+                    )
+                  );
+                } else {
+                  await Promise.resolve();
+                }
+                continue;
+              }
+              break;
             }
-            probeCandidates = buildProbeList();
-            const missing = probeCandidates.filter((probeCandidate) => {
+            prefetchSelected(selectedCandidates, { type, id }, prefetchEnabled);
+            prefetchStarted = true;
+            for (const probeCandidate of buildProbeList()) {
               const key = codecCacheKey(
                 probeCandidate.infoHash,
                 probeCandidate.filename
               );
-              if (codecs.has(key)) return false;
+              const current = codecs.get(key);
+              if (current && current.status !== 'pending') continue;
               const cached = lookupCodecResult(
                 probeCandidate.infoHash,
                 probeCandidate.filename,
                 codecs
               );
-              if (cached) {
+              if (cached && cached.status !== 'pending') {
                 codecs.set(key, cached);
-                return false;
+              } else if (!codecs.has(key)) {
+                codecs.set(key, cached || { status: 'pending' });
               }
-              return true;
-            });
-            if (missing.length > 0) {
-              const probed = await codecProbe.probeCandidates(missing, {
-                waitMs: 0
-              });
-              if (probed instanceof Map) {
-                for (const [key, value] of probed) codecs.set(key, value);
+            }
+          } else {
+            let probeCandidates = buildProbeList();
+            let probedSnapshot = captureProbedSnapshot(selectedCandidates, null);
+            if (probeCandidates.length > 0) {
+              // Give the top stream a foreground wait only when its metadata is
+              // already cached (e.g. by a previous prefetch); cold metadata is
+              // probed in the background so /stream is not held for it.
+              const topHash = probeCandidates[0].infoHash;
+              const metadataWarm =
+                typeof torrServer?.hasCachedFileStats === 'function'
+                  ? torrServer.hasCachedFileStats(topHash)
+                  : true;
+              const top = metadataWarm
+                ? await codecProbe.probeCandidates([probeCandidates[0]], {
+                    waitMs: config.codecProbeWaitMs
+                  })
+                : await codecProbe.probeCandidates([probeCandidates[0]], {
+                    waitMs: 0,
+                    foreground: true
+                  });
+              if (top instanceof Map) {
+                for (const [key, value] of top) codecs.set(key, value);
               }
-              for (const probeCandidate of missing) {
+            }
+
+            let selectionChanged = false;
+            if (
+              needsProbedReselection(selectedCandidates, codecs, probedSnapshot)
+            ) {
+              applySelection(codecs);
+              selectionChanged = true;
+              if (!selectedCandidates.length) {
+                warnAllFiltered();
+                return { streams: [] };
+              }
+              probeCandidates = buildProbeList();
+              probedSnapshot = captureProbedSnapshot(selectedCandidates, codecs);
+            }
+
+            // Start the top prefetch before queuing background codec probes so
+            // their metadata adds do not compete with the prefetch target.
+            prefetchSelected(selectedCandidates, { type, id }, prefetchEnabled);
+            prefetchStarted = true;
+
+            if (selectionChanged && probeCandidates.length > 0) {
+              const newTop = probeCandidates[0];
+              const cachedTop = lookupCodecResult(
+                newTop.infoHash,
+                newTop.filename,
+                codecs
+              );
+              if (cachedTop) {
+                const key = codecCacheKey(newTop.infoHash, newTop.filename);
+                if (!codecs.has(key)) codecs.set(key, cachedTop);
+              } else {
+                const probedTop = await codecProbe.probeCandidates([newTop], {
+                  waitMs: 0,
+                  foreground: true
+                });
+                if (probedTop instanceof Map) {
+                  for (const [key, value] of probedTop) codecs.set(key, value);
+                }
+              }
+              if (
+                needsProbedReselection(selectedCandidates, codecs, probedSnapshot)
+              ) {
+                applySelection(codecs);
+                if (!selectedCandidates.length) {
+                  warnAllFiltered();
+                  return { streams: [] };
+                }
+                probeCandidates = buildProbeList();
+                probedSnapshot = captureProbedSnapshot(
+                  selectedCandidates,
+                  codecs
+                );
+              }
+            }
+
+            if (probeCandidates.length > 1) {
+              const rest = await codecProbe.probeCandidates(
+                probeCandidates.slice(1),
+                { waitMs: 0 }
+              );
+              if (rest instanceof Map) {
+                for (const [key, value] of rest) codecs.set(key, value);
+              }
+            }
+
+            for (const probeCandidate of probeCandidates) {
+              const key = codecCacheKey(
+                probeCandidate.infoHash,
+                probeCandidate.filename
+              );
+              if (codecs.has(key)) continue;
+              const cached = lookupCodecResult(
+                probeCandidate.infoHash,
+                probeCandidate.filename,
+                codecs
+              );
+              if (cached) codecs.set(key, cached);
+            }
+
+            if (
+              needsProbedReselection(selectedCandidates, codecs, probedSnapshot)
+            ) {
+              applySelection(codecs);
+              if (!selectedCandidates.length) {
+                warnAllFiltered();
+                return { streams: [] };
+              }
+              probeCandidates = buildProbeList();
+              const missing = probeCandidates.filter((probeCandidate) => {
                 const key = codecCacheKey(
                   probeCandidate.infoHash,
                   probeCandidate.filename
                 );
-                if (!codecs.has(key)) {
-                  codecs.set(key, { status: 'pending' });
+                if (codecs.has(key)) return false;
+                const cached = lookupCodecResult(
+                  probeCandidate.infoHash,
+                  probeCandidate.filename,
+                  codecs
+                );
+                if (cached) {
+                  codecs.set(key, cached);
+                  return false;
+                }
+                return true;
+              });
+              if (missing.length > 0) {
+                const probed = await codecProbe.probeCandidates(missing, {
+                  waitMs: 0
+                });
+                if (probed instanceof Map) {
+                  for (const [key, value] of probed) codecs.set(key, value);
+                }
+                for (const probeCandidate of missing) {
+                  const key = codecCacheKey(
+                    probeCandidate.infoHash,
+                    probeCandidate.filename
+                  );
+                  if (!codecs.has(key)) {
+                    codecs.set(key, { status: 'pending' });
+                  }
                 }
               }
             }
