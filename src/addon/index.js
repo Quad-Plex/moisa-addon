@@ -22,6 +22,7 @@ const MAX_FILE_INDEX = 100000;
 const PREFETCH_TTL_MS = 20_000;
 const PREFETCH_CACHE_LIMIT = 100;
 const SWARM_HEALTH_TTL_MS = 5 * 60_000;
+const SWARM_DEAD_TTL_MS = 6 * 60 * 60_000;
 const SWARM_HEALTH_CACHE_LIMIT = 300;
 const SWARM_TIMEOUT_THRESHOLD = 2;
 const SWARM_SLOW_TIMEOUT_THRESHOLD = 2;
@@ -482,9 +483,19 @@ function createAddon({
     if (entry.healthy === false || entry.slow === true) healthVersion += 1;
   }
 
+  function healthTtl(entry) {
+    // Confirmed dead swarms stay filtered much longer than ordinary health
+    // observations so an unseeded Comet/Torrentio row does not reappear every
+    // five minutes and keep returning 503 on /play. A successful metadata
+    // lookup or connected peers still clears the dead latch immediately.
+    return entry && entry.healthy === false
+      ? SWARM_DEAD_TTL_MS
+      : SWARM_HEALTH_TTL_MS;
+  }
+
   function pruneHealth(timestamp) {
     for (const [key, entry] of swarmHealth) {
-      if (timestamp - entry.checkedAt >= SWARM_HEALTH_TTL_MS) {
+      if (timestamp - entry.checkedAt >= healthTtl(entry)) {
         deleteHealthEntry(key, entry);
       }
     }
@@ -493,7 +504,7 @@ function createAddon({
   function getHealthEntry(key) {
     const entry = swarmHealth.get(key);
     if (!entry) return null;
-    if (now() - entry.checkedAt >= SWARM_HEALTH_TTL_MS) {
+    if (now() - entry.checkedAt >= healthTtl(entry)) {
       deleteHealthEntry(key, entry);
       return null;
     }
@@ -675,22 +686,7 @@ function createAddon({
     return entry ? entry.healthy === false : false;
   }
 
-  async function resolveFileWithHealth(infoHash, filename, options) {
-    let result;
-    if (typeof torrServer.resolveFileIdWithStatus === 'function') {
-      result =
-        options && typeof options === 'object'
-          ? await torrServer.resolveFileIdWithStatus(
-              infoHash,
-              filename,
-              options
-            )
-          : await torrServer.resolveFileIdWithStatus(infoHash, filename);
-    } else {
-      const id = await torrServer.resolveFileId(infoHash, filename);
-      result = { id, status: null };
-    }
-
+  function recordResolveHealth(infoHash, filename, result) {
     const id =
       result && typeof result === 'object' && Object.hasOwn(result, 'id')
         ? result.id
@@ -740,6 +736,40 @@ function createAddon({
       totalPeers: health.totalPeers,
       connectedSeeders: health.connectedSeeders
     };
+  }
+
+  async function resolveFileWithHealth(infoHash, filename, options) {
+    let result;
+    if (typeof torrServer.resolveFileIdWithStatus === 'function') {
+      result =
+        options && typeof options === 'object'
+          ? await torrServer.resolveFileIdWithStatus(
+              infoHash,
+              filename,
+              options
+            )
+          : await torrServer.resolveFileIdWithStatus(infoHash, filename);
+    } else {
+      const id = await torrServer.resolveFileId(infoHash, filename);
+      result = { id, status: null };
+    }
+    return recordResolveHealth(infoHash, filename, result);
+  }
+
+  function noteProbeResolution(infoHash, filename, result) {
+    if (
+      typeof infoHash !== 'string' ||
+      !validInfoHash(infoHash.trim().toLowerCase()) ||
+      !result ||
+      typeof result !== 'object'
+    ) {
+      return;
+    }
+    recordResolveHealth(infoHash, filename, result);
+  }
+
+  if (codecProbe && typeof codecProbe.setResolveObserver === 'function') {
+    codecProbe.setResolveObserver(noteProbeResolution);
   }
 
   function scheduleWarmup({
@@ -1247,34 +1277,37 @@ function createAddon({
               };
               if (waitBudget <= 0) {
                 merge(
-                  await codecProbe.probeCandidates(items, {
-                    waitMs: 0,
-                    foreground: false
-                  })
+                  await codecProbe.probeCandidates(
+                    items,
+                    { waitMs: 0, foreground: false }
+                  )
                 );
                 return results;
               }
               const [topCandidate, ...restCandidates] = items;
               if (restCandidates.length > 0) {
                 merge(
-                  await codecProbe.probeCandidates(restCandidates, {
-                    waitMs: 0,
-                    foreground: false
-                  })
+                  await codecProbe.probeCandidates(
+                    restCandidates,
+                    { waitMs: 0, foreground: false }
+                  )
                 );
               }
               merge(
-                await codecProbe.probeCandidates([topCandidate], {
-                  waitMs: waitBudget,
-                  foreground: true
-                })
+                await codecProbe.probeCandidates(
+                  [topCandidate],
+                  { waitMs: waitBudget, foreground: true }
+                )
               );
               if (restCandidates.length > 0) {
                 merge(
-                  await codecProbe.probeCandidates(restCandidates, {
-                    waitMs: remainingWaitMs(),
-                    foreground: false
-                  })
+                  await codecProbe.probeCandidates(
+                    restCandidates,
+                    {
+                      waitMs: remainingWaitMs(),
+                      foreground: false
+                    }
+                  )
                 );
               }
               return results;
@@ -1431,13 +1464,14 @@ function createAddon({
                   ? torrServer.hasCachedFileStats(topHash)
                   : true;
               const top = metadataWarm
-                ? await codecProbe.probeCandidates([probeCandidates[0]], {
-                    waitMs: config.codecProbeWaitMs
-                  })
-                : await codecProbe.probeCandidates([probeCandidates[0]], {
-                    waitMs: 0,
-                    foreground: true
-                  });
+                ? await codecProbe.probeCandidates(
+                    [probeCandidates[0]],
+                    { waitMs: config.codecProbeWaitMs }
+                  )
+                : await codecProbe.probeCandidates(
+                    [probeCandidates[0]],
+                    { waitMs: 0, foreground: true }
+                  );
               if (top instanceof Map) {
                 for (const [key, value] of top) codecs.set(key, value);
               }
@@ -1473,10 +1507,10 @@ function createAddon({
                 const key = codecCacheKey(newTop.infoHash, newTop.filename);
                 if (!codecs.has(key)) codecs.set(key, cachedTop);
               } else {
-                const probedTop = await codecProbe.probeCandidates([newTop], {
-                  waitMs: 0,
-                  foreground: true
-                });
+                const probedTop = await codecProbe.probeCandidates(
+                  [newTop],
+                  { waitMs: 0, foreground: true }
+                );
                 if (probedTop instanceof Map) {
                   for (const [key, value] of probedTop) codecs.set(key, value);
                 }
@@ -1548,9 +1582,10 @@ function createAddon({
                 return true;
               });
               if (missing.length > 0) {
-                const probed = await codecProbe.probeCandidates(missing, {
-                  waitMs: 0
-                });
+                const probed = await codecProbe.probeCandidates(
+                  missing,
+                  { waitMs: 0 }
+                );
                 if (probed instanceof Map) {
                   for (const [key, value] of probed) codecs.set(key, value);
                 }

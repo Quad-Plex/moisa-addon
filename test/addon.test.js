@@ -3331,3 +3331,123 @@ test('handleStream retries pending probes while budget remains when no cached re
   assert.match(result.streams[0].title, /Audio: 🇩🇪 German/);
   assert.doesNotMatch(result.streams[0].title, /Codec: probing/);
 });
+
+test('confirmed dead swarms stay filtered past the 5-minute health TTL', async () => {
+  let clock = 1000;
+  let dead = false;
+  const candidate = {
+    infoHash: HASH,
+    name: 'GER-1080p-comet',
+    title: 'Movie.2009.1080p.GERMAN\n💾 2.1 GB\n🇩🇪',
+    behaviorHints: { filename: 'Movie.mkv' }
+  };
+  const addon = createAddon({
+    config: baseConfig({ maxStreams: 10, streamPrefetchCount: 1 }),
+    torrentio: { getStreams: async () => [candidate] },
+    torrServer: {
+      async resolveFileIdWithStatus() {
+        if (!dead) {
+          return {
+            id: 1,
+            status: {
+              file_stats: [{ id: 1, path: 'Movie.mkv', length: 1000 }],
+              active_peers: 3,
+              total_peers: 10,
+              connected_seeders: 2
+            }
+          };
+        }
+        return {
+          id: null,
+          status: {
+            file_stats: [],
+            active_peers: 0,
+            total_peers: 5,
+            connected_seeders: 0
+          }
+        };
+      }
+    },
+    logger: silentLogger(),
+    now: () => clock
+  });
+  const extra = { _base: 'http://host' };
+
+  await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  dead = true;
+  for (let i = 0; i < 2; i += 1) {
+    clock += 20_001;
+    await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  const filtered = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.equal(filtered.streams.length, 0);
+
+  // Still filtered after the old 5-minute TTL expired.
+  clock += 5 * 60_000 + 1;
+  const stillFiltered = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra
+  });
+  assert.equal(stillFiltered.streams.length, 0);
+
+  // Re-checked after the 6-hour dead-swarm TTL.
+  clock += 6 * 60 * 60_000;
+  const rechecked = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra
+  });
+  assert.equal(rechecked.streams.length, 1);
+});
+
+test('codec probe metadata timeouts feed swarm health and filter dead links', async () => {
+  let observer = null;
+  let probeCalls = 0;
+  const candidate = {
+    infoHash: HASH,
+    name: 'GER-4K',
+    title: 'Movie.2024.2160p.WEB-DL.GERMAN\n💾 3 GB\n🇩🇪',
+    behaviorHints: { filename: 'Movie.mkv' }
+  };
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 10,
+      codecProbeWaitMs: 0
+    }),
+    torrentio: { getStreams: async () => [candidate] },
+    torrServer: { resolveFileId: async () => null },
+    codecProbe: {
+      setResolveObserver(fn) {
+        observer = fn;
+      },
+      async probeCandidates(items) {
+        probeCalls += 1;
+        for (const item of items) {
+          observer?.(item.infoHash, item.filename, {
+            id: null,
+            status: {
+              file_stats: [],
+              active_peers: 0,
+              total_peers: 5,
+              connected_seeders: 0
+            }
+          });
+        }
+        return new Map();
+      }
+    },
+    logger: silentLogger()
+  });
+  const extra = { _base: 'http://host' };
+
+  const first = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.equal(first.streams.length, 1);
+  const second = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.equal(second.streams.length, 1);
+  const third = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.equal(third.streams.length, 0);
+  assert.equal(probeCalls, 2);
+});

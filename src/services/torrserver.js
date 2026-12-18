@@ -252,10 +252,23 @@ function createTorrServerResolver({
       const left = deadline - now();
       if (left <= 0) return { id: null, status };
 
-      status = await getStatus(
-        infoHash,
-        Math.max(1, Math.min(requestTimeoutMs, left))
-      );
+      let polled;
+      try {
+        polled = await getStatus(
+          infoHash,
+          Math.max(25, Math.min(requestTimeoutMs, left))
+        );
+      } catch (err) {
+        // A final poll that hits its own timeout at the deadline is a pending
+        // metadata result, not a reason to throw away the lookup and guess a
+        // file index. Keep the last known status so health tracking still sees
+        // the pending torrent/peer counts.
+        if (/timed out/i.test(String(err?.message || ''))) {
+          return { id: null, status };
+        }
+        throw err;
+      }
+      status = polled;
       rememberStatus(status);
       id = fileIdFromStatus(status, filename);
       if (id) return { id, status };

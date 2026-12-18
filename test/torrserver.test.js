@@ -648,3 +648,46 @@ test('hasCachedFileStats reflects cached metadata for a resolved torrent', async
   assert.equal(resolver.hasCachedFileStats(hash), true);
   assert.equal(resolver.hasCachedFileStats('b'.repeat(40)), false);
 });
+
+test('resolveFileId keeps a pending status when a final poll times out', async () => {
+  let time = 0;
+  let getCount = 0;
+  const resolver = makeResolver(
+    async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      if (payload.action === 'add') return jsonResponse({ status: 'ok' });
+      getCount += 1;
+      if (getCount === 1) {
+        return jsonResponse({ error: 'not found' }, { status: 404 });
+      }
+      if (getCount === 2) {
+        return jsonResponse({
+          file_stats: [],
+          active_peers: 0,
+          total_peers: 3,
+          connected_seeders: 0
+        });
+      }
+      const abort = new Error('aborted');
+      abort.name = 'AbortError';
+      throw abort;
+    },
+    {
+      resolveTimeoutMs: 200,
+      requestTimeoutMs: 100,
+      pollIntervalMs: 10,
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      }
+    }
+  );
+
+  const result = await resolver.resolveFileIdWithStatus(
+    'a'.repeat(40),
+    'Movie.mkv'
+  );
+  assert.equal(result.id, null);
+  assert.equal(result.status.total_peers, 3);
+  assert.equal(result.timedOut, undefined);
+});

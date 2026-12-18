@@ -141,16 +141,19 @@ This is the `Quad-Plex/moisa-addon` fork of
   server-to-server Range request for the first bytes of the top selected stream
   to internal TorrServer after metadata resolves, warming the initial pieces
   for the player's click; warmups have their own bounded queue/concurrency and
-  do not occupy metadata prefetch slots. Live metadata/peer results are retained for 5 minutes: a single metadata timeout is
-  inconclusive and never overrides a healthy result; two consecutive metadata
-  timeouts with no connected peers mark a swarm unhealthy and remove it from
-  subsequent `/stream` results, backfilling from the next eligible candidate
-  (including German streams, so dead German entries do not take slots or block
-  English fallback). Coalesced prefetch/`/play` callers sharing one lookup
-  apply only one health update. Connected peers clear a previous dead latch,
-  and errors are logged at debug level and never delay or fail `/stream`;
-  repeated prefetch requests for the same hash/filename are deduplicated for
-  20 seconds.
+  do not occupy metadata prefetch slots. Live metadata/peer results are retained
+  for 5 minutes (confirmed dead swarms stay dead for 6 hours): a single
+  metadata timeout is inconclusive and never overrides a healthy result; two
+  consecutive metadata timeouts with no connected peers mark a swarm unhealthy
+  and remove it from subsequent `/stream` results, backfilling from the next
+  eligible candidate (including German streams, so dead German entries do not
+  take slots or block English fallback). Codec probe metadata resolutions feed
+  the same health cache, so an unseeded Comet row is filtered even when it is
+  not the top prefetched stream or clicked via `/play`. Coalesced
+  prefetch/`/play`/probe callers sharing one lookup apply only one health
+  update. Connected peers clear a previous dead latch, and errors are logged at
+  debug level and never delay or fail `/stream`; repeated prefetch requests for
+  the same hash/filename are deduplicated for 20 seconds.
 - Validates all inputs, enforces byte limits while reading responses, applies
   HTTP timeouts, streams static assets instead of buffering them, and serves
   assets only from the bundled `assets/` directory.
@@ -370,9 +373,9 @@ Multi Audio `MULTi` rows.
   displayed as `Codec: unavailable`. `HEAD` requests do not probe. Each ffprobe process has
   a hard timeout and bounded stdout; spawned children stay inside the Moisa
   process namespace/cgroup and inherit its `TORRSERVER_INTERNAL_URL` network.
-- Prefetch and `/play` lookups also return TorrServer's peer/status fields
-  (`active_peers`, `total_peers`, `connected_seeders`). Moisa records a
-  bounded 5-minute health cache per `infoHash:filename`: successful metadata
+- Prefetch, codec-probe and `/play` lookups also return TorrServer's
+  peer/status fields (`active_peers`, `total_peers`, `connected_seeders`).
+  Moisa records a bounded health cache per `infoHash:filename`: successful metadata
   resolution marks the swarm healthy with its observed peer counts. A single
   metadata timeout is inconclusive: a healthy entry stays healthy (while
   counting the timeout), and a second consecutive no-peer timeout then marks it
@@ -388,9 +391,12 @@ Multi Audio `MULTi` rows.
   selection cache is invalidated when a candidate's unhealthy/slow state or
   cached codec/probed language changes), rather than trusting a stale seeder
   count forever. Torrentio and Comet each have their own cache/cooldown; a failed source is skipped for a 30s cooldown and never blocks the other. Transport errors are not
-  treated as dead swarms. Health entries expire after 5 minutes (so hidden dead
-  entries can reappear after expiry and require two fresh timeouts again) and
-  are capped at 300 entries.
+  treated as dead swarms. Ordinary health entries expire after 5 minutes;
+  confirmed dead entries stay filtered for 6 hours so an unseeded Comet row
+  does not reappear after 5 minutes and repeatedly return `503` from `/play`
+  (it is re-checked after expiry and still requires two fresh no-peer timeouts,
+  and a successful lookup or connected peers clears the dead latch earlier).
+  Health entries are capped at 300 entries.
 - Torrentio's `fileIdx` is 0-based in the scraper's torrent order, while
   TorrServer exposes 1-based IDs sorted by path. On `/play`, Moisa calls
   `TORRSERVER_INTERNAL_URL` (`POST /torrents` with `action: "get"`/`"add"`),
@@ -400,9 +406,11 @@ Multi Audio `MULTi` rows.
   missing, and re-adds it once if TorrServer drops it during polling. Polling
   starts at `TORRSERVER_POLL_INTERVAL_MS` (default 100 ms) and after the first
   1.5 seconds backs off to `max(2 × interval, 250 ms)` for up to 8 seconds
-  total (bounded by the overall deadline). If metadata is still pending and
-  peers are connected, `/play` waits up to `TORRSERVER_PLAY_METADATA_WAIT_MS`
-  longer; if metadata is still unavailable it returns a retryable `503` with
+  total (bounded by the overall deadline). A final poll that times out at the
+  deadline keeps the last pending status instead of throwing away the lookup
+  and guessing a file index. If metadata is still pending and peers are
+  connected, `/play` waits up to `TORRSERVER_PLAY_METADATA_WAIT_MS` longer; if
+  metadata is still unavailable it returns a retryable `503` with
   `Retry-After` instead of guessing a file index. If the API itself is
   unavailable or lookup fails without a pending metadata status, it still
   falls back to the old `fileIdx + 1` guess with a warning.

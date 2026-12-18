@@ -238,6 +238,7 @@ function createCodecProbe({
   let active = 0;
   let activeBackground = 0;
   let cacheVersion = 0;
+  let resolveObserver = null;
 
   function deleteCacheEntry(key) {
     if (cache.delete(key)) cacheVersion += 1;
@@ -282,7 +283,7 @@ function createCodecProbe({
 
   async function resolveProbeFileId(infoHash, filename) {
     if (!torrServer || typeof torrServer.resolveFileIdWithStatus !== 'function') {
-      return null;
+      return { id: null, result: null };
     }
     const result = await torrServer.resolveFileIdWithStatus(infoHash, filename, {
       timeoutMs: metadataTimeoutMs
@@ -291,13 +292,28 @@ function createCodecProbe({
       result && typeof result === 'object' && Object.hasOwn(result, 'id')
         ? result.id
         : result;
-    return Number.isSafeInteger(id) && id > 0 ? id : null;
+    return {
+      id: Number.isSafeInteger(id) && id > 0 ? id : null,
+      result: result && typeof result === 'object' ? result : null
+    };
   }
 
   async function runJob(entry) {
     let fileId;
     try {
-      fileId = await resolveProbeFileId(entry.infoHash, entry.filename);
+      const metadata = await resolveProbeFileId(entry.infoHash, entry.filename);
+      fileId = metadata.id;
+      const observer =
+        typeof entry.onResolveResult === 'function'
+          ? entry.onResolveResult
+          : resolveObserver;
+      if (observer && metadata.result) {
+        try {
+          observer(entry.infoHash, entry.filename, metadata.result);
+        } catch {
+          // Health tracking must never break codec probing.
+        }
+      }
     } catch (err) {
       logger?.debug?.('Codec probe metadata lookup failed', {
         infoHash: entry.infoHash,
@@ -399,6 +415,10 @@ function createCodecProbe({
     const budget = Number.isFinite(options.waitMs) ? options.waitMs : waitMs;
     const foreground =
       options.foreground === true || (options.foreground !== false && budget > 0);
+    const onResolveResult =
+      typeof options.onResolveResult === 'function'
+        ? options.onResolveResult
+        : null;
 
     for (const candidate of Array.isArray(candidates) ? candidates : []) {
       if (!candidate || typeof candidate !== 'object') continue;
@@ -414,7 +434,7 @@ function createCodecProbe({
         results.set(key, cached);
         continue;
       }
-      const entry = { key, infoHash, filename };
+      const entry = { key, infoHash, filename, onResolveResult };
       const queued = enqueue(entry, enqueueJobs, foreground);
       if (queued.result) {
         results.set(key, queued.result);
@@ -476,10 +496,15 @@ function createCodecProbe({
     return cacheVersion;
   }
 
+  function setResolveObserver(observer) {
+    resolveObserver = typeof observer === 'function' ? observer : null;
+  }
+
   return {
     getCachedResult,
     getVersion,
-    probeCandidates
+    probeCandidates,
+    setResolveObserver
   };
 }
 

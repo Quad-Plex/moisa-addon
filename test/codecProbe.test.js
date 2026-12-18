@@ -566,3 +566,50 @@ test('codec cache expiry bumps getVersion so selection memoization invalidates',
   assert.ok(probe.getVersion() > version);
   assert.equal(probe.getCachedResult(HASH, 'Movie.mkv'), null);
 });
+
+test('probeCandidates reports metadata resolution results to the resolve observer', async () => {
+  const { spawnImpl } = makeSpawnController();
+  const resolverResult = {
+    id: null,
+    status: { file_stats: [], active_peers: 0, total_peers: 3 },
+    timedOut: true
+  };
+  const observed = [];
+  const probe = createCodecProbe({
+    internalUrl: 'http://127.0.0.1:8090',
+    spawnImpl,
+    torrServer: {
+      resolveFileIdWithStatus: async () => resolverResult
+    },
+    logger: silentLogger(),
+    now: () => 1000
+  });
+  probe.setResolveObserver((infoHash, filename, result) => {
+    observed.push({ infoHash, filename, result });
+  });
+
+  const results = await probe.probeCandidates(
+    [{ infoHash: HASH, filename: 'Movie.mkv' }],
+    { waitMs: 1000 }
+  );
+  assert.equal(results.get(codecCacheKey(HASH, 'Movie.mkv')).status, 'pending');
+  assert.deepEqual(observed, [
+    { infoHash: HASH, filename: 'Movie.mkv', result: resolverResult }
+  ]);
+
+  // Per-call callbacks still work and an observer exception is contained.
+  let perCall = 0;
+  probe.setResolveObserver(() => {
+    throw new Error('observer failure');
+  });
+  await probe.probeCandidates(
+    [{ infoHash: 'c'.repeat(40), filename: 'Other.mkv' }],
+    {
+      waitMs: 1000,
+      onResolveResult() {
+        perCall += 1;
+      }
+    }
+  );
+  assert.equal(perCall, 1);
+});
