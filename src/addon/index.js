@@ -153,17 +153,7 @@ function probedAudioLanguageInfo(codec) {
   return { languages, complete: !untagged };
 }
 
-function probedAudioMatchesLanguages(languages, configuredLanguages) {
-  if (!Array.isArray(languages) || languages.length === 0) return null;
-  const configured = Array.isArray(configuredLanguages)
-    ? configuredLanguages
-    : [];
-  return languages.some((language) =>
-    configured.includes(canonicalAudioLanguageTag(language))
-  );
-}
-
-function formatAudioLine(candidate, codec) {
+function formatAudioLine(candidate, codec, options = {}) {
   const probed = probedAudioLanguageInfo(codec);
   if (probed) {
     const labels = [];
@@ -175,7 +165,9 @@ function formatAudioLine(candidate, codec) {
       return `Audio: ${labels.join(' / ')}${formatCodecSummary(codec)}`;
     }
   }
-  const detected = detectAudioLanguages(candidate);
+  const ignoreTitles = options && options.ignoreTitles;
+  const originalLanguage = options && options.originalLanguage;
+  const detected = detectAudioLanguages(candidate, { ignoreTitles });
   const labels = [];
   for (const language of ['ger', 'eng']) {
     if (detected.languages.has(language)) {
@@ -183,18 +175,29 @@ function formatAudioLine(candidate, codec) {
       if (label && !labels.includes(label)) labels.push(label);
     }
   }
+  let inferredLabel = '';
+  if (
+    labels.length === 0 &&
+    !detected.hasSignal &&
+    typeof originalLanguage === 'string' &&
+    (originalLanguage === 'ger' || originalLanguage === 'eng')
+  ) {
+    inferredLabel = formatAudioLanguageTag(originalLanguage);
+  }
   const base =
     labels.length > 0
       ? `Audio: ${labels.join(' / ')}`
-      : detected.hasSignal
-        ? 'Audio: 🌐 Other'
-        : 'Audio: ❓ Unknown';
+      : inferredLabel
+        ? `Audio: ${inferredLabel} (inferred)`
+        : detected.hasSignal
+          ? 'Audio: 🌐 Other'
+          : 'Audio: ❓ Unknown';
   return `${base}${formatCodecSummary(codec)}`;
 }
 
-function formatStreamTitle(candidate, fallbackTitle, codec) {
+function formatStreamTitle(candidate, fallbackTitle, codec, options = {}) {
   const rawTitle = String(candidate?.title || fallbackTitle || 'Moisa stream');
-  const audioLine = formatAudioLine(candidate, codec);
+  const audioLine = formatAudioLine(candidate, codec, options);
   const lines = rawTitle.split(/\r?\n/);
   const output = [];
   let placed = false;
@@ -273,6 +276,8 @@ function buildStremioStreams({
   episode,
   maxStreams,
   codecs,
+  ignoreTitles = [],
+  originalLanguage = null,
   logger
 }) {
   const streams = [];
@@ -306,7 +311,8 @@ function buildStremioStreams({
       candidate.title || filename || candidate.name || 'Moisa stream',
       codecs instanceof Map
         ? codecs.get(codecCacheKey(infoHash, filename))
-        : undefined
+        : undefined,
+      { ignoreTitles, originalLanguage }
     );
     const name =
       candidate.name || (filename ? `Moisa • ${filename}` : 'Moisa');
@@ -343,6 +349,7 @@ function createAddon({
   torrServer,
   streamWarmup,
   codecProbe,
+  metadata,
   logger,
   now = Date.now
 }) {
@@ -961,14 +968,89 @@ function createAddon({
     return undefined;
   }
 
-  function isProbedLanguageMismatch(infoHash, filename, codecsMap) {
+  function lookupProbedLanguageInfo(infoHash, filename, codecsMap) {
     const codec = lookupCodecResult(infoHash, filename, codecsMap);
-    const info = probedAudioLanguageInfo(codec);
-    if (!info || !info.complete) return false;
-    return (
-      probedAudioMatchesLanguages(info.languages, config.streamLanguages) ===
-      false
+    return probedAudioLanguageInfo(codec);
+  }
+
+  function currentCodecVersion() {
+    return codecProbe && typeof codecProbe.getVersion === 'function'
+      ? codecProbe.getVersion()
+      : 0;
+  }
+
+  function sameProbedLanguageInfo(left, right) {
+    if (!left || !right) return !left && !right;
+    if (left.complete !== right.complete) return false;
+    if (!Array.isArray(left.languages) || !Array.isArray(right.languages)) {
+      return false;
+    }
+    const leftCanonical = new Set(
+      left.languages
+        .map((language) => canonicalAudioLanguageTag(language))
+        .filter(Boolean)
     );
+    const rightCanonical = new Set(
+      right.languages
+        .map((language) => canonicalAudioLanguageTag(language))
+        .filter(Boolean)
+    );
+    if (leftCanonical.size !== rightCanonical.size) return false;
+    for (const language of leftCanonical) {
+      if (!rightCanonical.has(language)) return false;
+    }
+    return true;
+  }
+
+  function requiresProbedReselection(candidate, codecsMap) {
+    const infoHash =
+      typeof candidate?.infoHash === 'string'
+        ? candidate.infoHash.trim().toLowerCase()
+        : '';
+    const filename = candidateFilename(candidate);
+    const info = lookupProbedLanguageInfo(infoHash, filename, codecsMap);
+    if (!info || !Array.isArray(info.languages) || info.languages.length === 0) {
+      return false;
+    }
+    const canonical = info.languages
+      .map((language) => canonicalAudioLanguageTag(language))
+      .filter(Boolean);
+    if (canonical.length === 0) return false;
+    const configuredPresent = canonical.some((language) =>
+      config.streamLanguages.includes(language)
+    );
+    if (info.complete && !configuredPresent) return true;
+    return configuredPresent;
+  }
+
+  function captureProbedSnapshot(candidateList, codecsMap) {
+    const snapshot = new Map();
+    for (const candidate of candidateList) {
+      const infoHash =
+        typeof candidate?.infoHash === 'string'
+          ? candidate.infoHash.trim().toLowerCase()
+          : '';
+      const filename = candidateFilename(candidate);
+      snapshot.set(
+        `${infoHash}:${filename}`,
+        lookupProbedLanguageInfo(infoHash, filename, codecsMap)
+      );
+    }
+    return snapshot;
+  }
+
+  function needsProbedReselection(candidateList, codecsMap, snapshot) {
+    return candidateList.some((candidate) => {
+      const infoHash =
+        typeof candidate?.infoHash === 'string'
+          ? candidate.infoHash.trim().toLowerCase()
+          : '';
+      const filename = candidateFilename(candidate);
+      const previous = snapshot.get(`${infoHash}:${filename}`) || null;
+      const current = lookupProbedLanguageInfo(infoHash, filename, codecsMap);
+      if (sameProbedLanguageInfo(previous, current)) return false;
+      return requiresProbedReselection(candidate, codecsMap);
+    });
   }
 
   async function handleStream({ type, id, extra }) {
@@ -991,18 +1073,44 @@ function createAddon({
         return { streams: [] };
       }
 
+      const metadataNeededForSelection = Boolean(
+        config.streamInferOriginalLanguage || config.streamTitleFilterEnabled
+      );
+      const metadataPromise =
+        metadataNeededForSelection &&
+        metadata &&
+        typeof metadata.getTitleInfo === 'function'
+          ? Promise.resolve()
+              .then(() => metadata.getTitleInfo({ type, id }))
+              .catch(() => null)
+          : Promise.resolve(null);
       const candidates = await torrentio.getStreams({ type, id });
       if (!candidates.length) {
         logger?.warn?.('No streams returned from stream sources', { type, id });
         return { streams: [] };
       }
 
+      const titleInfo = await metadataPromise;
+      const ignoreTitles =
+        titleInfo && Array.isArray(titleInfo.titles)
+          ? titleInfo.titles.filter((value) => typeof value === 'string')
+          : [];
+      const originalLanguage =
+        config.streamInferOriginalLanguage &&
+        titleInfo &&
+        typeof titleInfo.originalLanguage === 'string' &&
+        config.streamLanguages.includes(titleInfo.originalLanguage)
+          ? titleInfo.originalLanguage
+          : null;
+      const selectionMetadataKey = JSON.stringify([
+        ignoreTitles,
+        originalLanguage,
+        Boolean(config.streamInferOriginalLanguage)
+      ]);
+
       pruneHealth(now());
-      const codecVersion =
-        codecProbe && typeof codecProbe.getVersion === 'function'
-          ? codecProbe.getVersion()
-          : 0;
-      const selectionVersion = `${healthVersion}:${codecVersion}`;
+      const codecVersionAtStart = currentCodecVersion();
+      const baseSelectionVersion = `${healthVersion}:${codecVersionAtStart}:${selectionMetadataKey}`;
       let cachedSelection = selectedCandidatesCache.get(candidates);
       let selectedCandidates;
       const selectCandidates = (codecsMap) =>
@@ -1021,21 +1129,31 @@ function createAddon({
               isUnhealthySwarm(infoHash, filename),
             isSlow: (candidate, infoHash, filename) =>
               isSlowSwarm(infoHash, filename),
-            isLanguageMismatched: (candidate, infoHash, filename) =>
-              isProbedLanguageMismatch(infoHash, filename, codecsMap),
+            getProbedLanguageInfo: (candidate, infoHash, filename) =>
+              lookupProbedLanguageInfo(infoHash, filename, codecsMap),
+            ignoreTitles,
+            originalLanguage,
+            inferOriginalLanguage: Boolean(config.streamInferOriginalLanguage),
             sortKeys: config.streamSortKeys,
             maxResults: config.maxStreams,
             context: { type, id }
           },
           logger
         );
+      const applySelection = (codecsMap) => {
+        selectedCandidates = selectCandidates(codecsMap);
+        cachedSelection = {
+          version: `${healthVersion}:${currentCodecVersion()}:${selectionMetadataKey}`,
+          selectedCandidates
+        };
+        selectedCandidatesCache.set(candidates, cachedSelection);
+        return selectedCandidates;
+      };
 
-      if (cachedSelection && cachedSelection.version === selectionVersion) {
+      if (cachedSelection && cachedSelection.version === baseSelectionVersion) {
         selectedCandidates = cachedSelection.selectedCandidates;
       } else {
-        selectedCandidates = selectCandidates(null);
-        cachedSelection = { version: selectionVersion, selectedCandidates };
-        selectedCandidatesCache.set(candidates, cachedSelection);
+        applySelection(null);
       }
       if (!selectedCandidates.length) {
         return { streams: [] };
@@ -1070,6 +1188,7 @@ function createAddon({
         try {
           codecs = new Map();
           let probeCandidates = buildProbeList();
+          let probedSnapshot = captureProbedSnapshot(selectedCandidates, null);
           if (probeCandidates.length > 0) {
             // Give the top stream a foreground wait only when its metadata is
             // already cached (e.g. by a previous prefetch); cold metadata is
@@ -1092,25 +1211,12 @@ function createAddon({
             }
           }
 
-          const hasMismatch = selectedCandidates.some((candidate) => {
-            const infoHash =
-              typeof candidate?.infoHash === 'string'
-                ? candidate.infoHash.trim().toLowerCase()
-                : '';
-            const filename = candidateFilename(candidate);
-            return isProbedLanguageMismatch(infoHash, filename, codecs);
-          });
-          if (hasMismatch) {
-            selectedCandidates = selectCandidates(codecs);
-            const currentCodecVersion =
-              typeof codecProbe.getVersion === 'function'
-                ? codecProbe.getVersion()
-                : 0;
-            cachedSelection = {
-              version: `${healthVersion}:${currentCodecVersion}`,
-              selectedCandidates
-            };
-            selectedCandidatesCache.set(candidates, cachedSelection);
+          let selectionChanged = false;
+          if (
+            needsProbedReselection(selectedCandidates, codecs, probedSnapshot)
+          ) {
+            applySelection(codecs);
+            selectionChanged = true;
             if (!selectedCandidates.length) {
               logger?.warn?.(
                 'All candidates filtered after probed language check',
@@ -1119,6 +1225,7 @@ function createAddon({
               return { streams: [] };
             }
             probeCandidates = buildProbeList();
+            probedSnapshot = captureProbedSnapshot(selectedCandidates, codecs);
           }
 
           // Start the top prefetch before queuing background codec probes so
@@ -1126,7 +1233,7 @@ function createAddon({
           prefetchSelected(selectedCandidates, { type, id }, prefetchEnabled);
           prefetchStarted = true;
 
-          if (hasMismatch && probeCandidates.length > 0) {
+          if (selectionChanged && probeCandidates.length > 0) {
             const newTop = probeCandidates[0];
             const cachedTop = lookupCodecResult(
               newTop.infoHash,
@@ -1144,6 +1251,23 @@ function createAddon({
               if (probedTop instanceof Map) {
                 for (const [key, value] of probedTop) codecs.set(key, value);
               }
+            }
+            if (
+              needsProbedReselection(selectedCandidates, codecs, probedSnapshot)
+            ) {
+              applySelection(codecs);
+              if (!selectedCandidates.length) {
+                logger?.warn?.(
+                  'All candidates filtered after probed language check',
+                  { type, id }
+                );
+                return { streams: [] };
+              }
+              probeCandidates = buildProbeList();
+              probedSnapshot = captureProbedSnapshot(
+                selectedCandidates,
+                codecs
+              );
             }
           }
 
@@ -1172,18 +1296,51 @@ function createAddon({
           }
 
           if (
-            cachedSelection &&
-            cachedSelection.selectedCandidates === selectedCandidates
+            needsProbedReselection(selectedCandidates, codecs, probedSnapshot)
           ) {
-            const latestCodecVersion =
-              typeof codecProbe.getVersion === 'function'
-                ? codecProbe.getVersion()
-                : 0;
-            cachedSelection = {
-              version: `${healthVersion}:${latestCodecVersion}`,
-              selectedCandidates
-            };
-            selectedCandidatesCache.set(candidates, cachedSelection);
+            applySelection(codecs);
+            if (!selectedCandidates.length) {
+              logger?.warn?.(
+                'All candidates filtered after probed language check',
+                { type, id }
+              );
+              return { streams: [] };
+            }
+            probeCandidates = buildProbeList();
+            const missing = probeCandidates.filter((probeCandidate) => {
+              const key = codecCacheKey(
+                probeCandidate.infoHash,
+                probeCandidate.filename
+              );
+              if (codecs.has(key)) return false;
+              const cached = lookupCodecResult(
+                probeCandidate.infoHash,
+                probeCandidate.filename,
+                codecs
+              );
+              if (cached) {
+                codecs.set(key, cached);
+                return false;
+              }
+              return true;
+            });
+            if (missing.length > 0) {
+              const probed = await codecProbe.probeCandidates(missing, {
+                waitMs: 0
+              });
+              if (probed instanceof Map) {
+                for (const [key, value] of probed) codecs.set(key, value);
+              }
+              for (const probeCandidate of missing) {
+                const key = codecCacheKey(
+                  probeCandidate.infoHash,
+                  probeCandidate.filename
+                );
+                if (!codecs.has(key)) {
+                  codecs.set(key, { status: 'pending' });
+                }
+              }
+            }
           }
         } catch (err) {
           logger?.warn?.('Codec probing failed', {
@@ -1204,6 +1361,8 @@ function createAddon({
         episode,
         maxStreams: config.maxStreams,
         codecs,
+        ignoreTitles,
+        originalLanguage,
         logger
       });
 

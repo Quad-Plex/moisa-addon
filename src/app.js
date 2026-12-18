@@ -57,7 +57,9 @@ function createApp({
 
   const metadata =
     config.cinemetaEnabled &&
-    (config.streamTitleFilterEnabled || comet)
+    (config.streamTitleFilterEnabled ||
+      config.streamInferOriginalLanguage ||
+      comet)
       ? createMetadataService({
           baseUrl: config.cinemetaBase,
           timeoutMs: config.cinemetaTimeoutMs,
@@ -115,6 +117,7 @@ function createApp({
     torrServer,
     streamWarmup,
     codecProbe,
+    metadata,
     logger,
     now
   });

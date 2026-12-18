@@ -41,6 +41,7 @@ test('loadConfig returns validated defaults', () => {
     selfBaseUrl: undefined,
     streamLanguages: ['ger', 'eng'],
     streamAllowUnknownLanguages: false,
+    streamInferOriginalLanguage: true,
     streamLanguageFallbackOnly: false,
     streamMinSeeders: 0,
     streamQualitySeedFloors: {},
@@ -94,6 +95,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
     SELF_BASE_URL: 'https://addon.example/moisa/',
     STREAM_LANGUAGES: 'ger, eng',
     STREAM_ALLOW_UNKNOWN_LANGUAGES: 'false',
+    STREAM_INFER_ORIGINAL_LANGUAGE: 'false',
     STREAM_LANGUAGE_FALLBACK_ONLY: 'true',
     STREAM_MIN_SEEDERS: '3',
     STREAM_QUALITY_SEED_FLOORS: '2160:5, 1440:3, 1080:2, 720:1, sd:1, unknown:0',
@@ -138,6 +140,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.equal(config.selfBaseUrl, 'https://addon.example/moisa');
   assert.deepEqual(config.streamLanguages, ['ger', 'eng']);
   assert.equal(config.streamAllowUnknownLanguages, false);
+  assert.equal(config.streamInferOriginalLanguage, false);
   assert.equal(config.streamLanguageFallbackOnly, true);
   assert.equal(config.streamMinSeeders, 3);
   assert.deepEqual(config.streamQualitySeedFloors, {
@@ -166,11 +169,13 @@ test('loadConfig normalizes language aliases and supports legacy MAX_STREAMS ali
   const config = loadConfig({
     STREAM_LANGUAGES: 'english,de',
     STREAM_ALLOW_UNKNOWN_LANGUAGES: 'yes',
+    STREAM_INFER_ORIGINAL_LANGUAGE: '1',
     STREAM_SORT_KEYS: 'seeders,quality',
     MAX_STREAMS: '7'
   });
   assert.deepEqual(config.streamLanguages, ['eng', 'ger']);
   assert.equal(config.streamAllowUnknownLanguages, true);
+  assert.equal(config.streamInferOriginalLanguage, true);
   assert.deepEqual(config.streamSortKeys, ['seeders', 'quality']);
   assert.equal(config.maxStreams, 7);
 
@@ -277,6 +282,7 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ STREAM_SORT_KEYS: 'quality,quality' }, /duplicate quality/],
     [{ STREAM_SORT_KEYS: ' , ' }, /STREAM_SORT_KEYS must list/],
     [{ STREAM_ALLOW_UNKNOWN_LANGUAGES: 'maybe' }, /must be a boolean/],
+    [{ STREAM_INFER_ORIGINAL_LANGUAGE: 'maybe' }, /must be a boolean/],
     [{ STREAM_LANGUAGE_FALLBACK_ONLY: 'maybe' }, /must be a boolean/],
     [{ STREAM_MIN_SEEDERS: '-1' }, /STREAM_MIN_SEEDERS/],
     [{ STREAM_QUALITY_SEED_FLOORS: '2160:5,4k:6' }, /duplicates the same quality tier/],

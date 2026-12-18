@@ -10,6 +10,75 @@ const MAX_CACHE_ENTRIES = 200;
 const MAX_RESPONSE_BYTES = 256 * 1024;
 const ID_PATTERN = /^tt\d{1,12}$/;
 
+const ENGLISH_COUNTRIES = new Set([
+  'united states',
+  'united states of america',
+  'usa',
+  'us',
+  'united kingdom',
+  'uk',
+  'great britain',
+  'england',
+  'scotland',
+  'wales',
+  'northern ireland',
+  'canada',
+  'australia',
+  'new zealand',
+  'ireland',
+  'republic of ireland'
+]);
+
+const GERMAN_COUNTRIES = new Set([
+  'germany',
+  'west germany',
+  'east germany',
+  'federal republic of germany',
+  'austria',
+  'switzerland',
+  'liechtenstein'
+]);
+
+function normalizeCountryName(value) {
+  let text = String(value || '').toLowerCase();
+  text = text
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/[().]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  text = text.replace(/\b(?:u\s+s\s+a|u\s+s|u\s+k)\b/g, (match) =>
+    match.replace(/\s+/g, '')
+  );
+  return text;
+}
+
+function parseCountries(value) {
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => normalizeCountryName(item))
+      .filter(Boolean);
+  }
+  if (typeof value !== 'string') return [];
+  return value
+    .split(/[,;/]+/)
+    .map((item) => normalizeCountryName(item))
+    .filter(Boolean);
+}
+
+/**
+ * Infer a configured-language original audio track from Cinemeta's country
+ * metadata. Co-productions with an English-speaking country prefer English;
+ * purely German-speaking productions infer German. Other origins stay unknown
+ * so foreign-language films are not admitted by the undetermined-language
+ * fallback.
+ */
+function inferOriginalLanguage(country) {
+  const countries = parseCountries(country);
+  if (countries.some((item) => ENGLISH_COUNTRIES.has(item))) return 'eng';
+  if (countries.some((item) => GERMAN_COUNTRIES.has(item))) return 'ger';
+  return null;
+}
+
 function parseYear(value) {
   if (typeof value === 'number' && Number.isFinite(value)) {
     const year = Math.trunc(value);
@@ -25,9 +94,10 @@ function baseIdOf(id) {
 }
 
 /**
- * Small cached Cinemeta lookup used to reject cross-mapped torrents. It is
+ * Small cached Cinemeta lookup used for Comet year validation, movie
+ * title/original/alias filtering, and original-language inference. It is
  * deliberately fail-open: if metadata cannot be fetched, handlers proceed with
- * no year validation instead of blocking stream responses.
+ * no year/title/language context instead of blocking stream responses.
  */
 function createMetadataService({
   baseUrl = 'https://v3-cinemeta.strem.io',
@@ -100,7 +170,8 @@ function createMetadataService({
         if (trimmed && !titles.includes(trimmed)) titles.push(trimmed);
       }
       const year = parseYear(meta.year) ?? parseYear(meta.releaseInfo);
-      const info = { name, year, titles };
+      const originalLanguage = inferOriginalLanguage(meta.country);
+      const info = { name, year, titles, originalLanguage };
       cacheSet(
         key,
         info,
@@ -148,5 +219,7 @@ function createMetadataService({
 module.exports = {
   DEFAULT_CACHE_TTL_MS,
   createMetadataService,
+  inferOriginalLanguage,
+  parseCountries,
   parseYear
 };

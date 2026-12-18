@@ -31,11 +31,13 @@ function baseConfig(overrides = {}) {
     selfBaseUrl: undefined,
     streamLanguages: ['ger', 'eng'],
     streamAllowUnknownLanguages: false,
+    streamInferOriginalLanguage: true,
     streamLanguageFallbackOnly: false,
     streamMinSeeders: 0,
     streamQualitySeedFloors: {},
     streamHeavyRemuxMinSeeders: 0,
     streamSortKeys: ['quality', 'seeders'],
+    streamTitleFilterEnabled: true,
     streamPrefetchCount: 0,
     streamPrefetchBytes: 0,
     maxStreams: 25,
@@ -2288,4 +2290,677 @@ test('resolvePlayUrl joins an in-flight longer metadata job and resolves after p
     `${baseConfig().torrServerUrl}/stream/Movie.mkv?link=${HASH}&index=4&play`
   );
   await probeJob;
+});
+
+test('buildStremioStreams labels inferred original language when no detected or probed language exists', () => {
+  const streams = buildStremioStreams({
+    candidates: [
+      {
+        infoHash: HASH,
+        name: 'Torrentio\n1080p',
+        title: 'Movie.2026.1080p.WEB-DL\n👤 50',
+        behaviorHints: { filename: 'Movie.mkv' }
+      }
+    ],
+    type: 'movie',
+    id: 'tt1',
+    selfBase: 'http://host',
+    maxStreams: 1,
+    originalLanguage: 'eng',
+    ignoreTitles: ['Movie'],
+    logger: silentLogger()
+  });
+  assert.equal(
+    streams[0].title,
+    'Movie.2026.1080p.WEB-DL\n👤 50\nAudio: 🇬🇧 English (inferred)'
+  );
+});
+
+test('handleStream uses Cinemeta original language for untagged streams and strips movie title words', async () => {
+  const metadataCalls = [];
+  const make = (config, candidates, info) =>
+    createAddon({
+      config: baseConfig({
+        maxStreams: 1,
+        streamPrefetchCount: 0,
+        ...config
+      }),
+      torrentio: { getStreams: async () => candidates },
+      metadata: {
+        getTitleInfo: async (args) => {
+          metadataCalls.push(args);
+          return info;
+        }
+      },
+      torrServer: { resolveFileId: async () => 1 },
+      logger: silentLogger()
+    });
+
+  const inferred = await make(
+    { streamInferOriginalLanguage: true },
+    [
+      {
+        infoHash: HASH,
+        name: 'Torrentio\n1080p',
+        title: 'You.Can.See.Everything.2026.1080p.WEBRip\n👤 100',
+        behaviorHints: { filename: 'You.Can.See.Everything.2026.mkv' }
+      }
+    ],
+    { titles: ['You Can See Everything'], originalLanguage: 'eng' }
+  ).handleStream({
+    type: 'movie',
+    id: 'tt45368240',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(inferred.streams.length, 1);
+  assert.match(inferred.streams[0].title, /Audio: 🇬🇧 English \(inferred\)$/);
+  assert.deepEqual(metadataCalls, [
+    { type: 'movie', id: 'tt45368240' }
+  ]);
+
+  const disabled = await make(
+    { streamInferOriginalLanguage: false },
+    [
+      {
+        infoHash: HASH,
+        name: 'Torrentio\n1080p',
+        title: 'You.Can.See.Everything.2026.1080p.WEBRip\n👤 100',
+        behaviorHints: { filename: 'You.Can.See.Everything.2026.mkv' }
+      }
+    ],
+    { titles: ['You Can See Everything'], originalLanguage: 'eng' }
+  ).handleStream({
+    type: 'movie',
+    id: 'tt45368240',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(disabled, { streams: [] });
+
+  const titleWordFalsePositive = await make(
+    { streamInferOriginalLanguage: false },
+    [
+      {
+        infoHash: HASH,
+        name: 'Torrentio\n1080p',
+        title: 'The German Doctor 2013 1080p WEBRip\n👤 3',
+        behaviorHints: { filename: 'The German Doctor 2013 1080p WEBRip.mkv' }
+      }
+    ],
+    { titles: ['The German Doctor', 'Wakolda'], originalLanguage: null }
+  ).handleStream({
+    type: 'movie',
+    id: 'tt1847746',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(titleWordFalsePositive, { streams: [] });
+
+  const series = await make(
+    { streamInferOriginalLanguage: true },
+    [
+      {
+        infoHash: HASH,
+        name: 'Torrentio\n1080p',
+        title: 'Series.2026.S01E01.1080p.WEB-DL\n👤 20',
+        behaviorHints: { filename: 'Series.S01E01.mkv' }
+      }
+    ],
+    { titles: ['Series'], originalLanguage: 'eng' }
+  ).handleStream({
+    type: 'series',
+    id: 'tt999:1:1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(series.streams.length, 1);
+  assert.deepEqual(metadataCalls[metadataCalls.length - 1], {
+    type: 'series',
+    id: 'tt999:1:1'
+  });
+});
+
+test('handleStream promotes a probed German audio track and ignores metadata-only inference', async () => {
+  const candidate = {
+    infoHash: HASH,
+    name: 'Torrentio\n1080p',
+    title: 'Movie.2026.1080p.WEB-DL\n👤 100',
+    behaviorHints: { filename: 'Movie.mkv' }
+  };
+  const probeCalls = [];
+  const logger = silentLogger();
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 1,
+      streamPrefetchCount: 0,
+      codecProbeWaitMs: 100
+    }),
+    torrentio: { getStreams: async () => [candidate] },
+    metadata: {
+      getTitleInfo: async () => ({
+        titles: ['Movie'],
+        originalLanguage: 'eng'
+      })
+    },
+    torrServer: {
+      hasCachedFileStats: () => true,
+      resolveFileId: async () => 1
+    },
+    codecProbe: {
+      probeCandidates: async (items, options) => {
+        probeCalls.push({ items, options });
+        return new Map(
+          items.map((item) => [
+            `${item.infoHash}:${item.filename}`,
+            {
+              status: 'ok',
+              video: { codec: 'h264', width: 1920, height: 1080 },
+              audio: [
+                { codec: 'ac3', layout: '5.1', language: 'ger' },
+                { codec: 'ac3', layout: '5.1', language: 'eng' }
+              ]
+            }
+          ])
+        );
+      }
+    },
+    logger
+  });
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.match(
+    result.streams[0].title,
+    /Audio: 🇩🇪 German \/ 🇬🇧 English · Video: H\.264 1920x1080 · Audio codec: AC-3 5\.1$/
+  );
+  assert.equal(probeCalls.length, 1);
+  const selectionLogs = logger.entries.filter(
+    (entry) => entry[1] === 'Stream candidates selected'
+  );
+  assert.equal(selectionLogs.length, 2);
+  assert.equal(selectionLogs[0][2].originLanguageInferredCount, 1);
+  assert.equal(selectionLogs[1][2].probedLanguagePromotedCount, 1);
+});
+
+test('handleStream filters a complete probed foreign track even when original language is inferred', async () => {
+  const candidate = {
+    infoHash: HASH,
+    name: 'Torrentio\n1080p',
+    title: 'Movie.2026.1080p.WEB-DL\n👤 100',
+    behaviorHints: { filename: 'Movie.mkv' }
+  };
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 1,
+      streamPrefetchCount: 0,
+      codecProbeWaitMs: 100
+    }),
+    torrentio: { getStreams: async () => [candidate] },
+    metadata: {
+      getTitleInfo: async () => ({
+        titles: ['Movie'],
+        originalLanguage: 'eng'
+      })
+    },
+    torrServer: {
+      hasCachedFileStats: () => true,
+      resolveFileId: async () => 1
+    },
+    codecProbe: {
+      probeCandidates: async (items) =>
+        new Map(
+          items.map((item) => [
+            `${item.infoHash}:${item.filename}`,
+            {
+              status: 'ok',
+              video: { codec: 'h264', width: 1920, height: 1080 },
+              audio: [{ codec: 'ac3', layout: '5.1', language: 'spa' }]
+            }
+          ])
+        )
+    },
+    logger: silentLogger()
+  });
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(result, { streams: [] });
+});
+
+test('handleStream fails open when Cinemeta metadata lookup fails', async () => {
+  const addon = createAddon({
+    config: baseConfig({ maxStreams: 1, streamPrefetchCount: 0 }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: HASH,
+          name: 'Torrentio',
+          title: 'Movie.2026.1080p.WEB-DL.GERMAN\n👤 10\n🇩🇪',
+          behaviorHints: { filename: 'Movie.mkv' }
+        }
+      ]
+    },
+    metadata: {
+      getTitleInfo: async () => {
+        throw new Error('cinemeta down');
+      }
+    },
+    torrServer: { resolveFileId: async () => 1 },
+    logger: silentLogger()
+  });
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.match(result.streams[0].title, /Audio: 🇩🇪 German$/);
+});
+
+test('handleStream invalidates cached selection when Cinemeta metadata recovers', async () => {
+  const candidates = [
+    {
+      infoHash: HASH,
+      name: 'Torrentio\n1080p',
+      title: 'Series.2026.S01E01.1080p.WEB-DL\n👤 20',
+      behaviorHints: { filename: 'Series.S01E01.mkv' }
+    }
+  ];
+  let metadataCalls = 0;
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 1,
+      streamPrefetchCount: 0,
+      streamInferOriginalLanguage: true,
+      streamTitleFilterEnabled: true
+    }),
+    torrentio: { getStreams: async () => candidates },
+    metadata: {
+      getTitleInfo: async () => {
+        metadataCalls += 1;
+        return metadataCalls === 1
+          ? null
+          : { titles: ['Series'], originalLanguage: 'eng' };
+      }
+    },
+    torrServer: { resolveFileId: async () => 1 },
+    logger: silentLogger()
+  });
+  const first = await addon.handleStream({
+    type: 'series',
+    id: 'tt1:1:1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(first, { streams: [] });
+  const second = await addon.handleStream({
+    type: 'series',
+    id: 'tt1:1:1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(second.streams.length, 1);
+  assert.match(second.streams[0].title, /Audio: 🇬🇧 English \(inferred\)$/);
+  assert.equal(metadataCalls, 2);
+});
+
+function createMockCodecProbe(resultsByHash) {
+  const cache = new Map();
+  let version = 0;
+  return {
+    cache,
+    bumpVersion() {
+      version += 1;
+    },
+    completeBackground(infoHash, filename, result) {
+      cache.set(`${infoHash}:${filename}`, result);
+      version += 1;
+    },
+    getCachedResult(infoHash, filename) {
+      return cache.get(`${infoHash}:${filename}`);
+    },
+    getVersion() {
+      return version;
+    },
+    async probeCandidates(items) {
+      const results = new Map();
+      for (const item of items) {
+        const key = `${item.infoHash}:${item.filename}`;
+        if (cache.has(key)) {
+          results.set(key, cache.get(key));
+          continue;
+        }
+        const result = resultsByHash[item.infoHash];
+        if (result) {
+          cache.set(key, result);
+          version += 1;
+          results.set(key, result);
+        } else {
+          results.set(key, { status: 'pending' });
+        }
+      }
+      return results;
+    }
+  };
+}
+
+function okAudio(languages) {
+  return {
+    status: 'ok',
+    video: { codec: 'h264', width: 1920, height: 1080 },
+    audio: languages.map((language) => ({
+      codec: 'ac3',
+      layout: '5.1',
+      language
+    }))
+  };
+}
+
+test('a non-top probed foreign mismatch is filtered on the first and later requests', async () => {
+  const hashA = 'a'.repeat(40);
+  const hashB = 'b'.repeat(40);
+  const candidates = [
+    {
+      infoHash: hashA,
+      name: 'Torrentio\n1080p',
+      title: 'Movie.2026.1080p.WEB-DL.GERMAN\n👤 100\n🇩🇪',
+      behaviorHints: { filename: 'Movie.A.mkv' }
+    },
+    {
+      infoHash: hashB,
+      name: 'Torrentio\n1080p',
+      title: 'Movie.2026.1080p.WEB-DL.ENGLISH\n👤 50\n🇬🇧',
+      behaviorHints: { filename: 'Movie.B.mkv' }
+    }
+  ];
+  const codecProbe = createMockCodecProbe({
+    [hashA]: okAudio(['ger']),
+    [hashB]: okAudio(['spa'])
+  });
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 2,
+      streamPrefetchCount: 0,
+      codecProbeWaitMs: 100
+    }),
+    torrentio: { getStreams: async () => candidates },
+    metadata: {
+      getTitleInfo: async () => ({ titles: ['Movie'], originalLanguage: null })
+    },
+    torrServer: { hasCachedFileStats: () => true, resolveFileId: async () => 1 },
+    codecProbe,
+    logger: silentLogger()
+  });
+  for (let request = 0; request < 2; request += 1) {
+    const result = await addon.handleStream({
+      type: 'movie',
+      id: 'tt1',
+      extra: { _base: 'http://host' }
+    });
+    assert.equal(result.streams.length, 1);
+    assert.equal(new URL(result.streams[0].url).searchParams.get('filename'), 'Movie.A.mkv');
+  }
+});
+
+test('a non-top probed German track promotes the candidate above an English top stream', async () => {
+  const hashA = 'a'.repeat(40);
+  const hashB = 'b'.repeat(40);
+  const candidates = [
+    {
+      infoHash: hashA,
+      name: 'Torrentio\n1080p',
+      title: 'Movie.2026.1080p.WEB-DL.ENGLISH\n👤 100\n🇬🇧',
+      behaviorHints: { filename: 'Movie.A.mkv' }
+    },
+    {
+      infoHash: hashB,
+      name: 'Torrentio\n1080p',
+      title: 'Movie.2026.1080p.WEB-DL\n👤 50',
+      behaviorHints: { filename: 'Movie.B.mkv' }
+    }
+  ];
+  const codecProbe = createMockCodecProbe({
+    [hashA]: okAudio(['eng']),
+    [hashB]: okAudio(['ger'])
+  });
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 2,
+      streamPrefetchCount: 0,
+      codecProbeWaitMs: 100,
+      streamInferOriginalLanguage: true
+    }),
+    torrentio: { getStreams: async () => candidates },
+    metadata: {
+      getTitleInfo: async () => ({ titles: ['Movie'], originalLanguage: 'eng' })
+    },
+    torrServer: { hasCachedFileStats: () => true, resolveFileId: async () => 1 },
+    codecProbe,
+    logger: silentLogger()
+  });
+  for (let request = 0; request < 2; request += 1) {
+    const result = await addon.handleStream({
+      type: 'movie',
+      id: 'tt1',
+      extra: { _base: 'http://host' }
+    });
+    assert.deepEqual(
+      result.streams.map(
+        (stream) => new URL(stream.url).searchParams.get('filename')
+      ),
+      ['Movie.B.mkv', 'Movie.A.mkv']
+    );
+    assert.match(result.streams[0].title, /Audio: 🇩🇪 German/);
+  }
+});
+
+test('selection cache does not stamp newer probe versions without recomputing', async () => {
+  const hashA = 'a'.repeat(40);
+  const hashB = 'b'.repeat(40);
+  const candidates = [
+    {
+      infoHash: hashA,
+      name: 'Torrentio\n1080p',
+      title: 'Movie.2026.1080p.WEB-DL.GERMAN\n👤 100\n🇩🇪',
+      behaviorHints: { filename: 'Movie.A.mkv' }
+    },
+    {
+      infoHash: hashB,
+      name: 'Torrentio\n1080p',
+      title: 'Movie.2026.1080p.WEB-DL.ENGLISH\n👤 50\n🇬🇧',
+      behaviorHints: { filename: 'Movie.B.mkv' }
+    }
+  ];
+  const codecProbe = createMockCodecProbe({
+    [hashA]: okAudio(['ger'])
+  });
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 2,
+      streamPrefetchCount: 0,
+      codecProbeWaitMs: 100
+    }),
+    torrentio: { getStreams: async () => candidates },
+    metadata: {
+      getTitleInfo: async () => ({ titles: ['Movie'], originalLanguage: null })
+    },
+    torrServer: { hasCachedFileStats: () => true, resolveFileId: async () => 1 },
+    codecProbe,
+    logger: silentLogger()
+  });
+  const first = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(
+    first.streams.map((stream) => new URL(stream.url).searchParams.get('filename')),
+    ['Movie.A.mkv', 'Movie.B.mkv']
+  );
+
+  codecProbe.completeBackground(hashB, 'Movie.B.mkv', okAudio(['spa']));
+  const second = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(
+    second.streams.map((stream) => new URL(stream.url).searchParams.get('filename')),
+    ['Movie.A.mkv']
+  );
+});
+
+test('equivalent canonical probe tags do not trigger a redundant reselection', async () => {
+  const candidate = {
+    infoHash: 'a'.repeat(40),
+    name: 'Torrentio\n1080p',
+    title: 'Movie.2026.1080p.WEB-DL.GERMAN\n👤 100\n🇩🇪',
+    behaviorHints: { filename: 'Movie.A.mkv' }
+  };
+  const codecProbe = createMockCodecProbe({
+    [candidate.infoHash]: okAudio(['ger'])
+  });
+  const logger = silentLogger();
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 1,
+      streamPrefetchCount: 0,
+      codecProbeWaitMs: 100
+    }),
+    torrentio: { getStreams: async () => [candidate] },
+    metadata: {
+      getTitleInfo: async () => ({ titles: ['Movie'], originalLanguage: null })
+    },
+    torrServer: { hasCachedFileStats: () => true, resolveFileId: async () => 1 },
+    codecProbe: {
+      getCachedResult: () => ({
+        status: 'ok',
+        video: { codec: 'h264', width: 1920, height: 1080 },
+        audio: [{ codec: 'ac3', layout: '5.1', language: 'deu' }]
+      }),
+      getVersion: () => 3,
+      probeCandidates: async (items) =>
+        new Map(
+          items.map((item) => [
+            `${item.infoHash}:${item.filename}`,
+            {
+              status: 'ok',
+              video: { codec: 'h264', width: 1920, height: 1080 },
+              audio: [{ codec: 'ac3', layout: '5.1', language: 'ger' }]
+            }
+          ])
+        )
+    },
+    logger
+  });
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  const selectionLogs = logger.entries.filter(
+    (entry) => entry[1] === 'Stream candidates selected'
+  );
+  assert.equal(selectionLogs.length, 1);
+});
+
+test('final probed reselection queues a newly backfilled candidate for probing', async () => {
+  const hashA = 'a'.repeat(40);
+  const hashB = 'b'.repeat(40);
+  const hashC = 'c'.repeat(40);
+  const candidates = [
+    {
+      infoHash: hashA,
+      name: 'Torrentio\n1080p',
+      title: 'Movie.2026.1080p.WEB-DL.GERMAN\n👤 100\n🇩🇪',
+      behaviorHints: { filename: 'Movie.A.mkv' }
+    },
+    {
+      infoHash: hashB,
+      name: 'Torrentio\n1080p',
+      title: 'Movie.2026.1080p.WEB-DL.ENGLISH\n👤 80\n🇬🇧',
+      behaviorHints: { filename: 'Movie.B.mkv' }
+    },
+    {
+      infoHash: hashC,
+      name: 'Torrentio\n1080p',
+      title: 'Movie.2026.1080p.WEB-DL.ENGLISH\n👤 20\n🇬🇧',
+      behaviorHints: { filename: 'Movie.C.mkv' }
+    }
+  ];
+  const probeCalls = [];
+  const codecProbe = createMockCodecProbe({
+    [hashA]: okAudio(['ger']),
+    [hashB]: okAudio(['spa'])
+  });
+  const originalProbe = codecProbe.probeCandidates;
+  codecProbe.probeCandidates = async (items, options) => {
+    probeCalls.push(items.map((item) => item.filename));
+    return originalProbe(items, options);
+  };
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 2,
+      streamPrefetchCount: 0,
+      codecProbeWaitMs: 100
+    }),
+    torrentio: { getStreams: async () => candidates },
+    metadata: {
+      getTitleInfo: async () => ({ titles: ['Movie'], originalLanguage: null })
+    },
+    torrServer: { hasCachedFileStats: () => true, resolveFileId: async () => 1 },
+    codecProbe,
+    logger: silentLogger()
+  });
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(
+    result.streams.map(
+      (stream) => new URL(stream.url).searchParams.get('filename')
+    ),
+    ['Movie.A.mkv', 'Movie.C.mkv']
+  );
+  assert.match(result.streams[1].title, /Codec: probing$/);
+  assert.ok(probeCalls.some((files) => files.includes('Movie.C.mkv')));
+});
+
+test('handleStream skips Cinemeta lookup when inference and title filtering are disabled', async () => {
+  let metadataCalls = 0;
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 1,
+      streamPrefetchCount: 0,
+      streamInferOriginalLanguage: false,
+      streamTitleFilterEnabled: false
+    }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: HASH,
+          name: 'Torrentio',
+          title: 'Movie.2026.1080p.WEB-DL.GERMAN\n👤 10\n🇩🇪',
+          behaviorHints: { filename: 'Movie.mkv' }
+        }
+      ]
+    },
+    metadata: {
+      getTitleInfo: async () => {
+        metadataCalls += 1;
+        return { titles: ['Movie'], originalLanguage: 'eng' };
+      }
+    },
+    torrServer: { resolveFileId: async () => 1 },
+    logger: silentLogger()
+  });
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.equal(metadataCalls, 0);
 });

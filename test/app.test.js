@@ -256,3 +256,63 @@ test('createApp wires optional codec probing from environment', () => {
   assert.equal(enabled.config.ffprobePath, '/opt/bin/ffprobe');
   assert.equal(typeof enabled.codecProbe.probeCandidates, 'function');
 });
+
+test('createApp creates Cinemeta metadata for original-language inference and passes it to the addon', async () => {
+  const urls = [];
+  const app = createApp({
+    env: {
+      LOG_LEVEL: 'silent',
+      COMET_ENABLED: 'false',
+      STREAM_TITLE_FILTER_ENABLED: 'false',
+      STREAM_INFER_ORIGINAL_LANGUAGE: 'true',
+      STREAM_PREFETCH_COUNT: '0'
+    },
+    fetchImpl: async (url) => {
+      const requestUrl = String(url);
+      urls.push(requestUrl);
+      if (requestUrl.startsWith('https://torrentio.strem.fun/')) {
+        return jsonResponse({
+          streams: [
+            {
+              infoHash: 'a'.repeat(40),
+              name: 'Torrentio\n1080p',
+              title: 'You.Can.See.Everything.2026.1080p.WEBRip\n👤 100',
+              fileIdx: 0,
+              behaviorHints: { filename: 'You.Can.See.Everything.2026.mkv' }
+            }
+          ]
+        });
+      }
+      if (requestUrl.startsWith('https://v3-cinemeta.strem.io/')) {
+        return jsonResponse({
+          meta: {
+            name: 'You Can See Everything',
+            year: '2026',
+            country: 'United States'
+          }
+        });
+      }
+      throw new Error(`unexpected fetch: ${requestUrl}`);
+    }
+  });
+  assert.ok(app.metadata);
+  const result = await app.addon.handleStream({
+    type: 'movie',
+    id: 'tt45368240',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.match(result.streams[0].title, /Audio: 🇬🇧 English \(inferred\)$/);
+  assert.ok(urls.some((url) => url.includes('/meta/movie/tt45368240.json')));
+
+  const disabled = createApp({
+    env: {
+      LOG_LEVEL: 'silent',
+      COMET_ENABLED: 'false',
+      STREAM_TITLE_FILTER_ENABLED: 'false',
+      STREAM_INFER_ORIGINAL_LANGUAGE: 'false'
+    },
+    fetchImpl: async () => jsonResponse({ streams: [] })
+  });
+  assert.equal(disabled.metadata, null);
+});

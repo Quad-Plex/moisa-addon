@@ -31,11 +31,19 @@ This is the `Quad-Plex/moisa-addon` fork of
   vs TorrServer's 1-based, path-sorted file IDs, plus bounded per-source caches
   with request coalescing.
 - **Language verification:** provider flag catalogues such as
-  `Dual Audio / <20 flags>` are no longer trusted as audio evidence, ffprobe
-  also reads actual audio `language` tags (shown in the `Audio:` line and used
-  to filter out probed mismatches), and movie rows whose release title shares
-  no meaningful token with the Cinemeta title/original/aliases are dropped
-  (fail-open, configurable via `STREAM_TITLE_FILTER_ENABLED`).
+  `Dual Audio / <20 flags>` are not trusted as audio evidence, but long
+  `Multi Audio / <flags>` catalogues on `MULTi` releases are accepted and
+  probed; ffprobe also reads actual audio `language` tags (shown in the `Audio:`
+  line, used to filter complete foreign mismatches, and to promote verified
+  configured-language streams on later listings). Untagged releases of
+  Cinemeta English/German-origin titles (US/UK/CA/AU/NZ/IE or DE/AT/CH/LI,
+  including common aliases; other origins stay unknown) infer their original
+  language from country metadata (`STREAM_INFER_ORIGINAL_LANGUAGE`), while
+  foreign-origin untagged rows stay unknown. Movie-title words, bracketed
+  codes (`[EN]`) and subtitle catalogues are separated from audio evidence, and
+  movie rows whose release title shares no meaningful token with the Cinemeta
+  name/originalName/aliases are dropped (fail-open, configurable via
+  `STREAM_TITLE_FILTER_ENABLED`).
 - **Second source and dedupe union:** Torrentio and Comet are queried in
   parallel (failures of one do not block the other), merged in source order,
   and deduplicated by infoHash + normalized filename before selection. Movie
@@ -45,7 +53,8 @@ This is the `Quad-Plex/moisa-addon` fork of
   releases below smaller encodes in the same language group without dropping
   them.
 - **Configurable stream selection:** language filtering/preference (default
-  German before English), strict preferred-language fallback
+  German before English), original-language inference for untagged releases
+  (`STREAM_INFER_ORIGINAL_LANGUAGE`), strict preferred-language fallback
   (`STREAM_LANGUAGE_FALLBACK_ONLY`), quality and seeder parsing, deterministic
   sorting, minimum-seeder filtering, optional per-resolution seeder floors
   (`STREAM_QUALITY_SEED_FLOORS`) and a heavy 4K-remux seeder threshold
@@ -101,20 +110,24 @@ This is the `Quad-Plex/moisa-addon` fork of
   ranked ahead of English), parses seeders, size and quality from source metadata,
   sorts deterministically, and caps results to 10 by default. Subtitle-only
   markers, inconsistent provider `Dual Audio / <many flags>` catalogues and
-  explicitly foreign-language releases are excluded; releases with no
-  recognizable language marker are excluded by default and can be appended
+  explicitly foreign-language releases are excluded. Untagged releases of
+  English/German-origin titles are classified by their inferred original
+  language (`STREAM_INFER_ORIGINAL_LANGUAGE=true`); other releases with no
+  recognizable language marker remain excluded by default and can be appended
   after known languages with `STREAM_ALLOW_UNKNOWN_LANGUAGES=true`. Movie rows
   whose release title does not resemble the Cinemeta title/original/aliases are
   dropped (fail-open, `STREAM_TITLE_FILTER_ENABLED`). Once ffprobe reports
-  actual audio languages, tracks containing neither configured language are
-  filtered out and the remaining list is backfilled from the next candidate.
+  actual audio languages, complete foreign tracks are filtered out, verified
+  configured-language tracks are promoted, and the remaining list is backfilled
+  from the next candidate.
 - Rewrites each stream's source language-flag line to an explicit audio-only
   line derived from the same dub/audio detector used for filtering, e.g.
   `Audio: 🇩🇪 German / 🇬🇧 English` or `Audio: 🇬🇧 English`. Subtitle-only
   language flags and inconsistent `Dual Audio / <many flags>` catalogues are
   removed from that display line (release titles and other Torrentio metadata
   are kept), and streams with no recognizable audio evidence show
-  `Audio: ❓ Unknown`. When `CODEC_PROBE_ENABLED=true`, actual ffprobe audio
+  `Audio: ❓ Unknown` (or `Audio: 🇬🇧 English (inferred)` when the original
+  language is inferred for an untagged row). When `CODEC_PROBE_ENABLED=true`, actual ffprobe audio
   language tags override the inferred labels when present (e.g.
   `Audio: 🇵🇹 Portuguese / 🇫🇷 French`), and the line continues with the
   probed codecs, e.g. `Audio: 🇩🇪 German / 🇬🇧 English · Video: AV1 10-bit
@@ -183,7 +196,7 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `COMET_CACHE_TTL_MS` | `300000` | Comet result cache TTL in ms; `0` disables caching (`0-3600000`) |
 | `COMET_CACHE_MAX_ENTRIES` | `100` | Maximum cached Comet entries (`1-10000`) |
 | `COMET_CACHE_MAX_BYTES` | `33554432` | Maximum total cached Comet JSON bytes (`1024-268435456`) |
-| `CINEMETA_ENABLED` | `true` | Enable cached Cinemeta movie metadata for Comet year validation and the title/original/alias filter; queried for movie rows when either Comet or `STREAM_TITLE_FILTER_ENABLED` needs it |
+| `CINEMETA_ENABLED` | `true` | Enable cached Cinemeta metadata for Comet year validation, the title/original/alias filter and original-language inference; queried when Comet, `STREAM_TITLE_FILTER_ENABLED` or `STREAM_INFER_ORIGINAL_LANGUAGE` needs it |
 | `CINEMETA_BASE` | `https://v3-cinemeta.strem.io` | Cinemeta service base URL |
 | `CINEMETA_TIMEOUT_MS` | `2500` | Cinemeta request timeout (`100-30000`); failures fail open |
 | `TORRSERVER_URL` | `http://127.0.0.1:8090` | TorrServer URL returned to Stremio in `/play` redirects; absolute URL or root-relative path like `/ts` resolved per request |
@@ -198,7 +211,8 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `CODEC_PROBE_CONCURRENCY` | `4` | Maximum concurrent codec probes/ffprobe processes (`1-16`) |
 | `SELF_BASE_URL` | request `Host` | Optional public base URL for manifest logo and generated `/play` links (e.g. behind a path prefix) |
 | `STREAM_LANGUAGES` | `ger,eng` | Ordered language preference; streams must contain at least one of these audio languages, and the first matching language is always preferred over later ones. Aliases like `german`, `de`, `english`, `en` are accepted and normalized to `ger`/`eng`. |
-| `STREAM_ALLOW_UNKNOWN_LANGUAGES` | `false` | Whether candidates with no language evidence are included after known languages (explicitly foreign-language candidates are still excluded) |
+| `STREAM_INFER_ORIGINAL_LANGUAGE` | `true` | Infer the original audio language of untagged releases from Cinemeta country (`United States`/`United Kingdom`/`Canada`/`Australia`/`New Zealand`/`Ireland`, including common aliases such as `U.S.`, `USA`, `UK` -> `eng`; `Germany`/`Austria`/`Switzerland`/`Liechtenstein`, including `West/East Germany` -> `ger`; other origins stay unknown). Explicit foreign-language rows are never overridden, and this fallback is skipped when `false`. |
+| `STREAM_ALLOW_UNKNOWN_LANGUAGES` | `false` | Whether remaining candidates with no language evidence are included after known languages (explicitly foreign-language candidates are still excluded) |
 | `STREAM_LANGUAGE_FALLBACK_ONLY` | `false` | When `true`, lower-priority languages are only returned if no higher-priority language has candidates left after filtering (e.g. German-only unless no German stream survives, then English as fallback). When `false`, lower-priority languages fill remaining result slots up to `STREAM_MAX_RESULTS`. |
 | `STREAM_MIN_SEEDERS` | `0` | Minimum parsed seeder count required to include a stream (`0-1000000000`). Explicit `👤 0` rows are filtered when >0; rows with no seeder count (Comet) are unknown and pass, then are checked by prefetch health. |
 | `STREAM_QUALITY_SEED_FLOORS` | empty (disabled) | Optional comma-separated `<resolution>:<minimumSeeders>` floors, e.g. `2160:5,1440:3,1080:2,720:1` (aliases: `2160`/`2160p`/`4k`/`uhd`, `1440`/`1440p`, `1080`/`1080p`, `720`/`720p`, `sd`/`480`/`480p`, `unknown`/`other`). Candidates below their tier's floor are demoted below healthy streams in the same language group, not dropped. |
@@ -225,19 +239,27 @@ Moisa are exposed on the same reverse-proxy origin (for example Caddy routes
 
 Stream selection is deterministic and language-first. By default:
 
-1. Only streams advertising German or English audio are kept; subtitle-only
-   markers such as `Sub (Rus Eng Deu Heb)` and `Multi Subs / 🇩🇪` do not count
-   as audio languages. Multi/Dual Audio flags count as audio languages when
-   consistent (a `Dual Audio / 🇬🇧 / 🇩🇪` pair, or a short flag list); provider
-   catalogue lines such as `Dual Audio / <20 flags>` are ignored as ambiguous
-   unless the title/filename explicitly names a language. Candidates with no
+1. Only streams advertising or inferring German or English audio are kept;
+   subtitle-only markers such as `Sub (Rus Eng Deu Heb)` and `Multi Subs / 🇩🇪`
+   do not count as audio languages. Multi/Dual Audio flags count as audio
+   languages when consistent (a `Dual Audio / 🇬🇧 / 🇩🇪` pair, or a short flag
+   list); long `Multi Audio / <flags>` catalogues on `MULTi` releases are
+   accepted, while provider catalogue lines such as `Dual Audio / <20 flags>`
+   are ignored as ambiguous unless the title/filename explicitly names a
+   language. Bracketed codes (`[EN] [EN]`), title words from the film name and
+   `Ingles+Subs` / `+ ENG + Sub` audio markers are parsed correctly, and
+   bracket/subtitle catalogues are kept out of audio evidence. Untagged rows of
+   configured-language-origin titles are classified by the inferred original
+   language (`STREAM_INFER_ORIGINAL_LANGUAGE=true`); other candidates with no
    recognizable language are excluded unless
-   `STREAM_ALLOW_UNKNOWN_LANGUAGES=true`; explicitly foreign-language releases
-   without German/English remain excluded. Movie rows whose parsed release
-   title shares no meaningful token with the Cinemeta title/original/aliases
-   are dropped before selection (`STREAM_TITLE_FILTER_ENABLED`), and probed
-   audio tracks with no configured language are filtered out once cached
-   (backfilling from the next candidate).
+   `STREAM_ALLOW_UNKNOWN_LANGUAGES=true`. Explicitly foreign-language releases
+   without German/English remain excluded. Movie rows whose parsed release title
+   shares no meaningful token with the Cinemeta name/originalName/aliases are
+   dropped before selection (`STREAM_TITLE_FILTER_ENABLED`). Complete probed
+   audio tracks with no configured language are filtered out, probed
+   configured-language tracks promote the candidate (only candidates admitted
+   by metadata/inference/unknown fallback are probed; foreign-tagged rows are
+   filtered before probing), and the list backfills from the next candidate.
 2. Groups follow `STREAM_LANGUAGES` order (`ger` before `eng` by default).
    Streams containing the first preferred language, even when they also contain
    English or other tracks, rank ahead of streams that only contain later
@@ -291,12 +313,16 @@ Subtitle clauses (`Sub (...)`, `Subs: ...`, `German.Subs`, `ENG SUB`,
 `Multi Subs / …`, and similar forms) are never treated as audio languages.
 Plain flags are trusted when corroborated by audio-language text, or when a
 single plain flag is the only language evidence; multi-language plain flag rows
-without audio text are treated as ambiguous. Untagged/ambiguous releases cannot
-be verified as German/English, so they are omitted by default; set
-`STREAM_ALLOW_UNKNOWN_LANGUAGES=true` to append them after known German/English
-results (explicitly foreign-language releases stay excluded). Language-name
-tokens in a movie's own title are a heuristic limitation (for example a film
-whose title contains a language word).
+without audio text are treated as ambiguous. Untagged releases of US/UK/CA/AU/
+NZ/Irish titles infer `eng`, and purely German-speaking (DE/AT/CH/LI) titles
+infer `ger`, unless `STREAM_INFER_ORIGINAL_LANGUAGE=false`; other untagged
+releases are omitted by default. Set `STREAM_ALLOW_UNKNOWN_LANGUAGES=true` to append
+remaining unknown rows after known German/English results (explicitly
+foreign-language releases stay excluded). Language words from the film's own
+Cinemeta title/original/aliases are stripped from release text before detection,
+and title/tag parser regressions cover The French Connection, The German
+Doctor, `[EN] [EN]`, `Ingles+Subs`, Black Clover subtitle catalogues and
+Multi Audio `MULTi` rows.
 
 ### Behaviour and safety
 
@@ -452,7 +478,8 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `TORRSERVER_INTERNAL_URL` (defaults to `http://torrserver:8090`),
 `TORRSERVER_POLL_INTERVAL_MS`, `TORRSERVER_PLAY_METADATA_WAIT_MS`,
 `SELF_BASE_URL`, `STREAM_LANGUAGES`,
-`STREAM_ALLOW_UNKNOWN_LANGUAGES`, `STREAM_LANGUAGE_FALLBACK_ONLY`,
+`STREAM_INFER_ORIGINAL_LANGUAGE`, `STREAM_ALLOW_UNKNOWN_LANGUAGES`,
+`STREAM_LANGUAGE_FALLBACK_ONLY`,
 `STREAM_MIN_SEEDERS`, `STREAM_QUALITY_SEED_FLOORS`,
 `STREAM_HEAVY_REMUX_MIN_SEEDERS`, `STREAM_SIZE_DEMOTION_GB`,
 `STREAM_SOURCE_GRACE_MS`, `STREAM_SORT_KEYS`, `STREAM_MAX_RESULTS` (plus legacy `MAX_STREAMS` when

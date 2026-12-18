@@ -4,9 +4,72 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   createMetadataService,
+  inferOriginalLanguage,
+  parseCountries,
   parseYear
 } = require('../src/services/metadata');
 const { jsonResponse, silentLogger } = require('./helpers');
+
+test('parseCountries and inferOriginalLanguage map configured-language origins', () => {
+  assert.deepEqual(parseCountries('United States, Canada'), [
+    'united states',
+    'canada'
+  ]);
+  assert.deepEqual(parseCountries(['Germany', 'United States']), [
+    'germany',
+    'united states'
+  ]);
+  assert.equal(inferOriginalLanguage('United States'), 'eng');
+  assert.equal(inferOriginalLanguage('U.S.'), 'eng');
+  assert.equal(inferOriginalLanguage('U.S.A.'), 'eng');
+  assert.equal(inferOriginalLanguage('United Kingdom (UK)'), 'eng');
+  assert.equal(inferOriginalLanguage('United Kingdom, France, United States'), 'eng');
+  assert.equal(inferOriginalLanguage('Germany'), 'ger');
+  assert.equal(inferOriginalLanguage('Austria'), 'ger');
+  assert.equal(inferOriginalLanguage('Liechtenstein'), 'ger');
+  assert.equal(inferOriginalLanguage('Germany, United States'), 'eng');
+  assert.equal(inferOriginalLanguage('Spain'), null);
+  assert.equal(inferOriginalLanguage('Japan'), null);
+  assert.equal(inferOriginalLanguage(undefined), null);
+});
+
+test('createMetadataService infers originalLanguage from Cinemeta country', async () => {
+  const metaByUrl = {
+    'https://meta.example/meta/movie/tt1.json': {
+      name: 'US Film',
+      year: '2026',
+      country: 'United States'
+    },
+    'https://meta.example/meta/movie/tt2.json': {
+      name: 'German Film',
+      year: '2026',
+      country: 'Germany'
+    },
+    'https://meta.example/meta/movie/tt3.json': {
+      name: 'Spanish Film',
+      year: '2026',
+      country: 'Spain'
+    }
+  };
+  const service = createMetadataService({
+    baseUrl: 'https://meta.example',
+    timeoutMs: 1000,
+    fetchImpl: async (url) => jsonResponse({ meta: metaByUrl[url] }),
+    logger: silentLogger()
+  });
+  assert.equal(
+    (await service.getTitleInfo({ type: 'movie', id: 'tt1' })).originalLanguage,
+    'eng'
+  );
+  assert.equal(
+    (await service.getTitleInfo({ type: 'movie', id: 'tt2' })).originalLanguage,
+    'ger'
+  );
+  assert.equal(
+    (await service.getTitleInfo({ type: 'movie', id: 'tt3' })).originalLanguage,
+    null
+  );
+});
 
 test('parseYear extracts a four-digit year from strings or numbers', () => {
   assert.equal(parseYear('2002'), 2002);
@@ -45,7 +108,8 @@ test('createMetadataService fetches, caches and normalizes Cinemeta movie info',
   assert.deepEqual(info, {
     name: 'Harry Potter and the Chamber of Secrets',
     year: 2002,
-    titles: ['Harry Potter and the Chamber of Secrets']
+    titles: ['Harry Potter and the Chamber of Secrets'],
+    originalLanguage: null
   });
   assert.equal(cached, info);
   assert.deepEqual(urls, ['https://meta.example/meta/movie/tt0295297.json']);
@@ -91,7 +155,12 @@ test('createMetadataService uses releaseInfo fallback and strips series episode 
   });
 
   const info = await service.getTitleInfo({ type: 'series', id: 'tt123:2:5' });
-  assert.deepEqual(info, { name: 'Series', year: 2011, titles: ['Series'] });
+  assert.deepEqual(info, {
+    name: 'Series',
+    year: 2011,
+    titles: ['Series'],
+    originalLanguage: null
+  });
   assert.deepEqual(urls, ['https://meta.example/meta/series/tt123.json']);
 });
 

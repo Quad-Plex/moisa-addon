@@ -352,7 +352,7 @@ test('detectAudioLanguages handles subtitle punctuation/variants and Spanish/Eng
       behaviorHints: { filename: 'Matrix.4Kremux.mkv' }
     })
   );
-  assert.equal(spanishRelease.languages.has('eng'), false);
+  assert.equal(spanishRelease.languages.has('eng'), true);
   assert.equal(spanishRelease.hasSignal, true);
 });
 
@@ -1030,5 +1030,380 @@ test('oversize candidates are demoted below smaller healthy streams', () => {
       'GER-4K-AV1-3.8GB',
       'GER-1080p-HEVC-2.7GB'
     ]
+  );
+});
+
+test('detectAudioLanguages handles bracketed codes, title words and subtitle catalogues', () => {
+  const repeatedBracket = detectAudioLanguages(
+    candidate({
+      title:
+        'National Lampoons Christmas Vacation (1989) (WEBDL-2160p h265 DV HDR10 EAC3 5.1 [EN] [EN]) MrPanda\n👤 10',
+      behaviorHints: { filename: 'Christmas.Vacation.mkv' }
+    })
+  );
+  assert.equal(repeatedBracket.languages.has('eng'), true);
+
+  const bracketCodes = detectAudioLanguages(
+    candidate({
+      title: 'Movie.2024.1080p [IT]\n👤 5',
+      behaviorHints: { filename: 'Movie.mkv' }
+    })
+  );
+  assert.equal(bracketCodes.languages.has('other'), true);
+  assert.equal(bracketCodes.hasSignal, true);
+
+  const lowercaseBracket = detectAudioLanguages(
+    candidate({
+      title: 'Movie.2024.1080p [en]\n👤 5',
+      behaviorHints: { filename: 'Movie.mkv' }
+    })
+  );
+  assert.equal(lowercaseBracket.languages.has('eng'), true);
+
+  const countryBracket = detectAudioLanguages(
+    candidate({
+      title: 'Movie.2024.1080p [UK]\n👤 5',
+      behaviorHints: { filename: 'Movie.mkv' }
+    })
+  );
+  assert.equal(countryBracket.hasSignal, false);
+
+  const bracketPairOnly = detectAudioLanguages(
+    candidate({
+      title: 'Movie.2024.1080p [ES-EN]\n👤 5',
+      behaviorHints: { filename: 'Movie.mkv' }
+    })
+  );
+  assert.equal(bracketPairOnly.hasSignal, false);
+
+  const blackClover = detectAudioLanguages(
+    candidate({
+      name: 'Torrentio\n1080p',
+      title:
+        '[Erai-raws] Black Clover (TV) - 001 ~ 170 [1080p][BATCH][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER]\n👤 6',
+      behaviorHints: { filename: 'Black.Clover.mkv' }
+    })
+  );
+  assert.equal(blackClover.languages.has('eng'), false);
+  assert.equal(blackClover.languages.has('ger'), false);
+  assert.equal(blackClover.hasSignal, false);
+
+  const castellanoInglesSubs = detectAudioLanguages(
+    candidate({
+      name: 'Torrentio\n4k HDR',
+      title:
+        'Dune [4K UHDremux][2160p][HDR10][AC3 5.1 Castellano-TrueHD 7.1-Ingles+Subs][ES-EN]\n' +
+        '👤 22 💾 68.65 GB ⚙️ MejorTorrent\n🇬🇧 / 🇪🇸',
+      behaviorHints: { filename: 'Dune.mkv' }
+    })
+  );
+  assert.equal(castellanoInglesSubs.languages.has('eng'), true);
+  assert.equal(castellanoInglesSubs.languages.has('other'), true);
+
+  const plusEngSub = detectAudioLanguages(
+    candidate({
+      name: 'Torrentio\n4k',
+      title:
+        'Рождественские каникулы / National Lampoon\'s Christmas Vacation [1989 BDRemux 1080p] Dub + MVO + AVO (Карповский) + UKR (1+1) + ENG + Sub\n' +
+        '👤 5 💾 14.23 GB ⚙️ Rutracker\n🇬🇧 / 🇷🇺 / 🇺🇦',
+      behaviorHints: { filename: 'Christmas.mkv' }
+    })
+  );
+  assert.equal(plusEngSub.languages.has('eng'), true);
+
+  for (const title of [
+    'Movie.2024.1080p.ENG-SUB\n👤 5',
+    'Movie.2024.1080p.German-Subs\n👤 5',
+    'Movie.2024.1080p.GERMAN-SUBBED\n👤 5'
+  ]) {
+    const subtitleSuffix = detectAudioLanguages(
+      candidate({
+        title,
+        behaviorHints: { filename: 'Movie.mkv' }
+      })
+    );
+    assert.equal(subtitleSuffix.hasSignal, false, title);
+  }
+});
+
+test('detectAudioLanguages strips Cinemeta movie titles before language detection', () => {
+  const frenchConnection = candidate({
+    name: 'Torrentio\n1080p',
+    title:
+      'The.French.Connection.1971.REMASTERED.1080p.BluRay.H264-GoodFilm\n👤 168',
+    behaviorHints: {
+      filename: 'The.French.Connection.1971.REMASTERED.1080p.BluRay.H264-GoodFilm.mkv'
+    }
+  });
+  assert.equal(detectAudioLanguages(frenchConnection).languages.has('other'), true);
+  assert.equal(
+    detectAudioLanguages(frenchConnection, {
+      ignoreTitles: ['The French Connection']
+    }).hasSignal,
+    false
+  );
+
+  const frenchRelease = candidate({
+    title: 'The.French.Connection.1971.1080p.FRENCH.BluRay\n👤 5',
+    behaviorHints: {
+      filename: 'The.French.Connection.1971.1080p.FRENCH.BluRay.mkv'
+    }
+  });
+  assert.equal(
+    detectAudioLanguages(frenchRelease, {
+      ignoreTitles: ['The French Connection']
+    }).languages.has('other'),
+    true
+  );
+
+  const germanDoctor = candidate({
+    title: 'The German Doctor 2013 1080p WEBRip\n👤 3',
+    behaviorHints: { filename: 'The German Doctor 2013 1080p WEBRip.mkv' }
+  });
+  assert.equal(detectAudioLanguages(germanDoctor).languages.has('ger'), true);
+  assert.equal(
+    detectAudioLanguages(germanDoctor, {
+      ignoreTitles: ['The German Doctor', 'Wakolda']
+    }).hasSignal,
+    false
+  );
+
+  const titleIsLanguage = candidate({
+    title: 'English.2024.1080p.ENGLISH.BluRay\n👤 20',
+    behaviorHints: { filename: 'English.2024.1080p.ENGLISH.BluRay.mkv' }
+  });
+  assert.equal(
+    detectAudioLanguages(titleIsLanguage, { ignoreTitles: ['English'] })
+      .languages.has('eng'),
+    true
+  );
+
+  const apostropheTitle = candidate({
+    title: 'Schindlers.List.1993.1080p.GERMAN.BluRay\n👤 20',
+    behaviorHints: { filename: 'Schindlers.List.1993.1080p.GERMAN.BluRay.mkv' }
+  });
+  const apostropheDetected = detectAudioLanguages(apostropheTitle, {
+    ignoreTitles: ["Schindler's List"]
+  });
+  assert.equal(apostropheDetected.languages.has('ger'), true);
+});
+
+test('detectAudioLanguages trusts verified Multi Audio catalogues only on MULTi releases', () => {
+  const multiAudio = detectAudioLanguages(
+    candidate({
+      name: 'Torrentio\n4k',
+      title:
+        'Project.Hail.Mary.2026.1080p.BluRay.Remux.MULTi.TrueHD.Atmos.H264-BTM\n' +
+        '👤 217 💾 40.19 GB ⚙️ ThePirateBay\n' +
+        'Multi Audio / 🇬🇧 / 🇯🇵 / 🇷🇺 / 🇮🇹 / 🇵🇹 / 🇪🇸 / 🇰🇷 / 🇨🇳 / 🇫🇷 / 🇩🇪 / 🇳🇱 / 🇮🇳 / 🇵🇱 / 🇨🇿 / 🇭🇺 / 🇧🇬 / 🇭🇷 / 🇩🇰 / 🇸🇪 / 🇳🇴 / 🇹🇷 / 🇸🇦 / 🇮🇱 / 🇮🇩 / 🇹🇭',
+      behaviorHints: {
+        filename:
+          'Project.Hail.Mary.2026.1080p.BluRay.Remux.MULTi.TrueHD.Atmos.H264-BTM.mkv'
+      }
+    })
+  );
+  assert.equal(multiAudio.untrustedFlagEvidence, false);
+  assert.equal(multiAudio.languages.has('eng'), true);
+  assert.equal(multiAudio.languages.has('ger'), true);
+
+  const longMultiWithoutMultiRelease = detectAudioLanguages(
+    candidate({
+      title:
+        'Movie 2026 1080p\nMulti Audio / 🇬🇧 / 🇯🇵 / 🇮🇹 / 🇵🇹 / 🇪🇸 / 🇰🇷 / 🇫🇷 / 🇩🇪',
+      behaviorHints: { filename: 'Movie.2026.mkv' }
+    })
+  );
+  assert.equal(longMultiWithoutMultiRelease.untrustedFlagEvidence, true);
+  assert.equal(longMultiWithoutMultiRelease.hasSignal, false);
+});
+
+test('selectStreamCandidates infers original language for untagged candidates only', () => {
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'german-low',
+      title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 20\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'untagged-high',
+      title: 'Movie.2024.2160p.WEB-DL\n👤 500'
+    }),
+    candidate({
+      infoHash: HASH('3'),
+      name: 'tagged-other-high',
+      title: 'Movie.2024.2160p.WEB-DL.SPANISH\n👤 800\n🇪🇸'
+    })
+  ];
+  const options = {
+    languages: ['ger', 'eng'],
+    sortKeys: ['quality', 'seeders'],
+    maxResults: 10,
+    originalLanguage: 'eng'
+  };
+  const withoutInference = selectStreamCandidates(
+    candidates,
+    { ...options, inferOriginalLanguage: false },
+    silentLogger()
+  );
+  assert.deepEqual(
+    withoutInference.map((item) => item.name),
+    ['german-low']
+  );
+
+  const logger = silentLogger();
+  const withInference = selectStreamCandidates(
+    candidates,
+    { ...options, inferOriginalLanguage: true },
+    logger
+  );
+  assert.deepEqual(
+    withInference.map((item) => item.name),
+    ['german-low', 'untagged-high']
+  );
+  const summary = logger.entries.find(
+    (entry) => entry[1] === 'Stream candidates selected'
+  );
+  assert.equal(summary[2].originLanguageInferredCount, 1);
+
+  const foreignOrigin = selectStreamCandidates(
+    candidates,
+    { ...options, inferOriginalLanguage: true, originalLanguage: null },
+    silentLogger()
+  );
+  assert.deepEqual(
+    foreignOrigin.map((item) => item.name),
+    ['german-low']
+  );
+});
+
+test('selectStreamCandidates promotes probed configured languages and filters complete mismatches', () => {
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'german-low',
+      title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 100\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'mismatch-high',
+      title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 50\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('3'),
+      name: 'probed-high',
+      title: 'Movie.2024.2160p.WEB-DL\n👤 10'
+    }),
+    candidate({
+      infoHash: HASH('4'),
+      name: 'untagged-inferred-high',
+      title: 'Movie.2024.2160p.WEB-DL\n👤 500'
+    }),
+    candidate({
+      infoHash: HASH('5'),
+      name: 'english-low',
+      title: 'Movie.2024.1080p.WEB-DL.ENGLISH\n👤 5\n🇬🇧'
+    }),
+    candidate({
+      infoHash: HASH('6'),
+      name: 'untagged-inferred-low',
+      title: 'Movie.2024.1080p.WEB-DL\n👤 20'
+    }),
+    candidate({
+      infoHash: HASH('7'),
+      name: 'incomplete-probe-high',
+      title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 30\n🇩🇪'
+    })
+  ];
+  const probed = new Map([
+    [HASH('2'), { languages: ['por', 'fra'], complete: true }],
+    [HASH('3'), { languages: ['ger', 'eng'], complete: true }],
+    [HASH('4'), { languages: ['fra'], complete: true }],
+    [HASH('7'), { languages: ['por'], complete: false }]
+  ]);
+  const logger = silentLogger();
+  const result = selectStreamCandidates(
+    candidates,
+    {
+      languages: ['ger', 'eng'],
+      sortKeys: ['quality', 'seeders'],
+      maxResults: 10,
+      originalLanguage: 'eng',
+      inferOriginalLanguage: true,
+      getProbedLanguageInfo: (_candidate, infoHash) =>
+        probed.get(infoHash) || null
+    },
+    logger
+  );
+  assert.deepEqual(
+    result.map((item) => item.name),
+    [
+      'probed-high',
+      'german-low',
+      'incomplete-probe-high',
+      'untagged-inferred-low',
+      'english-low'
+    ]
+  );
+  const summary = logger.entries.find(
+    (entry) => entry[1] === 'Stream candidates selected'
+  );
+  assert.equal(summary[2].probedLanguageFilteredCount, 2);
+  assert.equal(summary[2].probedLanguagePromotedCount, 1);
+  assert.equal(summary[2].originLanguageInferredCount, 1);
+});
+
+test('detectAudioLanguages strips repeated title occurrences across filename path segments', () => {
+  const repeatedPathTitle = candidate({
+    title: 'The German Doctor 2013 1080p WEBRip\n👤 3',
+    behaviorHints: {
+      filename: 'The.German.Doctor/The.German.Doctor.2013.mkv'
+    }
+  });
+  assert.equal(
+    detectAudioLanguages(repeatedPathTitle, {
+      ignoreTitles: ['The German Doctor', 'Wakolda']
+    }).hasSignal,
+    false
+  );
+
+  const repeatedSingleWord = candidate({
+    title: 'Movie.2024.1080p.WEB-DL\n👤 3',
+    behaviorHints: {
+      filename: 'English/English.2024.1080p.ENGLISH.mkv'
+    }
+  });
+  assert.equal(
+    detectAudioLanguages(repeatedSingleWord, { ignoreTitles: ['English'] })
+      .languages.has('eng'),
+    true
+  );
+});
+
+test('detectAudioLanguages caps ignore-title token and character lengths', () => {
+  const manyTokensTitle = Array.from(
+    { length: 33 },
+    (_, index) => `word${index}`
+  ).join(' ');
+  const longCharTitle = 'a'.repeat(300);
+  const c1 = candidate({
+    title: `${manyTokensTitle} GERMAN\n👤 5`,
+    behaviorHints: { filename: 'Movie.mkv' }
+  });
+  assert.equal(
+    detectAudioLanguages(c1, { ignoreTitles: [manyTokensTitle] }).languages.has(
+      'ger'
+    ),
+    true
+  );
+  const c2 = candidate({
+    title: `${longCharTitle} GERMAN\n👤 5`,
+    behaviorHints: { filename: 'Movie.mkv' }
+  });
+  assert.equal(
+    detectAudioLanguages(c2, { ignoreTitles: [longCharTitle] }).languages.has(
+      'ger'
+    ),
+    true
   );
 });

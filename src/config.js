@@ -360,6 +360,11 @@ function loadConfig(env = process.env) {
       'STREAM_ALLOW_UNKNOWN_LANGUAGES',
       false
     ),
+    streamInferOriginalLanguage: parseBoolean(
+      env,
+      'STREAM_INFER_ORIGINAL_LANGUAGE',
+      true
+    ),
     streamLanguageFallbackOnly: parseBoolean(
       env,
       'STREAM_LANGUAGE_FALLBACK_ONLY',
