@@ -12,6 +12,11 @@ const {
   selectStreamCandidates
 } = require('../services/streamSelector');
 const { codecCacheKey } = require('../services/codecProbe');
+const {
+  canonicalAudioLanguageTag,
+  formatAudioLanguageTag,
+  normalizeAudioLanguageTag
+} = require('../utils/languages');
 
 const MAX_FILE_INDEX = 100000;
 const PREFETCH_TTL_MS = 20_000;
@@ -19,15 +24,15 @@ const PREFETCH_CACHE_LIMIT = 100;
 const SWARM_HEALTH_TTL_MS = 5 * 60_000;
 const SWARM_HEALTH_CACHE_LIMIT = 300;
 const SWARM_TIMEOUT_THRESHOLD = 2;
+const SWARM_SLOW_TIMEOUT_THRESHOLD = 2;
 const PREFETCH_MAX_CONCURRENCY = 2;
 const PREFETCH_QUEUE_LIMIT = 64;
+const LATE_PREFETCH_MAX_CONCURRENCY = 2;
+const LATE_PREFETCH_QUEUE_LIMIT = 32;
+const LATE_PREFETCH_QUEUE_TTL_MS = PREFETCH_TTL_MS;
 const WARMUP_MAX_CONCURRENCY = 2;
 const WARMUP_QUEUE_LIMIT = 32;
 const FLAG_CHAR_REGEX = /[\u{1F1E6}-\u{1F1FF}]{2}/u;
-const AUDIO_LANGUAGE_LABELS = Object.freeze([
-  ['ger', '🇩🇪 German'],
-  ['eng', '🇬🇧 English']
-]);
 
 const MANIFEST = Object.freeze({
   id: 'org.stremio.moisa.addon',
@@ -125,11 +130,58 @@ function formatCodecSummary(codec) {
   return ` · ${parts.join(' · ')}`;
 }
 
+function probedAudioLanguageInfo(codec) {
+  if (
+    !codec ||
+    codec.status !== 'ok' ||
+    !Array.isArray(codec.audio) ||
+    codec.audio.length === 0
+  ) {
+    return null;
+  }
+  const languages = [];
+  let untagged = false;
+  for (const stream of codec.audio) {
+    const language = normalizeAudioLanguageTag(stream && stream.language);
+    if (!language) {
+      untagged = true;
+      continue;
+    }
+    if (!languages.includes(language)) languages.push(language);
+  }
+  if (languages.length === 0) return null;
+  return { languages, complete: !untagged };
+}
+
+function probedAudioMatchesLanguages(languages, configuredLanguages) {
+  if (!Array.isArray(languages) || languages.length === 0) return null;
+  const configured = Array.isArray(configuredLanguages)
+    ? configuredLanguages
+    : [];
+  return languages.some((language) =>
+    configured.includes(canonicalAudioLanguageTag(language))
+  );
+}
+
 function formatAudioLine(candidate, codec) {
+  const probed = probedAudioLanguageInfo(codec);
+  if (probed) {
+    const labels = [];
+    for (const language of probed.languages) {
+      const label = formatAudioLanguageTag(language);
+      if (label && !labels.includes(label)) labels.push(label);
+    }
+    if (labels.length > 0) {
+      return `Audio: ${labels.join(' / ')}${formatCodecSummary(codec)}`;
+    }
+  }
   const detected = detectAudioLanguages(candidate);
   const labels = [];
-  for (const [language, label] of AUDIO_LANGUAGE_LABELS) {
-    if (detected.languages.has(language)) labels.push(label);
+  for (const language of ['ger', 'eng']) {
+    if (detected.languages.has(language)) {
+      const label = formatAudioLanguageTag(language);
+      if (label && !labels.includes(label)) labels.push(label);
+    }
   }
   const base =
     labels.length > 0
@@ -298,11 +350,14 @@ function createAddon({
   const prefetchedAt = new Map();
   const prefetchQueue = [];
   const prefetchKeysInFlight = new Set();
+  const lateQueue = [];
+  const lateKeysInFlight = new Set();
   const warmupQueue = [];
   const warmupKeysInFlight = new Set();
   const processedHealthResults = new WeakSet();
   const swarmHealth = new Map();
   let activePrefetches = 0;
+  let activeLate = 0;
   let activeWarmups = 0;
   let healthVersion = 0;
 
@@ -339,6 +394,35 @@ function createAddon({
     prefetchQueue.push({ key, timestamp, task });
     drainPrefetchQueue();
     return true;
+  }
+
+  function drainLateQueue() {
+    while (activeLate < LATE_PREFETCH_MAX_CONCURRENCY && lateQueue.length > 0) {
+      const item = lateQueue.shift();
+      if (!item) break;
+      if (now() - item.timestamp >= LATE_PREFETCH_QUEUE_TTL_MS) {
+        lateKeysInFlight.delete(item.key);
+        continue;
+      }
+      activeLate += 1;
+      Promise.resolve()
+        .then(item.task)
+        .catch(() => {})
+        .then(() => {
+          activeLate -= 1;
+          lateKeysInFlight.delete(item.key);
+          drainLateQueue();
+        });
+    }
+  }
+
+  function enqueueLatePrefetch(key, timestamp, task) {
+    if (lateKeysInFlight.has(key)) return 'duplicate';
+    if (lateQueue.length >= LATE_PREFETCH_QUEUE_LIMIT) return 'full';
+    lateKeysInFlight.add(key);
+    lateQueue.push({ key, timestamp, task });
+    drainLateQueue();
+    return 'queued';
   }
 
   function drainWarmupQueue() {
@@ -385,13 +469,28 @@ function createAddon({
     return `${infoHash}:${normalizeFilenameHint(filename)}`;
   }
 
+  function deleteHealthEntry(key, entry = swarmHealth.get(key)) {
+    if (!entry) return;
+    swarmHealth.delete(key);
+    if (entry.healthy === false || entry.slow === true) healthVersion += 1;
+  }
+
   function pruneHealth(timestamp) {
     for (const [key, entry] of swarmHealth) {
       if (timestamp - entry.checkedAt >= SWARM_HEALTH_TTL_MS) {
-        swarmHealth.delete(key);
-        if (entry.healthy === false) healthVersion += 1;
+        deleteHealthEntry(key, entry);
       }
     }
+  }
+
+  function getHealthEntry(key) {
+    const entry = swarmHealth.get(key);
+    if (!entry) return null;
+    if (now() - entry.checkedAt >= SWARM_HEALTH_TTL_MS) {
+      deleteHealthEntry(key, entry);
+      return null;
+    }
+    return entry;
   }
 
   function evaluateSwarmHealth(existing, { id, status }, timestamp) {
@@ -403,77 +502,130 @@ function createAddon({
     if (id !== null && id !== undefined) {
       return {
         healthy: true,
+        slow: false,
         reason: 'metadata_ok',
         timeoutCount: 0,
+        peerTimeoutCount: 0,
+        noPeerTimeoutCount: 0,
         ...peers
       };
     }
 
     if (!status) {
       if (existing && existing.reason && String(existing.reason).startsWith('metadata_timeout')) {
-        return { ...existing, lastTimeoutAt: timestamp };
+        return {
+          ...existing,
+          slow: existing.slow === true,
+          peerTimeoutCount: Number(existing.peerTimeoutCount) || 0,
+          noPeerTimeoutCount: Number(existing.noPeerTimeoutCount) || 0,
+          lastTimeoutAt: timestamp
+        };
       }
       if (existing && (existing.healthy === true || existing.healthy === false)) {
-        return { ...existing, lastTimeoutAt: timestamp };
+        return {
+          ...existing,
+          slow: existing.slow === true,
+          peerTimeoutCount: Number(existing.peerTimeoutCount) || 0,
+          noPeerTimeoutCount: Number(existing.noPeerTimeoutCount) || 0,
+          lastTimeoutAt: timestamp
+        };
       }
       return {
         healthy: null,
+        slow: false,
         reason: 'metadata_unavailable',
         timeoutCount: 0,
+        peerTimeoutCount: 0,
+        noPeerTimeoutCount: 0,
         ...peers
       };
     }
 
+    const existingPeerCount =
+      existing && Number.isSafeInteger(existing.peerTimeoutCount)
+        ? existing.peerTimeoutCount
+        : 0;
+    const existingNoPeerCount =
+      existing && Number.isSafeInteger(existing.noPeerTimeoutCount)
+        ? existing.noPeerTimeoutCount
+        : 0;
+
     // Metadata can be slow on a small but live swarm; connected peers are not
     // evidence of a dead torrent. Connected peers can also clear a previous
-    // dead latch so a recovered swarm becomes selectable again.
+    // dead latch so a recovered swarm becomes selectable again. Repeated
+    // metadata timeouts despite connected peers mark the swarm slow so it is
+    // demoted below streams with confirmed metadata.
     if (activePeers > 0 || connectedSeeders > 0) {
+      if (existing && existing.healthy === false) {
+        return {
+          healthy: null,
+          slow: false,
+          reason: 'metadata_timeout_peers_connected',
+          timeoutCount: 1,
+          peerTimeoutCount: 1,
+          noPeerTimeoutCount: 0,
+          ...peers
+        };
+      }
+      const peerTimeoutCount = existingPeerCount + 1;
+      const slow = peerTimeoutCount >= SWARM_SLOW_TIMEOUT_THRESHOLD;
       if (existing && existing.healthy === true) {
         return {
           ...existing,
-          reason: 'metadata_timeout_peers_connected',
-          timeoutCount: 0,
+          healthy: true,
+          slow,
+          reason: 'metadata_timeout_after_healthy',
+          timeoutCount: peerTimeoutCount,
+          peerTimeoutCount,
+          noPeerTimeoutCount: 0,
           ...peers
         };
       }
       return {
         healthy: null,
+        slow,
         reason: 'metadata_timeout_peers_connected',
-        timeoutCount: 0,
+        timeoutCount: peerTimeoutCount,
+        peerTimeoutCount,
+        noPeerTimeoutCount: 0,
         ...peers
       };
     }
 
-    const previousCount =
-      existing &&
-      typeof existing.reason === 'string' &&
-      existing.reason.startsWith('metadata_timeout')
-        ? Number(existing.timeoutCount) || 0
-        : 0;
-    const timeoutCount = previousCount + 1;
+    const noPeerTimeoutCount = existingNoPeerCount + 1;
     if (
       (existing && existing.healthy === false) ||
-      timeoutCount >= SWARM_TIMEOUT_THRESHOLD
+      noPeerTimeoutCount >= SWARM_TIMEOUT_THRESHOLD
     ) {
       return {
         healthy: false,
+        slow: false,
         reason: 'metadata_timeout_no_peers',
-        timeoutCount,
+        timeoutCount: noPeerTimeoutCount,
+        peerTimeoutCount: 0,
+        noPeerTimeoutCount,
         ...peers
       };
     }
     if (existing && existing.healthy === true) {
       return {
         ...existing,
+        healthy: true,
+        slow: false,
         reason: 'metadata_timeout_after_healthy',
-        timeoutCount,
+        timeoutCount: noPeerTimeoutCount,
+        peerTimeoutCount: 0,
+        noPeerTimeoutCount,
         ...peers
       };
     }
     return {
       healthy: null,
+      slow: false,
       reason: 'metadata_timeout',
-      timeoutCount,
+      timeoutCount: noPeerTimeoutCount,
+      peerTimeoutCount: 0,
+      noPeerTimeoutCount,
       ...peers
     };
   }
@@ -486,43 +638,47 @@ function createAddon({
     const evaluated = evaluateSwarmHealth(existing, result, timestamp);
     const record = {
       ...evaluated,
-      checkedAt:
-        evaluated.checkedAt === undefined ? timestamp : evaluated.checkedAt
+      checkedAt: timestamp
     };
 
     if (swarmHealth.has(key)) swarmHealth.delete(key);
     if (swarmHealth.size >= SWARM_HEALTH_CACHE_LIMIT) {
       const oldestKey = swarmHealth.keys().next().value;
       if (oldestKey !== undefined) {
-        const oldest = swarmHealth.get(oldestKey);
-        if (oldest && oldest.healthy === false) healthVersion += 1;
-        swarmHealth.delete(oldestKey);
+        deleteHealthEntry(oldestKey);
       }
     }
     swarmHealth.set(key, record);
 
     const wasUnhealthy = Boolean(existing && existing.healthy === false);
     const isUnhealthy = record.healthy === false;
-    if (wasUnhealthy !== isUnhealthy) healthVersion += 1;
+    const wasSlow = Boolean(existing && existing.slow === true);
+    const isSlow = record.slow === true;
+    if (wasUnhealthy !== isUnhealthy || wasSlow !== isSlow) healthVersion += 1;
     return record;
   }
 
-  function isUnhealthySwarm(infoHash, filename) {
-    const key = healthKey(infoHash, filename);
-    const entry = swarmHealth.get(key);
-    if (!entry) return false;
-    if (now() - entry.checkedAt >= SWARM_HEALTH_TTL_MS) {
-      swarmHealth.delete(key);
-      if (entry.healthy === false) healthVersion += 1;
-      return false;
-    }
-    return entry.healthy === false;
+  function isSlowSwarm(infoHash, filename) {
+    const entry = getHealthEntry(healthKey(infoHash, filename));
+    return entry ? entry.slow === true : false;
   }
 
-  async function resolveFileWithHealth(infoHash, filename) {
+  function isUnhealthySwarm(infoHash, filename) {
+    const entry = getHealthEntry(healthKey(infoHash, filename));
+    return entry ? entry.healthy === false : false;
+  }
+
+  async function resolveFileWithHealth(infoHash, filename, options) {
     let result;
     if (typeof torrServer.resolveFileIdWithStatus === 'function') {
-      result = await torrServer.resolveFileIdWithStatus(infoHash, filename);
+      result =
+        options && typeof options === 'object'
+          ? await torrServer.resolveFileIdWithStatus(
+              infoHash,
+              filename,
+              options
+            )
+          : await torrServer.resolveFileIdWithStatus(infoHash, filename);
     } else {
       const id = await torrServer.resolveFileId(infoHash, filename);
       result = { id, status: null };
@@ -536,30 +692,92 @@ function createAddon({
       result && typeof result === 'object' && result.status
         ? result.status
         : null;
-    // coalesced resolver callers share the same result object; apply one
-    // health update per underlying lookup so one timeout cannot count twice.
-    const sharedResult = result && typeof result === 'object';
+    const timedOut = Boolean(
+      result && typeof result === 'object' && result.timedOut === true
+    );
+    const resolvedId = Number.isSafeInteger(id) && id > 0;
+    const metadataPending = !resolvedId && Boolean(timedOut || status);
+    // Coalesced resolver callers share a job token; apply one health timeout
+    // per underlying lookup, but still record a later success from the same
+    // job when a shorter waiter previously timed out.
+    const token =
+      result && typeof result === 'object'
+        ? result.sharedToken || result
+        : result;
+    const canTrackToken = Boolean(token && typeof token === 'object');
     let health;
-    if (sharedResult && processedHealthResults.has(result)) {
-      health = swarmHealth.get(healthKey(infoHash, filename)) || {
-        healthy: null,
-        reason: 'metadata_pending',
-        activePeers: 0,
-        totalPeers: 0,
-        connectedSeeders: 0
-      };
+    if (canTrackToken && processedHealthResults.has(token)) {
+      if (resolvedId) {
+        health = setSwarmHealth(infoHash, filename, { id, status });
+      } else {
+        health = getHealthEntry(healthKey(infoHash, filename)) || {
+          healthy: null,
+          slow: false,
+          reason: 'metadata_pending',
+          activePeers: 0,
+          totalPeers: 0,
+          connectedSeeders: 0
+        };
+      }
     } else {
-      if (sharedResult) processedHealthResults.add(result);
+      if (canTrackToken) processedHealthResults.add(token);
       health = setSwarmHealth(infoHash, filename, { id, status });
     }
     return {
       id,
       healthy: health.healthy,
+      slow: health.slow === true,
       reason: health.reason,
+      metadataPending,
       activePeers: health.activePeers,
       totalPeers: health.totalPeers,
       connectedSeeders: health.connectedSeeders
     };
+  }
+
+  function scheduleWarmup({
+    key,
+    timestamp,
+    infoHash,
+    filename,
+    resolvedIndex,
+    index,
+    warmBytes,
+    context
+  }) {
+    if (
+      index !== 0 ||
+      !Number.isSafeInteger(resolvedIndex) ||
+      resolvedIndex <= 0 ||
+      warmBytes <= 0 ||
+      !streamWarmup ||
+      typeof streamWarmup.warm !== 'function'
+    ) {
+      return;
+    }
+    const warmQueued = enqueueWarmup(key, timestamp, async () => {
+      let warmed = false;
+      try {
+        warmed = await streamWarmup.warm({
+          infoHash,
+          filename,
+          index: resolvedIndex,
+          bytes: warmBytes
+        });
+      } catch {
+        warmed = false;
+      }
+      logger?.debug?.(
+        warmed ? 'Stream warmup finished' : 'Stream warmup skipped',
+        { type: context.type, id: context.id, bytes: warmBytes }
+      );
+    });
+    if (!warmQueued) {
+      logger?.debug?.('Stream warmup skipped (queue full)', {
+        type: context.type,
+        id: context.id
+      });
+    }
   }
 
   function prefetchSelected(selectedCandidates, context, enabled) {
@@ -569,6 +787,7 @@ function createAddon({
     if (count === 0) return;
 
     const timestamp = now();
+    const warmBytes = Number(config.streamPrefetchBytes) || 0;
     for (let index = 0; index < count; index += 1) {
       const candidate = selectedCandidates[index];
       if (!candidate || typeof candidate !== 'object') continue;
@@ -579,7 +798,7 @@ function createAddon({
       if (!validInfoHash(infoHash)) continue;
       const filename = candidateFilename(candidate);
       const key = `${infoHash}:${filename}`;
-      if (prefetchKeysInFlight.has(key)) continue;
+      if (prefetchKeysInFlight.has(key) || lateKeysInFlight.has(key)) continue;
       const previous = prefetchedAt.get(key);
       if (previous !== undefined && timestamp - previous < PREFETCH_TTL_MS) {
         continue;
@@ -604,7 +823,9 @@ function createAddon({
           .then((result) => {
             const message =
               result.healthy === true
-                ? 'Swarm health check passed'
+                ? result.slow === true
+                  ? 'Swarm health check passed but metadata is slow'
+                  : 'Swarm health check passed'
                 : result.healthy === false
                   ? 'Swarm health check marked dead swarm'
                   : 'Swarm health check inconclusive';
@@ -612,42 +833,92 @@ function createAddon({
               type: context.type,
               id: context.id,
               reason: result.reason,
+              slow: result.slow === true,
               activePeers: result.activePeers,
               totalPeers: result.totalPeers,
               connectedSeeders: result.connectedSeeders
             });
 
-            const warmBytes = Number(config.streamPrefetchBytes) || 0;
+            if (Number.isSafeInteger(result.id) && result.id > 0) {
+              scheduleWarmup({
+                key,
+                timestamp,
+                infoHash,
+                filename,
+                resolvedIndex: result.id,
+                index,
+                warmBytes,
+                context
+              });
+              return;
+            }
+
+            const peersConnected =
+              result.activePeers > 0 || result.connectedSeeders > 0;
+            const lateTimeoutMs =
+              Number(config.streamPrefetchMetadataTimeoutMs) || 0;
             if (
               index === 0 &&
-              Number.isSafeInteger(result.id) &&
-              result.id > 0 &&
-              warmBytes > 0 &&
-              streamWarmup &&
-              typeof streamWarmup.warm === 'function'
+              lateTimeoutMs > 0 &&
+              peersConnected &&
+              typeof result.reason === 'string' &&
+              result.reason.startsWith('metadata_timeout')
             ) {
-              const warmQueued = enqueueWarmup(key, timestamp, async () => {
-                let warmed = false;
+              const scheduled = enqueueLatePrefetch(key, now(), async () => {
+                logger?.debug?.('Late stream metadata watch started', {
+                  type: context.type,
+                  id: context.id,
+                  timeoutMs: lateTimeoutMs
+                });
+                let lateResult;
                 try {
-                  warmed = await streamWarmup.warm({
+                  lateResult = await resolveFileWithHealth(
                     infoHash,
                     filename,
-                    index: result.id,
-                    bytes: warmBytes
+                    { timeoutMs: lateTimeoutMs }
+                  );
+                } catch (err) {
+                  logger?.debug?.('Late stream metadata lookup failed', {
+                    type: context.type,
+                    id: context.id,
+                    message: err?.message || String(err)
                   });
-                } catch {
-                  warmed = false;
+                  return;
                 }
-                logger?.debug?.(
-                  warmed ? 'Stream warmup finished' : 'Stream warmup skipped',
-                  { type: context.type, id: context.id, bytes: warmBytes }
-                );
+                if (
+                  lateResult &&
+                  Number.isSafeInteger(lateResult.id) &&
+                  lateResult.id > 0
+                ) {
+                  scheduleWarmup({
+                    key,
+                    timestamp: now(),
+                    infoHash,
+                    filename,
+                    resolvedIndex: lateResult.id,
+                    index,
+                    warmBytes,
+                    context
+                  });
+                  logger?.debug?.('Late stream metadata resolved', {
+                    type: context.type,
+                    id: context.id
+                  });
+                } else {
+                  logger?.debug?.('Late stream metadata watch ended', {
+                    type: context.type,
+                    id: context.id,
+                    reason: lateResult?.reason
+                  });
+                }
               });
-              if (!warmQueued) {
-                logger?.debug?.('Stream warmup skipped (queue full)', {
-                  type: context.type,
-                  id: context.id
-                });
+              if (scheduled !== 'queued') {
+                logger?.debug?.(
+                  scheduled === 'duplicate'
+                    ? 'Late stream metadata watch already active'
+                    : 'Late stream metadata watch skipped (queue full)',
+                  { type: context.type, id: context.id }
+                );
               }
             }
           })
@@ -678,6 +949,28 @@ function createAddon({
     };
   }
 
+  function lookupCodecResult(infoHash, filename, codecsMap) {
+    const normalized = normalizeFilenameHint(filename);
+    const key = codecCacheKey(infoHash, normalized);
+    if (codecsMap instanceof Map && codecsMap.has(key)) {
+      return codecsMap.get(key);
+    }
+    if (codecProbe && typeof codecProbe.getCachedResult === 'function') {
+      return codecProbe.getCachedResult(infoHash, normalized);
+    }
+    return undefined;
+  }
+
+  function isProbedLanguageMismatch(infoHash, filename, codecsMap) {
+    const codec = lookupCodecResult(infoHash, filename, codecsMap);
+    const info = probedAudioLanguageInfo(codec);
+    if (!info || !info.complete) return false;
+    return (
+      probedAudioMatchesLanguages(info.languages, config.streamLanguages) ===
+      false
+    );
+  }
+
   async function handleStream({ type, id, extra }) {
     try {
       if (!validType(type) || !validId(id)) {
@@ -705,12 +998,15 @@ function createAddon({
       }
 
       pruneHealth(now());
+      const codecVersion =
+        codecProbe && typeof codecProbe.getVersion === 'function'
+          ? codecProbe.getVersion()
+          : 0;
+      const selectionVersion = `${healthVersion}:${codecVersion}`;
       let cachedSelection = selectedCandidatesCache.get(candidates);
       let selectedCandidates;
-      if (cachedSelection && cachedSelection.version === healthVersion) {
-        selectedCandidates = cachedSelection.selectedCandidates;
-      } else {
-        selectedCandidates = selectStreamCandidates(
+      const selectCandidates = (codecsMap) =>
+        selectStreamCandidates(
           candidates,
           {
             languages: config.streamLanguages,
@@ -723,13 +1019,22 @@ function createAddon({
               Math.max(0, Number(config.streamSizeDemotionGb) || 0) * 1024 ** 3,
             isUnhealthy: (candidate, infoHash, filename) =>
               isUnhealthySwarm(infoHash, filename),
+            isSlow: (candidate, infoHash, filename) =>
+              isSlowSwarm(infoHash, filename),
+            isLanguageMismatched: (candidate, infoHash, filename) =>
+              isProbedLanguageMismatch(infoHash, filename, codecsMap),
             sortKeys: config.streamSortKeys,
             maxResults: config.maxStreams,
             context: { type, id }
           },
           logger
         );
-        cachedSelection = { version: healthVersion, selectedCandidates };
+
+      if (cachedSelection && cachedSelection.version === selectionVersion) {
+        selectedCandidates = cachedSelection.selectedCandidates;
+      } else {
+        selectedCandidates = selectCandidates(null);
+        cachedSelection = { version: selectionVersion, selectedCandidates };
         selectedCandidatesCache.set(candidates, cachedSelection);
       }
       if (!selectedCandidates.length) {
@@ -738,43 +1043,110 @@ function createAddon({
 
       const prefetchEnabled = !extra || extra.prefetch !== false;
       let codecs;
+      let prefetchStarted = false;
       if (
         codecProbe &&
         typeof codecProbe.probeCandidates === 'function' &&
         prefetchEnabled
       ) {
-        const probeCandidates = selectedCandidates
-          .slice(0, config.maxStreams)
-          .map((candidate) => {
-            const infoHash =
-              typeof candidate?.infoHash === 'string'
-                ? candidate.infoHash.trim().toLowerCase()
-                : '';
-            const rawFilename =
-              candidate?.behaviorHints &&
-              typeof candidate.behaviorHints.filename === 'string'
-                ? candidate.behaviorHints.filename
-                : '';
-            return {
-              infoHash,
-              filename: normalizeFilenameHint(rawFilename)
-            };
-          });
+        const buildProbeList = () =>
+          selectedCandidates
+            .slice(0, config.maxStreams)
+            .map((candidate) => {
+              const infoHash =
+                typeof candidate?.infoHash === 'string'
+                  ? candidate.infoHash.trim().toLowerCase()
+                  : '';
+              const rawFilename =
+                candidate?.behaviorHints &&
+                typeof candidate.behaviorHints.filename === 'string'
+                  ? candidate.behaviorHints.filename
+                  : '';
+              return {
+                infoHash,
+                filename: normalizeFilenameHint(rawFilename)
+              };
+            });
         try {
           codecs = new Map();
+          let probeCandidates = buildProbeList();
           if (probeCandidates.length > 0) {
-            // Give the top stream the whole foreground wait budget without
-            // competing against the rest; its codec is the one used to decide
-            // whether the TV can decode the stream. The remaining probes are
-            // queued in the background and fill the cache for the next listing.
-            const top = await codecProbe.probeCandidates(
-              [probeCandidates[0]],
-              { waitMs: config.codecProbeWaitMs }
-            );
+            // Give the top stream a foreground wait only when its metadata is
+            // already cached (e.g. by a previous prefetch); cold metadata is
+            // probed in the background so /stream is not held for it.
+            const topHash = probeCandidates[0].infoHash;
+            const metadataWarm =
+              typeof torrServer?.hasCachedFileStats === 'function'
+                ? torrServer.hasCachedFileStats(topHash)
+                : true;
+            const top = metadataWarm
+              ? await codecProbe.probeCandidates([probeCandidates[0]], {
+                  waitMs: config.codecProbeWaitMs
+                })
+              : await codecProbe.probeCandidates([probeCandidates[0]], {
+                  waitMs: 0,
+                  foreground: true
+                });
             if (top instanceof Map) {
               for (const [key, value] of top) codecs.set(key, value);
             }
           }
+
+          const hasMismatch = selectedCandidates.some((candidate) => {
+            const infoHash =
+              typeof candidate?.infoHash === 'string'
+                ? candidate.infoHash.trim().toLowerCase()
+                : '';
+            const filename = candidateFilename(candidate);
+            return isProbedLanguageMismatch(infoHash, filename, codecs);
+          });
+          if (hasMismatch) {
+            selectedCandidates = selectCandidates(codecs);
+            const currentCodecVersion =
+              typeof codecProbe.getVersion === 'function'
+                ? codecProbe.getVersion()
+                : 0;
+            cachedSelection = {
+              version: `${healthVersion}:${currentCodecVersion}`,
+              selectedCandidates
+            };
+            selectedCandidatesCache.set(candidates, cachedSelection);
+            if (!selectedCandidates.length) {
+              logger?.warn?.(
+                'All candidates filtered after probed language check',
+                { type, id }
+              );
+              return { streams: [] };
+            }
+            probeCandidates = buildProbeList();
+          }
+
+          // Start the top prefetch before queuing background codec probes so
+          // their metadata adds do not compete with the prefetch target.
+          prefetchSelected(selectedCandidates, { type, id }, prefetchEnabled);
+          prefetchStarted = true;
+
+          if (hasMismatch && probeCandidates.length > 0) {
+            const newTop = probeCandidates[0];
+            const cachedTop = lookupCodecResult(
+              newTop.infoHash,
+              newTop.filename,
+              codecs
+            );
+            if (cachedTop) {
+              const key = codecCacheKey(newTop.infoHash, newTop.filename);
+              if (!codecs.has(key)) codecs.set(key, cachedTop);
+            } else {
+              const probedTop = await codecProbe.probeCandidates([newTop], {
+                waitMs: 0,
+                foreground: true
+              });
+              if (probedTop instanceof Map) {
+                for (const [key, value] of probedTop) codecs.set(key, value);
+              }
+            }
+          }
+
           if (probeCandidates.length > 1) {
             const rest = await codecProbe.probeCandidates(
               probeCandidates.slice(1),
@@ -783,6 +1155,35 @@ function createAddon({
             if (rest instanceof Map) {
               for (const [key, value] of rest) codecs.set(key, value);
             }
+          }
+
+          for (const probeCandidate of probeCandidates) {
+            const key = codecCacheKey(
+              probeCandidate.infoHash,
+              probeCandidate.filename
+            );
+            if (codecs.has(key)) continue;
+            const cached = lookupCodecResult(
+              probeCandidate.infoHash,
+              probeCandidate.filename,
+              codecs
+            );
+            if (cached) codecs.set(key, cached);
+          }
+
+          if (
+            cachedSelection &&
+            cachedSelection.selectedCandidates === selectedCandidates
+          ) {
+            const latestCodecVersion =
+              typeof codecProbe.getVersion === 'function'
+                ? codecProbe.getVersion()
+                : 0;
+            cachedSelection = {
+              version: `${healthVersion}:${latestCodecVersion}`,
+              selectedCandidates
+            };
+            selectedCandidatesCache.set(candidates, cachedSelection);
           }
         } catch (err) {
           logger?.warn?.('Codec probing failed', {
@@ -814,11 +1215,9 @@ function createAddon({
         return { streams };
       }
 
-      prefetchSelected(
-        selectedCandidates,
-        { type, id },
-        !extra || extra.prefetch !== false
-      );
+      if (!prefetchStarted) {
+        prefetchSelected(selectedCandidates, { type, id }, prefetchEnabled);
+      }
 
       return { streams };
     } catch (err) {
@@ -863,8 +1262,9 @@ function createAddon({
     // Normalize to the 1-based, path-sorted id TorrServer expects. Torrentio's
     // fileIdx is 0-based in the scraper's file order and is only a fallback.
     let index = null;
+    let resolved = null;
     try {
-      const resolved = await resolveFileWithHealth(infoHash, filename);
+      resolved = await resolveFileWithHealth(infoHash, filename);
       index = resolved.id;
     } catch (err) {
       logger?.warn?.('TorrServer file id lookup failed', {
@@ -872,6 +1272,46 @@ function createAddon({
         id,
         message: err?.message || String(err)
       });
+    }
+
+    if (
+      (!Number.isSafeInteger(index) || index <= 0) &&
+      resolved &&
+      resolved.metadataPending
+    ) {
+      const pendingWaitMs = Number(config.torrServerPlayMetadataWaitMs) || 0;
+      const peersConnected =
+        resolved.activePeers > 0 || resolved.connectedSeeders > 0;
+      if (pendingWaitMs > 0 && peersConnected) {
+        try {
+          resolved = await resolveFileWithHealth(infoHash, filename, {
+            timeoutMs: pendingWaitMs
+          });
+          index = resolved.id;
+        } catch (err) {
+          logger?.warn?.('TorrServer file id lookup failed while pending', {
+            type,
+            id,
+            message: err?.message || String(err)
+          });
+        }
+      }
+      if (!Number.isSafeInteger(index) || index <= 0) {
+        const error = new Error(
+          'TorrServer is still fetching metadata for this torrent; retry shortly'
+        );
+        error.statusCode = 503;
+        error.code = 'METADATA_PENDING';
+        error.publicMessage = 'metadata pending, retry shortly';
+        error.retryAfterSeconds = 2;
+        logger?.warn?.('TorrServer metadata pending during play', {
+          type,
+          id,
+          activePeers: resolved.activePeers,
+          connectedSeeders: resolved.connectedSeeders
+        });
+        throw error;
+      }
     }
 
     if (!Number.isSafeInteger(index) || index <= 0) {

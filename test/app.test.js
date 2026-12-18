@@ -140,12 +140,13 @@ test('createApp fetches Torrentio and Comet, dedupes, filters years and orders c
   assert.ok(requests.some((url) => url.startsWith('https://v3-cinemeta.strem.io/')));
 });
 
-test('createApp disables Comet and Cinemeta when COMET_ENABLED=false', async () => {
+test('createApp disables Comet and Cinemeta when requested', async () => {
   const requests = [];
   const app = createApp({
     env: {
       LOG_LEVEL: 'silent',
       COMET_ENABLED: 'false',
+      CINEMETA_ENABLED: 'false',
       STREAM_PREFETCH_COUNT: '0'
     },
     fetchImpl: async (url) => {
@@ -179,6 +180,58 @@ test('createApp disables Comet and Cinemeta when COMET_ENABLED=false', async () 
   assert.deepEqual(requests, [
     'https://torrentio.strem.fun/qualityfilter=threed,480p,scr,cam,unknown/stream/movie/tt1.json'
   ]);
+});
+
+test('createApp keeps Cinemeta title checks active for Torrentio when Comet is disabled', async () => {
+  const requests = [];
+  const app = createApp({
+    env: {
+      LOG_LEVEL: 'silent',
+      COMET_ENABLED: 'false',
+      STREAM_PREFETCH_COUNT: '0'
+    },
+    fetchImpl: async (url) => {
+      const requestUrl = String(url);
+      requests.push(requestUrl);
+      if (requestUrl.startsWith('https://torrentio.strem.fun/')) {
+        return jsonResponse({
+          streams: [
+            {
+              infoHash: 'a'.repeat(40),
+              name: 'Torrentio 1080p',
+              title: 'Porrada 2026 WEB-DL 1080p x264 DUAL 5.1\n👤 13',
+              fileIdx: 0,
+              behaviorHints: { filename: 'Porrada 2026 WEB-DL 1080p x264 DUAL 5.1.mkv' }
+            },
+            {
+              infoHash: 'b'.repeat(40),
+              name: 'Torrentio 1080p',
+              title: 'You Can See Everything 2026 1080p GERMAN\n👤 20\n🇩🇪',
+              fileIdx: 0,
+              behaviorHints: { filename: 'You.Can.See.Everything.2026.1080p.mkv' }
+            }
+          ]
+        });
+      }
+      if (requestUrl.startsWith('https://v3-cinemeta.strem.io/')) {
+        return jsonResponse({
+          meta: { name: 'You Can See Everything', year: '2026' }
+        });
+      }
+      throw new Error(`unexpected fetch: ${requestUrl}`);
+    }
+  });
+  assert.ok(app.metadata);
+  const result = await app.addon.handleStream({
+    type: 'movie',
+    id: 'tt45368240',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.ok(result.streams[0].title.startsWith('You Can See Everything 2026'));
+  assert.ok(
+    requests.some((url) => url.startsWith('https://v3-cinemeta.strem.io/'))
+  );
 });
 
 test('createApp wires optional codec probing from environment', () => {

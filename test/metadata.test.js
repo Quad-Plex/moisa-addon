@@ -44,7 +44,8 @@ test('createMetadataService fetches, caches and normalizes Cinemeta movie info',
   assert.equal(calls, 1);
   assert.deepEqual(info, {
     name: 'Harry Potter and the Chamber of Secrets',
-    year: 2002
+    year: 2002,
+    titles: ['Harry Potter and the Chamber of Secrets']
   });
   assert.equal(cached, info);
   assert.deepEqual(urls, ['https://meta.example/meta/movie/tt0295297.json']);
@@ -52,6 +53,27 @@ test('createMetadataService fetches, caches and normalizes Cinemeta movie info',
   time += 5001;
   await service.getTitleInfo({ type: 'movie', id: 'tt0295297' });
   assert.equal(calls, 2);
+});
+
+test('createMetadataService collects name, originalName and aliases as titles', async () => {
+  const service = createMetadataService({
+    baseUrl: 'https://meta.example',
+    timeoutMs: 1000,
+    fetchImpl: async () =>
+      jsonResponse({
+        meta: {
+          name: 'Brawlers',
+          originalName: 'Bagarre',
+          aliases: ['Porrada', 'Brawlers'],
+          year: '2026'
+        }
+      }),
+    logger: silentLogger()
+  });
+  const info = await service.getTitleInfo({ type: 'movie', id: 'tt39402339' });
+  assert.equal(info.name, 'Brawlers');
+  assert.equal(info.year, 2026);
+  assert.deepEqual(info.titles, ['Brawlers', 'Bagarre', 'Porrada']);
 });
 
 test('createMetadataService uses releaseInfo fallback and strips series episode ids', async () => {
@@ -69,7 +91,7 @@ test('createMetadataService uses releaseInfo fallback and strips series episode 
   });
 
   const info = await service.getTitleInfo({ type: 'series', id: 'tt123:2:5' });
-  assert.deepEqual(info, { name: 'Series', year: 2011 });
+  assert.deepEqual(info, { name: 'Series', year: 2011, titles: ['Series'] });
   assert.deepEqual(urls, ['https://meta.example/meta/series/tt123.json']);
 });
 

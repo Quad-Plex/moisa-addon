@@ -126,6 +126,87 @@ test('detectAudioLanguages treats Multi/Dual Audio flags as audio languages', ()
   assert.equal(noSignal.hasSignal, false);
 });
 
+test('detectAudioLanguages ignores provider Dual Audio catalogue flag lists', () => {
+  const porrada = detectAudioLanguages(
+    candidate({
+      name: 'Torrentio\n1080p',
+      title:
+        'Porrada 2026 WEB-DL 1080p x264 DUAL 5.1\n' +
+        '👤 13 💾 2.39 GB ⚙️ BluDV\n' +
+        'Dual Audio / 🇬🇧 / 🇯🇵 / 🇮🇹 / 🇵🇹 / 🇪🇸 / 🇰🇷 / 🇫🇷 / 🇩🇪 / 🇳🇱 / 🇮🇳 / 🇵🇱 / 🇨🇿 / 🇭🇺 / 🇭🇷 / 🇺🇦 / 🇹🇷 / 🇸🇦 / 🇻🇳 / 🇮🇩 / 🇹🇭',
+      behaviorHints: { filename: 'Porrada 2026 WEB-DL 1080p x264 DUAL 5.1.mkv' }
+    })
+  );
+  assert.equal(porrada.hasSignal, false);
+  assert.equal(porrada.untrustedFlagEvidence, true);
+  assert.equal(porrada.languages.has('ger'), false);
+  assert.equal(porrada.languages.has('eng'), false);
+
+  // Dual Audio flags that map to only one distinct language are inconsistent.
+  const dualSameLanguage = detectAudioLanguages(
+    candidate({
+      title: 'Movie 2026 1080p\nDual Audio / 🇬🇧 / 🇺🇸'
+    })
+  );
+  assert.equal(dualSameLanguage.hasSignal, false);
+  assert.equal(dualSameLanguage.untrustedFlagEvidence, true);
+
+  // A very long Multi Audio flag catalogue is also untrusted.
+  const longMulti = detectAudioLanguages(
+    candidate({
+      title:
+        'Movie 2026 1080p\nMulti Audio / 🇬🇧 / 🇯🇵 / 🇮🇹 / 🇵🇹 / 🇪🇸 / 🇰🇷 / 🇫🇷 / 🇩🇪'
+    })
+  );
+  assert.equal(longMulti.hasSignal, false);
+  assert.equal(longMulti.untrustedFlagEvidence, true);
+
+  // Explicit title text still wins over an untrusted flag line.
+  const explicitTitle = detectAudioLanguages(
+    candidate({
+      title:
+        'Movie 2026 German 1080p\nDual Audio / 🇬🇧 / 🇯🇵 / 🇮🇹 / 🇵🇹 / 🇪🇸 / 🇰🇷 / 🇫🇷 / 🇩🇪'
+    })
+  );
+  assert.equal(explicitTitle.languages.has('ger'), true);
+  assert.equal(explicitTitle.languages.has('eng'), false);
+});
+
+test('selectStreamCandidates filters a false-language provider row out of GER/ENG results', () => {
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'Porrada-fake',
+      title:
+        'Porrada 2026 WEB-DL 1080p x264 DUAL 5.1\n' +
+        '👤 13 💾 2.39 GB ⚙️ BluDV\n' +
+        'Dual Audio / 🇬🇧 / 🇯🇵 / 🇮🇹 / 🇵🇹 / 🇪🇸 / 🇰🇷 / 🇫🇷 / 🇩🇪 / 🇳🇱 / 🇮🇳 / 🇵🇱 / 🇨🇿 / 🇭🇺 / 🇭🇷 / 🇺🇦 / 🇹🇷 / 🇸🇦 / 🇻🇳 / 🇮🇩 / 🇹🇭',
+      behaviorHints: { filename: 'Porrada 2026 WEB-DL 1080p x264 DUAL 5.1.mkv' }
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'Real-GER',
+      title: 'Movie.2026.1080p.WEB-DL.GERMAN\n👤 20\n🇩🇪'
+    })
+  ];
+  const logger = silentLogger();
+  const result = selectStreamCandidates(
+    candidates,
+    {
+      languages: ['ger', 'eng'],
+      sortKeys: ['quality', 'seeders'],
+      maxResults: 10,
+      context: { type: 'movie', id: 'tt45368240' }
+    },
+    logger
+  );
+  assert.deepEqual(result.map((item) => item.name), ['Real-GER']);
+  const summary = logger.entries.find(
+    (entry) => entry[1] === 'Stream candidates selected'
+  );
+  assert.equal(summary[2].languageFilteredCount, 1);
+});
+
 test('detectAudioLanguages handles ambiguous title words, subtitle lines, and filename-only hints', () => {
   const danTitle = detectAudioLanguages(
     candidate({
@@ -659,6 +740,49 @@ test('quality seed floors demote low-seed high-resolution streams below healthy 
     select({ qualitySeedFloors: {} }).map((item) => item.name),
     ['GER-4K-3', 'GER-1080p-50', 'ENG-4K-2', 'ENG-1080p-100']
   );
+});
+
+test('selectStreamCandidates filters probed-language mismatches and demotes slow-metadata streams', () => {
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'GER-4K-slow',
+      title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 500\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'GER-1080p-probed-french',
+      title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 50\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('3'),
+      name: 'GER-1080p-healthy',
+      title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 10\n🇩🇪'
+    })
+  ];
+  const logger = silentLogger();
+  const result = selectStreamCandidates(
+    candidates,
+    {
+      languages: ['ger', 'eng'],
+      sortKeys: ['quality', 'seeders'],
+      maxResults: 10,
+      isSlow: (_candidate, infoHash) => infoHash === HASH('1'),
+      isLanguageMismatched: (_candidate, infoHash) =>
+        infoHash === HASH('2'),
+      context: { type: 'movie', id: 'tt1' }
+    },
+    logger
+  );
+  assert.deepEqual(
+    result.map((item) => item.name),
+    ['GER-1080p-healthy', 'GER-4K-slow']
+  );
+  const summary = logger.entries.find(
+    (entry) => entry[1] === 'Stream candidates selected'
+  );
+  assert.equal(summary[2].probedLanguageFilteredCount, 1);
+  assert.equal(summary[2].slowMetadataDemotedCount, 1);
 });
 
 test('selectStreamCandidates removes confirmed unhealthy swarms and backfills', () => {

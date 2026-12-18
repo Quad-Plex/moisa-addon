@@ -524,7 +524,7 @@ test('resolveFileIdWithStatus shares one job and races each caller deadline', as
   const quick = await resolver.resolveFileIdWithStatus('a'.repeat(40), 'Movie.mkv', {
     timeoutMs: 25
   });
-  assert.deepEqual(quick, { id: null, status: null });
+  assert.deepEqual(quick, { id: null, status: null, timedOut: true });
   assert.equal(fetchCount, 1);
   releaseNormal();
   const resolved = await normal;
@@ -553,10 +553,98 @@ test('a probe-started metadata job continues after a shorter prefetch deadline a
     timeoutMs: 200
   });
   const prefetch = await resolver.resolveFileIdWithStatus('a'.repeat(40), 'Movie.mkv');
-  assert.deepEqual(prefetch, { id: null, status: null });
+  assert.deepEqual(prefetch, { id: null, status: null, timedOut: true });
   assert.equal(fetchCount, 1);
   release();
   const resolved = await probe;
   assert.equal(resolved.id, 2);
   assert.equal(fetchCount, 1);
+});
+
+test('a shorter waiter times out with timedOut and the latest TorrServer status', async () => {
+  const resolver = createTorrServerResolver({
+    internalUrl: 'http://127.0.0.1:8090',
+    requestTimeoutMs: 20,
+    pollIntervalMs: 5,
+    resolveTimeoutMs: 60,
+    fetchImpl: async () =>
+      jsonResponse({
+        file_stats: [],
+        active_peers: 2,
+        total_peers: 5,
+        connected_seeders: 1
+      }),
+    logger: silentLogger()
+  });
+  const hash = 'a'.repeat(40);
+  const long = resolver.resolveFileIdWithStatus(hash, 'Movie.mkv', {
+    timeoutMs: 60
+  });
+  const short = await resolver.resolveFileIdWithStatus(hash, 'Movie.mkv', {
+    timeoutMs: 20
+  });
+  assert.equal(short.id, null);
+  assert.equal(short.timedOut, true);
+  assert.equal(short.status.active_peers, 2);
+  assert.equal(short.status.file_stats.length, 0);
+  const longResult = await long;
+  assert.equal(longResult.id, null);
+});
+
+test('a longer resolve request extends an already-running shorter shared job', async () => {
+  let time = 0;
+  const resolver = createTorrServerResolver({
+    internalUrl: 'http://127.0.0.1:8090',
+    requestTimeoutMs: 500,
+    pollIntervalMs: 10,
+    resolveTimeoutMs: 30,
+    now: () => time,
+    sleep: async (ms) => {
+      time += ms;
+    },
+    fetchImpl: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      if (payload.action !== 'get') return jsonResponse({ status: 'ok' });
+      if (time >= 80) {
+        return jsonResponse({
+          file_stats: FILES,
+          active_peers: 2,
+          total_peers: 5,
+          connected_seeders: 1
+        });
+      }
+      return jsonResponse({
+        file_stats: [],
+        active_peers: 2,
+        total_peers: 5,
+        connected_seeders: 1
+      });
+    },
+    logger: silentLogger()
+  });
+  const hash = 'a'.repeat(40);
+  const short = resolver.resolveFileIdWithStatus(hash, '', {
+    timeoutMs: 30
+  });
+  const long = resolver.resolveFileIdWithStatus(hash, '', {
+    timeoutMs: 120
+  });
+  const shortResult = await short;
+  assert.equal(shortResult.id, null);
+  const longResult = await long;
+  assert.equal(longResult.id, 2);
+});
+
+test('hasCachedFileStats reflects cached metadata for a resolved torrent', async () => {
+  const resolver = makeResolver(async () =>
+    jsonResponse({ file_stats: FILES, active_peers: 2 })
+  );
+  const hash = 'a'.repeat(40);
+  assert.equal(resolver.hasCachedFileStats(hash), false);
+  await resolver.resolveFileIdWithStatus(
+    hash,
+    'Harry.Potter.und.der.Halbblutprinz.2009.2160p.HDR.mkv'
+  );
+  assert.equal(resolver.hasCachedFileStats(hash), true);
+  assert.equal(resolver.hasCachedFileStats('b'.repeat(40)), false);
 });

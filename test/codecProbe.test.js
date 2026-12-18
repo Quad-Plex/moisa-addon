@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const {
+  FFPROBE_ARGS,
   codecCacheKey,
   createCodecProbe,
   inferBitDepth,
@@ -66,13 +67,58 @@ test('parseFfprobeOutput extracts video and audio codec details', () => {
       bitDepth: 10
     },
     audio: [
-      { codec: 'opus', profile: '', channels: 8, layout: '7.1' },
-      { codec: 'opus', profile: '', channels: 6, layout: '5.1' },
-      { codec: 'aac', profile: '', channels: 2, layout: '2.0' }
+      { codec: 'opus', profile: '', channels: 8, layout: '7.1', language: '' },
+      { codec: 'opus', profile: '', channels: 6, layout: '5.1', language: '' },
+      { codec: 'aac', profile: '', channels: 2, layout: '2.0', language: '' }
     ]
   });
   assert.equal(parseFfprobeOutput('not json'), null);
   assert.equal(parseFfprobeOutput(JSON.stringify({ streams: [] })), null);
+});
+
+test('parseFfprobeOutput records audio language tags and dedupes by codec+layout+language', () => {
+  assert.ok(
+    FFPROBE_ARGS.some((arg) => arg.includes('stream_tags=language')),
+    'ffprobe should request audio language tags'
+  );
+  const parsed = parseFfprobeOutput(
+    ffprobeJson([
+      { codec_type: 'video', codec_name: 'h264', width: 1920, height: 1080 },
+      {
+        codec_type: 'audio',
+        codec_name: 'ac3',
+        channels: 6,
+        channel_layout: '5.1',
+        tags: { language: 'por' }
+      },
+      {
+        codec_type: 'audio',
+        codec_name: 'ac3',
+        channels: 6,
+        channel_layout: '5.1',
+        tags: { language: 'fra' }
+      },
+      {
+        codec_type: 'audio',
+        codec_name: 'ac3',
+        channels: 6,
+        channel_layout: '5.1',
+        tags: { language: 'POR' }
+      },
+      {
+        codec_type: 'audio',
+        codec_name: 'aac',
+        channels: 2,
+        channel_layout: 'stereo',
+        tags: { language: 'und' }
+      }
+    ])
+  );
+  assert.deepEqual(parsed.audio, [
+    { codec: 'ac3', profile: '', channels: 6, layout: '5.1', language: 'por' },
+    { codec: 'ac3', profile: '', channels: 6, layout: '5.1', language: 'fra' },
+    { codec: 'aac', profile: '', channels: 2, layout: '2.0', language: '' }
+  ]);
 });
 
 test('parseFfprobeOutput bounds and deduplicates audio streams', () => {
@@ -154,7 +200,9 @@ test('probeCandidates resolves metadata, invokes ffprobe with probe endpoint and
   const result = results.get(codecCacheKey(HASH, 'Movie.mkv'));
   assert.equal(result.status, 'ok');
   assert.equal(result.video.codec, 'hevc');
-  assert.deepEqual(result.audio, [{ codec: 'ac3', profile: '', channels: 6, layout: '5.1' }]);
+  assert.deepEqual(result.audio, [
+    { codec: 'ac3', profile: '', channels: 6, layout: '5.1', language: '' }
+  ]);
 
   const cached = await probe.probeCandidates(
     [{ infoHash: HASH, filename: 'Movie.mkv' }],
@@ -217,8 +265,8 @@ test('probeCandidates caches short failures and expiry, and handles metadata tim
     { waitMs: 1000 }
   );
   assert.deepEqual(dead.get(codecCacheKey(HASH, 'Dead.mkv')), {
-    status: 'failed',
-    reason: 'metadata_timeout'
+    status: 'pending',
+    reason: 'metadata_pending'
   });
   assert.equal(spawned.length, 0);
 
@@ -239,7 +287,7 @@ test('probeCandidates caches short failures and expiry, and handles metadata tim
     [{ infoHash: HASH, filename: 'Dead.mkv' }],
     { waitMs: 1000 }
   );
-  assert.equal(cachedDead.get(codecCacheKey(HASH, 'Dead.mkv')).reason, 'metadata_timeout');
+  assert.equal(cachedDead.get(codecCacheKey(HASH, 'Dead.mkv')).reason, 'metadata_pending');
 
   clock += 5001;
   const retriedPromise = probe.probeCandidates(
@@ -247,7 +295,50 @@ test('probeCandidates caches short failures and expiry, and handles metadata tim
     { waitMs: 1000 }
   );
   const retried = await retriedPromise;
-  assert.equal(retried.get(codecCacheKey(HASH, 'Dead.mkv')).reason, 'metadata_timeout');
+  assert.equal(retried.get(codecCacheKey(HASH, 'Dead.mkv')).reason, 'metadata_pending');
+});
+
+test('probeCandidates caches metadata-pending briefly, exposes cached results and version', async () => {
+  let clock = 1000;
+  let calls = 0;
+  const probe = createCodecProbe({
+    internalUrl: 'http://127.0.0.1:8090',
+    spawnImpl: () => fakeChild(),
+    pendingTtlMs: 25,
+    torrServer: {
+      resolveFileIdWithStatus: async () => {
+        calls += 1;
+        return { id: null, status: { file_stats: [] } };
+      }
+    },
+    logger: silentLogger(),
+    now: () => clock
+  });
+  const first = await probe.probeCandidates(
+    [{ infoHash: HASH, filename: 'Slow.mkv' }],
+    { waitMs: 1000 }
+  );
+  assert.equal(first.get(codecCacheKey(HASH, 'Slow.mkv')).status, 'pending');
+  assert.equal(first.get(codecCacheKey(HASH, 'Slow.mkv')).reason, 'metadata_pending');
+  assert.equal(probe.getCachedResult(HASH, 'Slow.mkv').status, 'pending');
+  const version = probe.getVersion();
+  assert.ok(version > 0);
+
+  // Cached pending result is reused until its short TTL expires.
+  const cached = await probe.probeCandidates(
+    [{ infoHash: HASH, filename: 'Slow.mkv' }],
+    { waitMs: 1000 }
+  );
+  assert.equal(cached.get(codecCacheKey(HASH, 'Slow.mkv')).status, 'pending');
+  assert.equal(calls, 1);
+
+  clock += 26;
+  await probe.probeCandidates(
+    [{ infoHash: HASH, filename: 'Slow.mkv' }],
+    { waitMs: 1000 }
+  );
+  assert.equal(calls, 2);
+  assert.ok(probe.getVersion() > version);
 });
 
 test('probeCandidates runs at most concurrency probes and skips queue overflow', async () => {
@@ -447,4 +538,31 @@ test('runFfprobe failure branches map to failed reasons', async () => {
     const result = await promise;
     assert.deepEqual(result.get(codecCacheKey(hash, `${scenario.name}.mkv`)), scenario.expected);
   }
+});
+
+test('codec cache expiry bumps getVersion so selection memoization invalidates', async () => {
+  let clock = 1000;
+  const { children, spawnImpl } = makeSpawnController();
+  const probe = createCodecProbe({
+    internalUrl: 'http://127.0.0.1:8090',
+    spawnImpl,
+    cacheTtlMs: 50,
+    torrServer: { resolveFileIdWithStatus: async () => ({ id: 1 }) },
+    logger: silentLogger(),
+    now: () => clock
+  });
+  const first = probe.probeCandidates(
+    [{ infoHash: HASH, filename: 'Movie.mkv' }],
+    { waitMs: 1000 }
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  finishChild(children[0], [
+    { codec_type: 'video', codec_name: 'h264', width: 1920, height: 1080 }
+  ]);
+  const result = await first;
+  assert.equal(result.get(codecCacheKey(HASH, 'Movie.mkv')).status, 'ok');
+  const version = probe.getVersion();
+  clock += 51;
+  assert.ok(probe.getVersion() > version);
+  assert.equal(probe.getCachedResult(HASH, 'Movie.mkv'), null);
 });

@@ -30,12 +30,19 @@ function startServer({ env = process.env } = {}) {
     });
   });
 
-  // Bound slow/hanging clients. Leave room for the configured upstream budget
-  // rather than cutting off a slow Torrentio request before its own timeout.
+  // Bound slow/hanging clients. Leave room for the configured upstream and
+  // /play metadata budgets rather than cutting off a slow request before its
+  // own timeout.
   server.headersTimeout = 15_000;
   server.requestTimeout = 30_000;
   server.keepAliveTimeout = 30_000;
-  server.timeout = Math.max(30_000, config.torrentioTimeoutMs + 15_000);
+  const playBudgetMs =
+    config.torRServerResolveTimeoutMs + config.torRServerPlayMetadataWaitMs;
+  server.timeout = Math.max(
+    30_000,
+    config.torrentioTimeoutMs + 15_000,
+    playBudgetMs + 15_000
+  );
 
   server.on('error', (err) => {
     logger.error('HTTP server error', {

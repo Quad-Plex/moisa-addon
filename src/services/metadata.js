@@ -86,8 +86,21 @@ function createMetadataService({
         return null;
       }
       const name = typeof meta.name === 'string' ? meta.name : '';
+      const originalName =
+        typeof meta.originalName === 'string' ? meta.originalName : '';
+      const rawAliases = Array.isArray(meta.aliases)
+        ? meta.aliases
+        : typeof meta.aliases === 'string'
+          ? [meta.aliases]
+          : [];
+      const titles = [];
+      for (const value of [name, originalName, ...rawAliases]) {
+        if (typeof value !== 'string') continue;
+        const trimmed = value.trim();
+        if (trimmed && !titles.includes(trimmed)) titles.push(trimmed);
+      }
       const year = parseYear(meta.year) ?? parseYear(meta.releaseInfo);
-      const info = { name, year };
+      const info = { name, year, titles };
       cacheSet(
         key,
         info,

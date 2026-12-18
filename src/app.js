@@ -56,7 +56,8 @@ function createApp({
     : null;
 
   const metadata =
-    comet && config.cinemetaEnabled
+    config.cinemetaEnabled &&
+    (config.streamTitleFilterEnabled || comet)
       ? createMetadataService({
           baseUrl: config.cinemetaBase,
           timeoutMs: config.cinemetaTimeoutMs,
@@ -73,7 +74,8 @@ function createApp({
     ],
     metadata,
     logger,
-    sourceGraceMs: config.streamSourceGraceMs
+    sourceGraceMs: config.streamSourceGraceMs,
+    titleFilterEnabled: config.streamTitleFilterEnabled
   });
 
   const torrServer = createTorrServerResolver({

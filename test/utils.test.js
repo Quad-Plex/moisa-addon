@@ -10,6 +10,11 @@ const {
   validType
 } = require('../src/utils/validation');
 const { createLogger } = require('../src/utils/logger');
+const {
+  canonicalAudioLanguageTag,
+  formatAudioLanguageTag,
+  normalizeAudioLanguageTag
+} = require('../src/utils/languages');
 const { jsonResponse, streamResponse } = require('./helpers');
 
 test('fetchJson sends GET requests with accept headers and parses JSON', async () => {
@@ -262,4 +267,28 @@ test('createLogger honors silent and threshold levels', () => {
     console.warn = originalWarn;
     console.error = originalError;
   }
+});
+
+test('audio language tags normalize malformed markers and display names', () => {
+  assert.equal(normalizeAudioLanguageTag('pt-BR'), 'pt');
+  assert.equal(normalizeAudioLanguageTag(' English '), 'english');
+  assert.equal(normalizeAudioLanguageTag('n/a'), '');
+  assert.equal(normalizeAudioLanguageTag('N/A'), '');
+  assert.equal(normalizeAudioLanguageTag('not available'), '');
+  assert.equal(normalizeAudioLanguageTag('und'), '');
+  assert.equal(normalizeAudioLanguageTag('none'), '');
+  assert.equal(normalizeAudioLanguageTag('???'), '');
+  assert.equal(normalizeAudioLanguageTag('1'), '');
+  assert.equal(normalizeAudioLanguageTag('audio'), '');
+  assert.equal(normalizeAudioLanguageTag('por'), 'por');
+  assert.equal(canonicalAudioLanguageTag('English'), 'eng');
+  assert.equal(canonicalAudioLanguageTag('deu'), 'ger');
+  assert.equal(canonicalAudioLanguageTag('fra'), 'other');
+  assert.equal(formatAudioLanguageTag('ger'), '🇩🇪 German');
+  assert.equal(formatAudioLanguageTag('deu'), '🇩🇪 German');
+  assert.equal(formatAudioLanguageTag('English'), '🇬🇧 English');
+  assert.equal(formatAudioLanguageTag('Portuguese'), '🌐 Portuguese');
+  assert.equal(formatAudioLanguageTag('por'), '🇵🇹 Portuguese');
+  assert.equal(formatAudioLanguageTag('xyz'), '🌐 XYZ');
+  assert.equal(formatAudioLanguageTag('n/a'), '');
 });

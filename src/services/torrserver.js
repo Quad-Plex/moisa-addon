@@ -8,6 +8,9 @@ const DEFAULT_FILE_CACHE_TTL_MS = 60_000;
 const FILE_CACHE_MAX_ENTRIES = 200;
 const POLL_BACKOFF_AFTER_MS = 1500;
 const POLL_BACKOFF_INTERVAL_MS = 250;
+const POLL_SLOW_AFTER_MS = 10_000;
+const POLL_SLOW_INTERVAL_MS = 1000;
+const MAX_REQUESTED_TIMEOUT_MS = 600_000;
 
 function basename(value) {
   return String(value || '')
@@ -189,18 +192,30 @@ function createTorrServerResolver({
     return result;
   }
 
-  async function resolveFileOnce(infoHash, filename, timeoutMs = resolveTimeoutMs) {
+  async function resolveFileOnce(
+    infoHash,
+    filename,
+    timeoutMs = resolveTimeoutMs,
+    entry = null
+  ) {
     const cachedStatus = getCachedFileStats(infoHash);
     if (cachedStatus) {
+      if (entry) entry.statusBox.status = cachedStatus;
       const cachedId = fileIdFromStatus(cachedStatus, filename);
       if (cachedId) return { id: cachedId, status: cachedStatus };
     }
 
     const startedAt = now();
     const deadline = startedAt + timeoutMs;
+    const rememberStatus = (value) => {
+      if (entry && value && typeof value === 'object') {
+        entry.statusBox.status = value;
+      }
+    };
 
     const initialTimeout = Math.max(1, Math.min(requestTimeoutMs, timeoutMs));
     let status = await getStatus(infoHash, initialTimeout);
+    rememberStatus(status);
     let id = fileIdFromStatus(status, filename);
     if (id) return { id, status };
 
@@ -222,10 +237,16 @@ function createTorrServerResolver({
       const remaining = deadline - now();
       if (remaining <= 0) return { id: null, status };
       const elapsed = now() - pollStartedAt;
-      const interval =
-        elapsed >= POLL_BACKOFF_AFTER_MS
-          ? Math.max(pollIntervalMs * 2, POLL_BACKOFF_INTERVAL_MS)
-          : pollIntervalMs;
+      let interval = pollIntervalMs;
+      if (elapsed >= POLL_SLOW_AFTER_MS) {
+        interval = Math.max(
+          interval,
+          POLL_SLOW_INTERVAL_MS,
+          pollIntervalMs * 2
+        );
+      } else if (elapsed >= POLL_BACKOFF_AFTER_MS) {
+        interval = Math.max(pollIntervalMs * 2, POLL_BACKOFF_INTERVAL_MS);
+      }
       await sleep(Math.max(1, Math.min(interval, remaining)));
 
       const left = deadline - now();
@@ -235,6 +256,7 @@ function createTorrServerResolver({
         infoHash,
         Math.max(1, Math.min(requestTimeoutMs, left))
       );
+      rememberStatus(status);
       id = fileIdFromStatus(status, filename);
       if (id) return { id, status };
 
@@ -253,9 +275,30 @@ function createTorrServerResolver({
     }
   }
 
+  function attachSharedToken(result, statusBox) {
+    if (!result || typeof result !== 'object') return result;
+    try {
+      Object.defineProperty(result, 'sharedToken', {
+        value: statusBox,
+        enumerable: false,
+        configurable: true
+      });
+    } catch {
+      // ignore
+    }
+    return result;
+  }
+
   function startResolveJob(key, infoHash, filename, timeoutMs) {
-    const job = resolveFileOnce(infoHash, filename, timeoutMs);
-    const entry = { promise: job, timeoutMs };
+    const entry = {
+      promise: null,
+      timeoutMs,
+      statusBox: { status: null }
+    };
+    const job = resolveFileOnce(infoHash, filename, timeoutMs, entry).then(
+      (result) => attachSharedToken(result, entry.statusBox)
+    );
+    entry.promise = job;
     inflight.set(key, entry);
     const cleanup = () => {
       if (inflight.get(key) === entry) inflight.delete(key);
@@ -264,10 +307,21 @@ function createTorrServerResolver({
     return entry;
   }
 
-  function waitWithTimeout(promise, timeoutMs) {
+  function waitWithTimeout(promise, timeoutMs, entry) {
     let timer;
     const timeout = new Promise((resolve) => {
-      timer = setTimeout(() => resolve({ id: null, status: null }), timeoutMs);
+      timer = setTimeout(() => {
+        resolve(
+          attachSharedToken(
+            {
+              id: null,
+              status: entry?.statusBox?.status || null,
+              timedOut: true
+            },
+            entry?.statusBox
+          )
+        );
+      }, timeoutMs);
     });
     return Promise.race([promise, timeout]).finally(() => {
       if (timer) clearTimeout(timer);
@@ -279,23 +333,54 @@ function createTorrServerResolver({
       options && typeof options === 'object' ? Number(options.timeoutMs) : NaN;
     const requestedTimeout =
       Number.isFinite(requested) && requested > 0
-        ? Math.min(120000, Math.max(1, Math.round(requested)))
+        ? Math.min(MAX_REQUESTED_TIMEOUT_MS, Math.max(1, Math.round(requested)))
         : null;
     const waitTimeout = requestedTimeout || resolveTimeoutMs;
     const key = `${infoHash}:${filename || ''}`;
     let entry = inflight.get(key);
     if (!entry) {
-      // A probe may ask for a longer deadline than the default /play lookup;
-      // the shared job gets the longer deadline and every caller still races
-      // its own deadline without cancelling the shared work. When /play
-      // started the job first, probes join its existing 8 s deadline.
       const jobTimeout = requestedTimeout
         ? Math.max(resolveTimeoutMs, requestedTimeout)
         : resolveTimeoutMs;
       entry = startResolveJob(key, infoHash, filename, jobTimeout);
+    } else if (requestedTimeout && requestedTimeout > entry.timeoutMs) {
+      // A longer waiter (late metadata watcher or /play pending wait) must
+      // extend an already-running shorter job instead of inheriting its early
+      // deadline. Keep the prior status while waiting for the existing job,
+      // then continue polling for the remaining requested budget.
+      const prior = entry;
+      const startedAt = now();
+      const extended = {
+        promise: null,
+        timeoutMs: requestedTimeout,
+        statusBox: prior.statusBox
+      };
+      const extendedPromise = prior.promise.then((priorResult) => {
+        if (
+          priorResult &&
+          priorResult.id !== null &&
+          priorResult.id !== undefined
+        ) {
+          return priorResult;
+        }
+        const remaining = Math.max(
+          1,
+          requestedTimeout - (now() - startedAt)
+        );
+        return resolveFileOnce(infoHash, filename, remaining, extended).then(
+          (result) => attachSharedToken(result, extended.statusBox)
+        );
+      });
+      extended.promise = extendedPromise;
+      inflight.set(key, extended);
+      const cleanupExtended = () => {
+        if (inflight.get(key) === extended) inflight.delete(key);
+      };
+      extendedPromise.then(cleanupExtended, cleanupExtended);
+      entry = extended;
     }
     if (waitTimeout >= entry.timeoutMs) return entry.promise;
-    return waitWithTimeout(entry.promise, waitTimeout);
+    return waitWithTimeout(entry.promise, waitTimeout, entry);
   }
 
   async function resolveFileId(infoHash, filename) {
@@ -303,7 +388,18 @@ function createTorrServerResolver({
     return result ? result.id : null;
   }
 
+  function hasCachedFileStats(infoHash) {
+    if (!infoHash) return false;
+    const status = getCachedFileStats(String(infoHash).trim().toLowerCase());
+    return Boolean(
+      status &&
+        Array.isArray(status.file_stats) &&
+        status.file_stats.length > 0
+    );
+  }
+
   return {
+    hasCachedFileStats,
     resolveFileId,
     resolveFileIdWithStatus
   };

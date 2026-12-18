@@ -197,6 +197,236 @@ function extractYears(text) {
   return [...years];
 }
 
+const TITLE_STOPWORDS = new Set([
+  'a',
+  'an',
+  'and',
+  'at',
+  'by',
+  'das',
+  'de',
+  'der',
+  'des',
+  'die',
+  'du',
+  'el',
+  'en',
+  'for',
+  'from',
+  'in',
+  'la',
+  'le',
+  'les',
+  'of',
+  'on',
+  'the',
+  'to',
+  'un',
+  'una',
+  'und',
+  'une',
+  'with'
+]);
+
+// Weak title tokens are too common to prove two films are the same when a
+// multi-word title has stronger tokens available.
+const WEAK_TITLE_MATCH_TOKENS = new Set([
+  'are',
+  'as',
+  'be',
+  'been',
+  'being',
+  'but',
+  'can',
+  'chapter',
+  'did',
+  'do',
+  'does',
+  'episode',
+  'film',
+  'had',
+  'has',
+  'have',
+  'he',
+  'her',
+  'hers',
+  'him',
+  'his',
+  'i',
+  'if',
+  'is',
+  'it',
+  'its',
+  'me',
+  'movie',
+  'my',
+  'new',
+  'no',
+  'not',
+  'old',
+  'one',
+  'or',
+  'our',
+  'ours',
+  'part',
+  'season',
+  'she',
+  'so',
+  'that',
+  'their',
+  'theirs',
+  'them',
+  'they',
+  'this',
+  'those',
+  'two',
+  'us',
+  'was',
+  'we',
+  'were',
+  'will',
+  'would',
+  'you',
+  'your',
+  'yours'
+]);
+
+const GENERIC_RELEASE_TITLE_TOKENS = new Set([
+  'download',
+  'feature',
+  'file',
+  'film',
+  'main',
+  'movie',
+  'untitled',
+  'video'
+]);
+
+const RELEASE_TITLE_BOUNDARY_REGEX =
+  /^(?:\d{3,4}p|4k|uhd|hdr(?:10\+?)?|dv|dolby|remux|bluray|bdremux|bdrip|brrip|web|webrip|hdtv|hdtvrip|dvdrip|dvd|xvid|divx|x264|x265|h264|hevc|av1|\d{1,2}bit|aac\d*|ac3|eac3|ddp\d*|dd\d*|dts|truehd|atmos|flac|opus|dual|multi|subbed|subs?|german|deutsch|english|eng|ger|french|fra|fre|italian|ita|spanish|spa|portuguese|por|russian|rus|japanese|jpn|korean|kor|chinese|chi|complete|repack|proper|internal|extended|unrated|directors?|cut|s\d{1,2}(?:e\d{1,3})?|season|episode|e\d{1,3})$/i;
+
+const RELEASE_TITLE_YEAR_REGEX = /^(?:18|19|20)\d{2}$/;
+
+function titleTokens(value) {
+  const text = String(value || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  const tokens = [];
+  for (const raw of text.match(/[\p{L}\p{N}]+/gu) || []) {
+    if (TITLE_STOPWORDS.has(raw)) continue;
+    tokens.push(raw);
+  }
+  return tokens;
+}
+
+function extractTitleTokensFromSource(source) {
+  const cleaned = String(source || '')
+    .replace(/^\s*(?:(?:\[[^\]]*\]|\([^)]*\))\s*)+/, '')
+    .replace(/\.(?:mkv|mp4|avi|mov|webm|m4v|ts|m2ts|mpg|mpeg|wmv)$/i, '');
+  const rawTokens = titleTokens(cleaned);
+  const title = [];
+  for (let index = 0; index < rawTokens.length; index += 1) {
+    const token = rawTokens[index];
+    if (
+      index > 0 &&
+      (RELEASE_TITLE_YEAR_REGEX.test(token) ||
+        RELEASE_TITLE_BOUNDARY_REGEX.test(token))
+    ) {
+      break;
+    }
+    title.push(token);
+  }
+  return title;
+}
+
+function extractReleaseTitleTokens(candidate) {
+  const filename =
+    candidate &&
+    candidate.behaviorHints &&
+    typeof candidate.behaviorHints.filename === 'string'
+      ? candidate.behaviorHints.filename.split(/[\\/]/).pop()
+      : '';
+  const titleLine =
+    candidate && typeof candidate.title === 'string'
+      ? candidate.title.split(/\r?\n/)[0]
+      : '';
+  const tokens = [];
+  for (const source of [filename, titleLine]) {
+    if (!source) continue;
+    for (const token of extractTitleTokensFromSource(source)) {
+      if (!tokens.includes(token)) tokens.push(token);
+    }
+  }
+  const meaningful = tokens.filter(
+    (token) => !GENERIC_RELEASE_TITLE_TOKENS.has(token)
+  );
+  return meaningful.length > 0 ? meaningful : [];
+}
+
+function expectedTitleTokenSets(titles) {
+  const sets = [];
+  for (const value of Array.isArray(titles) ? titles : []) {
+    const tokens = titleTokens(value);
+    if (tokens.length === 0) continue;
+    sets.push(new Set(tokens));
+  }
+  return sets;
+}
+
+function setsOverlap(candidateSet, expected) {
+  for (const token of candidateSet) {
+    if (expected.has(token)) return true;
+  }
+  return false;
+}
+
+function candidateTitleMatches(tokens, expectedSets) {
+  if (tokens.length === 0 || expectedSets.length === 0) return true;
+  const candidateSet = new Set(tokens);
+  const candidateStrong = new Set(
+    tokens.filter((token) => !WEAK_TITLE_MATCH_TOKENS.has(token))
+  );
+  return expectedSets.some((expected) => {
+    const expectedStrong = new Set(
+      [...expected].filter((token) => !WEAK_TITLE_MATCH_TOKENS.has(token))
+    );
+    if (expectedStrong.size > 0 && candidateStrong.size > 0) {
+      return setsOverlap(candidateStrong, expectedStrong);
+    }
+    return setsOverlap(candidateSet, expected);
+  });
+}
+
+/**
+ * Drop candidates whose parsed release title shares no meaningful token with
+ * the Cinemeta title/original/alias names (fail-open when either side has no
+ * usable title text). This catches cross-mapped rows such as a Portuguese
+ * "Porrada" release attached to an unrelated English film id.
+ */
+function filterCandidatesByTitle(candidates, titles) {
+  const expectedSets = expectedTitleTokenSets(titles);
+  if (expectedSets.length === 0) {
+    return { streams: candidates, titleFilteredCount: 0 };
+  }
+  const streams = [];
+  let titleFilteredCount = 0;
+  for (const candidate of candidates) {
+    if (
+      candidate &&
+      !candidateTitleMatches(
+        extractReleaseTitleTokens(candidate),
+        expectedSets
+      )
+    ) {
+      titleFilteredCount += 1;
+      continue;
+    }
+    streams.push(candidate);
+  }
+  return { streams, titleFilteredCount };
+}
+
 /**
  * Drop Comet candidates whose explicit release year contradicts the expected
  * movie year (±1 year tolerance for festival/release-date differences).
@@ -251,7 +481,8 @@ function createStreamSources({
   logger,
   now = Date.now,
   sourceGraceMs = DEFAULT_SOURCE_GRACE_MS,
-  failureCooldownMs = DEFAULT_FAILURE_COOLDOWN_MS
+  failureCooldownMs = DEFAULT_FAILURE_COOLDOWN_MS,
+  titleFilterEnabled = true
 }) {
   const mergedCache = new Map();
   const sourceCooldowns = new Map();
@@ -264,6 +495,9 @@ function createStreamSources({
         (source) => source && typeof source.name === 'string' && source.service
       )
     : [];
+  const hasCometSource = sourceList.some(
+    (source) => source.name.toLowerCase() === 'comet'
+  );
   const graceMs =
     Number.isFinite(sourceGraceMs) && sourceGraceMs >= 0
       ? sourceGraceMs
@@ -272,9 +506,6 @@ function createStreamSources({
     Number.isFinite(failureCooldownMs) && failureCooldownMs >= 0
       ? failureCooldownMs
       : DEFAULT_FAILURE_COOLDOWN_MS;
-  const hasCometSource = sourceList.some(
-    (source) => source.name.toLowerCase() === 'comet'
-  );
 
   function tokenOf(array) {
     if (!array || typeof array !== 'object') return 0;
@@ -354,7 +585,9 @@ function createStreamSources({
     const current = now();
 
     const metadataEntry =
-      metadata && hasCometSource && type === 'movie'
+      metadata &&
+      type === 'movie' &&
+      (titleFilterEnabled || hasCometSource)
         ? { result: undefined, promise: null }
         : null;
     if (metadataEntry) {
@@ -440,7 +673,6 @@ function createStreamSources({
     let fulfilledCount = 0;
     const arrays = [];
     const counts = {};
-    let cometProduced = false;
     for (const entry of entries) {
       const result = entry.result;
       const source = entry.source;
@@ -448,13 +680,6 @@ function createStreamSources({
         arrays.push(result.value);
         counts[source.name] = result.value.length;
         fulfilledCount += 1;
-        if (
-          result.value.some(
-            (candidate) => candidate && candidate.source === 'comet'
-          )
-        ) {
-          cometProduced = true;
-        }
       } else {
         arrays.push(EMPTY_STREAMS);
         counts[source.name] = 0;
@@ -464,10 +689,12 @@ function createStreamSources({
       throw new Error('All stream sources failed');
     }
 
+    const rawMerged = arrays.flat();
     let expectedYear = null;
     let expectedTitleYears = [];
+    let expectedTitles = [];
     if (metadataEntry) {
-      if (cometProduced) {
+      if (rawMerged.length > 0 && metadataEntry.result === undefined) {
         await waitUntil([metadataEntry], postPrimaryDeadline);
       }
       const metaResult = metadataEntry.result;
@@ -480,14 +707,29 @@ function createStreamSources({
         expectedYear = Number.isSafeInteger(metaResult.value.year)
           ? metaResult.value.year
           : null;
-        expectedTitleYears = extractYears(metaResult.value.name);
+        const name =
+          typeof metaResult.value.name === 'string' ? metaResult.value.name : '';
+        expectedTitles = Array.isArray(metaResult.value.titles)
+          ? metaResult.value.titles.filter((value) => typeof value === 'string')
+          : name
+            ? [name]
+            : [];
+        const titleYears = new Set();
+        for (const title of expectedTitles) {
+          for (const year of extractYears(title)) titleYears.add(year);
+        }
+        expectedTitleYears = [...titleYears];
       }
     }
 
     const tokens = arrays.map((array) =>
       array === EMPTY_STREAMS ? 0 : tokenOf(array)
     );
-    const metaKey = `${expectedYear === null ? '' : expectedYear}:${expectedTitleYears.join(',')}`;
+    const metaKey = JSON.stringify([
+      expectedYear,
+      expectedTitleYears,
+      expectedTitles
+    ]);
     const previous = mergedCache.get(key);
     if (
       previous &&
@@ -501,13 +743,24 @@ function createStreamSources({
       return previous.merged;
     }
 
-    const rawMerged = arrays.flat();
     const { streams: unique, dedupedCount } = dedupeStreamCandidates(rawMerged);
-    const { streams: merged, yearFilteredCount } = filterCometByYear(
+    const { streams: yearFiltered, yearFilteredCount } = filterCometByYear(
       unique,
       expectedYear,
       expectedTitleYears
     );
+    const { streams: merged, titleFilteredCount } = titleFilterEnabled
+      ? filterCandidatesByTitle(yearFiltered, expectedTitles)
+      : { streams: yearFiltered, titleFilteredCount: 0 };
+    if (titleFilteredCount > 0 && merged.length === 0 && rawMerged.length > 0) {
+      logger?.warn?.('Title filter removed all candidates', {
+        type,
+        id,
+        titleFilteredCount,
+        rawCount: rawMerged.length,
+        expectedTitles
+      });
+    }
     rememberMerged(key, {
       tokens,
       metaKey,
@@ -521,6 +774,7 @@ function createStreamSources({
       rawCount: rawMerged.length,
       dedupedCount,
       yearFilteredCount,
+      titleFilteredCount,
       expectedYear,
       mergedCount: merged.length
     });
@@ -535,7 +789,9 @@ function createStreamSources({
 module.exports = {
   createStreamSources,
   dedupeStreamCandidates,
+  extractReleaseTitleTokens,
   extractYears,
+  filterCandidatesByTitle,
   filterCometByYear,
   normalizeFileKey
 };

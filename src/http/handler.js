@@ -353,6 +353,28 @@ function createMoisaHandler({
       ) {
         return;
       }
+      if (err && err.statusCode === 503) {
+        if (res.headersSent) {
+          if (!res.destroyed) res.destroy();
+          return;
+        }
+        const retryAfter = Number(err.retryAfterSeconds);
+        if (Number.isSafeInteger(retryAfter) && retryAfter > 0) {
+          res.setHeader('Retry-After', String(retryAfter));
+        }
+        res.setHeader('Cache-Control', 'no-store');
+        logger?.warn?.('HTTP handler retryable error', {
+          message: err?.message || String(err),
+          code: err?.code
+        });
+        sendJson(
+          res,
+          503,
+          { err: err.publicMessage || 'service temporarily unavailable' },
+          headOnly
+        );
+        return;
+      }
       logger?.error?.('HTTP handler error', {
         message: err?.message || String(err),
         stack: err?.stack

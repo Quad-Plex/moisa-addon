@@ -326,6 +326,12 @@ function loadConfig(env = process.env) {
       { min: 25, max: 5000 }
     ),
     torrServerResolveTimeoutMs: 8000,
+    torrServerPlayMetadataWaitMs: parseInteger(
+      env,
+      'TORRSERVER_PLAY_METADATA_WAIT_MS',
+      22000,
+      { min: 0, max: 120000 }
+    ),
     ffprobePath: parseFfprobePath(env),
     codecProbeEnabled: parseBoolean(env, 'CODEC_PROBE_ENABLED', false),
     codecProbeWaitMs: parseInteger(env, 'CODEC_PROBE_WAIT_MS', 3000, {
@@ -387,6 +393,17 @@ function loadConfig(env = process.env) {
       min: 0,
       max: 16777216
     }),
+    streamPrefetchMetadataTimeoutMs: parseInteger(
+      env,
+      'STREAM_PREFETCH_METADATA_TIMEOUT_MS',
+      120000,
+      { min: 0, max: 600000 }
+    ),
+    streamTitleFilterEnabled: parseBoolean(
+      env,
+      'STREAM_TITLE_FILTER_ENABLED',
+      true
+    ),
     maxStreams: parseStreamMaxResults(env),
     logLevel: parseLogLevel(env)
   });

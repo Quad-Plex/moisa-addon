@@ -10,6 +10,7 @@ const {
   createAddon,
   parseSeriesInfo
 } = require('../src/addon');
+const { createTorrServerResolver } = require('../src/services/torrserver');
 const { silentLogger } = require('./helpers');
 
 const HASH = 'd2f01619075ae960729b61c0445c97f62630fcd4';
@@ -1201,20 +1202,28 @@ test('coalesced prefetch and play lookup counts one metadata timeout once', asyn
 
   const firstPromise = addon.handleStream({ type: 'movie', id: 'tt1', extra });
   await new Promise((resolve) => setImmediate(resolve));
-  const playPromise = addon.resolvePlayUrl({
-    type: 'movie',
-    id: 'tt1',
-    infoHash: HASH,
-    filename: 'Movie.mkv',
-    fileIndex: 0,
-    requestBaseUrl: 'http://host'
-  });
+  const playPromise = addon
+    .resolvePlayUrl({
+      type: 'movie',
+      id: 'tt1',
+      infoHash: HASH,
+      filename: 'Movie.mkv',
+      fileIndex: 0,
+      requestBaseUrl: 'http://host'
+    })
+    .then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error })
+    );
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(calls, 2);
 
   release(deadResult);
   const first = await firstPromise;
-  assert.ok(await playPromise);
+  const play = await playPromise;
+  assert.equal(play.ok, false);
+  assert.equal(play.error.statusCode, 503);
+  assert.equal(play.error.retryAfterSeconds, 2);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(first.streams.length, 1);
 
@@ -1598,4 +1607,685 @@ test('handleStream gives the top stream the foreground probe wait and queues the
   assert.deepEqual(calls[1].options, { waitMs: 0 });
   assert.match(result.streams[0].title, /Video: HEVC 10-bit 1920x1080 · Audio codec: AC-3 5\.1$/);
   assert.match(result.streams[1].title, /Codec: probing$/);
+});
+
+test('buildStremioStreams shows actual probed track languages instead of inferred flags', () => {
+  const codecs = new Map([
+    [
+      `${HASH}:Porrada.mkv`,
+      {
+        status: 'ok',
+        video: { codec: 'h264', width: 1920, height: 1080, bitDepth: 8 },
+        audio: [
+          { codec: 'ac3', layout: '5.1', language: 'por' },
+          { codec: 'ac3', layout: '5.1', language: 'fra' }
+        ]
+      }
+    ]
+  ]);
+  const streams = buildStremioStreams({
+    candidates: [
+      {
+        infoHash: HASH,
+        name: 'Torrentio\n1080p',
+        title: 'Porrada 2026 DUAL 5.1\n🇩🇪 / 🇬🇧',
+        behaviorHints: { filename: 'Porrada.mkv' }
+      }
+    ],
+    type: 'movie',
+    id: 'tt1',
+    selfBase: 'http://host',
+    maxStreams: 1,
+    codecs,
+    logger: silentLogger()
+  });
+  assert.equal(
+    streams[0].title,
+    'Porrada 2026 DUAL 5.1\nAudio: 🇵🇹 Portuguese / 🇫🇷 French · Video: H.264 8-bit 1920x1080 · Audio codec: AC-3 5.1'
+  );
+});
+
+test('handleStream filters probed-language mismatches and backfills from the next candidate', async () => {
+  const candidates = [
+    {
+      infoHash: HASH,
+      name: 'Fake-GER',
+      title: 'Fake.Movie.2026.1080p.GERMAN\n👤 50\n🇩🇪',
+      behaviorHints: { filename: 'Fake.mkv' }
+    },
+    {
+      infoHash: 'b'.repeat(40),
+      name: 'Real-ENG',
+      title: 'Real.Movie.2026.1080p.ENGLISH\n👤 10\n🇬🇧',
+      behaviorHints: { filename: 'Real.mkv' }
+    }
+  ];
+  const addon = createAddon({
+    config: baseConfig({ maxStreams: 2, streamPrefetchCount: 0, codecProbeWaitMs: 100 }),
+    torrentio: { getStreams: async () => candidates },
+    torrServer: {
+      hasCachedFileStats: () => true,
+      resolveFileId: async () => 1
+    },
+    codecProbe: {
+      probeCandidates: async (items) => {
+        const results = new Map();
+        for (const item of items) {
+          if (item.infoHash === HASH) {
+            results.set(`${item.infoHash}:${item.filename}`, {
+              status: 'ok',
+              video: { codec: 'h264', width: 1920, height: 1080 },
+              audio: [
+                { codec: 'ac3', layout: '5.1', language: 'por' },
+                { codec: 'ac3', layout: '5.1', language: 'fra' }
+              ]
+            });
+          } else {
+            results.set(`${item.infoHash}:${item.filename}`, {
+              status: 'pending'
+            });
+          }
+        }
+        return results;
+      }
+    },
+    logger: silentLogger()
+  });
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(
+    result.streams.map((stream) => stream.name),
+    ['Real-ENG']
+  );
+});
+
+test('handleStream only foreground-waits for the top codec probe when metadata is cached', async () => {
+  const calls = [];
+  let metadataWarm = false;
+  const candidate = {
+    infoHash: HASH,
+    name: 'GER-1080p',
+    title: 'Movie.2026.1080p.GERMAN\n👤 10\n🇩🇪',
+    behaviorHints: { filename: 'Movie.mkv' }
+  };
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 1,
+      streamPrefetchCount: 0,
+      codecProbeWaitMs: 1234
+    }),
+    torrentio: { getStreams: async () => [candidate] },
+    torrServer: {
+      hasCachedFileStats: () => metadataWarm,
+      resolveFileId: async () => 1
+    },
+    codecProbe: {
+      probeCandidates: async (items, options) => {
+        calls.push({ items, options });
+        return new Map(
+          items.map((item) => [
+            `${item.infoHash}:${item.filename}`,
+            { status: 'pending' }
+          ])
+        );
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const cold = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(calls[0].options, { waitMs: 0, foreground: true });
+  assert.match(cold.streams[0].title, /Codec: probing$/);
+
+  metadataWarm = true;
+  await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(calls[1].options, { waitMs: 1234 });
+});
+
+test('handleStream demotes a slow-metadata swarm with connected peers after two timeouts', async () => {
+  const top = {
+    infoHash: 'a'.repeat(40),
+    name: 'GER-4K-slow',
+    title: 'Movie.2026.2160p.WEB-DL.GERMAN\n👤 500\n🇩🇪',
+    behaviorHints: { filename: 'Movie.4K.mkv' }
+  };
+  const second = {
+    infoHash: 'b'.repeat(40),
+    name: 'GER-1080p-healthy',
+    title: 'Movie.2026.1080p.WEB-DL.GERMAN\n👤 50\n🇩🇪',
+    behaviorHints: { filename: 'Movie.1080.mkv' }
+  };
+  let clock = 1000;
+  let calls = 0;
+  const logger = silentLogger();
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 2,
+      streamPrefetchCount: 1,
+      streamPrefetchMetadataTimeoutMs: 0
+    }),
+    torrentio: { getStreams: async () => [top, second] },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash, filename) {
+        calls += 1;
+        return {
+          id: null,
+          status: {
+            file_stats: [],
+            active_peers: 2,
+            total_peers: 10,
+            connected_seeders: 1
+          }
+        };
+      }
+    },
+    logger,
+    now: () => clock
+  });
+  const extra = { _base: 'http://host' };
+
+  const first = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(
+    first.streams.map((stream) => stream.name),
+    ['GER-4K-slow', 'GER-1080p-healthy']
+  );
+
+  clock += 20_001;
+  const secondResult = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(
+    secondResult.streams.map((stream) => stream.name),
+    ['GER-4K-slow', 'GER-1080p-healthy']
+  );
+
+  const third = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.deepEqual(
+    third.streams.map((stream) => stream.name),
+    ['GER-1080p-healthy', 'GER-4K-slow']
+  );
+  const selectionLog = logger.entries.find(
+    (entry) =>
+      entry[1] === 'Stream candidates selected' &&
+      entry[2] &&
+      entry[2].slowMetadataDemotedCount === 1
+  );
+  assert.ok(selectionLog, 'slow demotion should be reported in selection summary');
+  assert.equal(calls, 2);
+});
+
+test('a late metadata watcher warms the top stream once metadata arrives', async () => {
+  const warmed = [];
+  const resolverCalls = [];
+  let resolveWarm;
+  const warmedOnce = new Promise((resolve) => {
+    resolveWarm = resolve;
+  });
+  const candidate = {
+    infoHash: HASH,
+    name: 'GER-1080p',
+    title: 'Movie.2026.1080p.GERMAN\n👤 20\n🇩🇪',
+    behaviorHints: { filename: 'Movie.mkv' }
+  };
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 1,
+      streamPrefetchCount: 1,
+      streamPrefetchBytes: 512,
+      streamPrefetchMetadataTimeoutMs: 5000
+    }),
+    torrentio: { getStreams: async () => [candidate] },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash, filename, options) {
+        resolverCalls.push({ infoHash, filename, options });
+        if (options && options.timeoutMs) {
+          return {
+            id: 9,
+            status: {
+              file_stats: [{ id: 9, path: 'Movie.mkv', length: 1000 }],
+              active_peers: 2,
+              total_peers: 10,
+              connected_seeders: 1
+            }
+          };
+        }
+        return {
+          id: null,
+          status: {
+            file_stats: [],
+            active_peers: 2,
+            total_peers: 10,
+            connected_seeders: 1
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      async warm(args) {
+        warmed.push(args);
+        resolveWarm();
+        return true;
+      }
+    },
+    logger: silentLogger()
+  });
+
+  await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  await Promise.race([
+    warmedOnce,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('warm did not run in time')), 500)
+    )
+  ]);
+  assert.equal(resolverCalls.length, 2);
+  assert.deepEqual(resolverCalls[1].options, { timeoutMs: 5000 });
+  assert.deepEqual(warmed, [
+    { infoHash: HASH, filename: 'Movie.mkv', index: 9, bytes: 512 }
+  ]);
+});
+
+test('resolvePlayUrl waits longer for pending metadata with peers, then returns retryable 503', async () => {
+  const calls = [];
+  const addon = createAddon({
+    config: baseConfig({ torrServerPlayMetadataWaitMs: 5000 }),
+    torrentio: { getStreams: async () => [] },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash, filename, options) {
+        calls.push({ infoHash, filename, options });
+        if (options && options.timeoutMs) {
+          return {
+            id: 4,
+            status: {
+              file_stats: [{ id: 4, path: 'Movie.mkv', length: 1000 }],
+              active_peers: 2,
+              total_peers: 10,
+              connected_seeders: 1
+            }
+          };
+        }
+        return {
+          id: null,
+          status: {
+            file_stats: [],
+            active_peers: 2,
+            total_peers: 10,
+            connected_seeders: 1
+          }
+        };
+      }
+    },
+    logger: silentLogger()
+  });
+  const url = await addon.resolvePlayUrl({
+    type: 'movie',
+    id: 'tt1',
+    infoHash: HASH,
+    filename: 'Movie.mkv',
+    fileIndex: 0
+  });
+  assert.equal(
+    url,
+    `${baseConfig().torrServerUrl}/stream/Movie.mkv?link=${HASH}&index=4&play`
+  );
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].options, { timeoutMs: 5000 });
+
+  const stillPending = createAddon({
+    config: baseConfig({ torrServerPlayMetadataWaitMs: 5000 }),
+    torrentio: { getStreams: async () => [] },
+    torrServer: {
+      resolveFileIdWithStatus: async () => ({
+        id: null,
+        status: {
+          file_stats: [],
+          active_peers: 2,
+          total_peers: 10,
+          connected_seeders: 1
+        }
+      })
+    },
+    logger: silentLogger()
+  });
+  await assert.rejects(
+    () =>
+      stillPending.resolvePlayUrl({
+        type: 'movie',
+        id: 'tt1',
+        infoHash: HASH,
+        filename: 'Movie.mkv',
+        fileIndex: 0
+      }),
+    (err) => err.statusCode === 503 && err.retryAfterSeconds === 2
+  );
+});
+
+test('probing equivalent language tags does not duplicate audio labels', () => {
+  const codecs = new Map([
+    [
+      `${HASH}:Movie.mkv`,
+      {
+        status: 'ok',
+        video: { codec: 'h264', width: 1920, height: 1080 },
+        audio: [
+          { codec: 'aac', layout: '2.0', language: 'ger' },
+          { codec: 'aac', layout: '2.0', language: 'deu' },
+          { codec: 'aac', layout: '2.0', language: 'en' },
+          { codec: 'aac', layout: '2.0', language: 'eng' }
+        ]
+      }
+    ]
+  ]);
+  const streams = buildStremioStreams({
+    candidates: [
+      {
+        infoHash: HASH,
+        name: 'Torrentio 1080p',
+        title: 'Movie.2026.German.English\n🇩🇪 / 🇬🇧',
+        behaviorHints: { filename: 'Movie.mkv' }
+      }
+    ],
+    type: 'movie',
+    id: 'tt1',
+    selfBase: 'http://host',
+    maxStreams: 1,
+    codecs,
+    logger: silentLogger()
+  });
+  assert.equal(
+    streams[0].title,
+    'Movie.2026.German.English\nAudio: 🇩🇪 German / 🇬🇧 English · Video: H.264 1920x1080 · Audio codec: AAC 2.0'
+  );
+});
+
+test('a probed-language mismatch filters every candidate and returns an empty list', async () => {
+  const candidate = {
+    infoHash: HASH,
+    name: 'Fake-GER',
+    title: 'Movie.2026.1080p.GERMAN\n👤 50\n🇩🇪',
+    behaviorHints: { filename: 'Movie.mkv' }
+  };
+  const addon = createAddon({
+    config: baseConfig({ maxStreams: 2, streamPrefetchCount: 0 }),
+    torrentio: { getStreams: async () => [candidate] },
+    torrServer: { hasCachedFileStats: () => true, resolveFileId: async () => 1 },
+    codecProbe: {
+      probeCandidates: async (items) =>
+        new Map(
+          items.map((item) => [
+            `${item.infoHash}:${item.filename}`,
+            {
+              status: 'ok',
+              video: { codec: 'h264', width: 1920, height: 1080 },
+              audio: [
+                { codec: 'ac3', layout: '5.1', language: 'por' },
+                { codec: 'ac3', layout: '5.1', language: 'fra' }
+              ]
+            }
+          ])
+        )
+    },
+    logger: silentLogger()
+  });
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(result, { streams: [] });
+});
+
+test('backfilled top candidate is probed after a probed-language reselection', async () => {
+  const candidates = [
+    {
+      infoHash: HASH,
+      name: 'Fake-GER',
+      title: 'Fake.Movie.2026.1080p.GERMAN\n👤 50\n🇩🇪',
+      behaviorHints: { filename: 'Fake.mkv' }
+    },
+    {
+      infoHash: 'b'.repeat(40),
+      name: 'Real-ENG',
+      title: 'Real.Movie.2026.1080p.ENGLISH\n👤 10\n🇬🇧',
+      behaviorHints: { filename: 'Real.mkv' }
+    }
+  ];
+  const calls = [];
+  const addon = createAddon({
+    config: baseConfig({ maxStreams: 2, streamPrefetchCount: 0, codecProbeWaitMs: 100 }),
+    torrentio: { getStreams: async () => candidates },
+    torrServer: { hasCachedFileStats: () => true, resolveFileId: async () => 1 },
+    codecProbe: {
+      probeCandidates: async (items, options) => {
+        calls.push({ items, options });
+        const map = new Map();
+        for (const item of items) {
+          if (item.infoHash === HASH) {
+            map.set(`${item.infoHash}:${item.filename}`, {
+              status: 'ok',
+              video: { codec: 'h264', width: 1920, height: 1080 },
+              audio: [
+                { codec: 'ac3', layout: '5.1', language: 'por' },
+                { codec: 'ac3', layout: '5.1', language: 'fra' }
+              ]
+            });
+          } else {
+            map.set(`${item.infoHash}:${item.filename}`, {
+              status: 'pending'
+            });
+          }
+        }
+        return map;
+      }
+    },
+    logger: silentLogger()
+  });
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(result.streams.map((stream) => stream.name), ['Real-ENG']);
+  assert.match(result.streams[0].title, /Codec: probing$/);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].items[0].infoHash, 'b'.repeat(40));
+  assert.deepEqual(calls[1].options, { waitMs: 0, foreground: true });
+});
+
+test('mixed tagged and untagged probed audio tracks do not filter a candidate', async () => {
+  const candidate = {
+    infoHash: HASH,
+    name: 'Movie-GER',
+    title: 'Movie.2026.1080p.GERMAN\n👤 50\n🇩🇪',
+    behaviorHints: { filename: 'Movie.mkv' }
+  };
+  const addon = createAddon({
+    config: baseConfig({ maxStreams: 1, streamPrefetchCount: 0 }),
+    torrentio: { getStreams: async () => [candidate] },
+    torrServer: { hasCachedFileStats: () => true, resolveFileId: async () => 1 },
+    codecProbe: {
+      probeCandidates: async (items) =>
+        new Map(
+          items.map((item) => [
+            `${item.infoHash}:${item.filename}`,
+            {
+              status: 'ok',
+              video: { codec: 'h264', width: 1920, height: 1080 },
+              audio: [
+                { codec: 'ac3', layout: '5.1', language: 'por' },
+                { codec: 'ac3', layout: '5.1', language: '' }
+              ]
+            }
+          ])
+        )
+    },
+    logger: silentLogger()
+  });
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.match(result.streams[0].title, /Audio: 🇵🇹 Portuguese/);
+});
+
+test('consecutive timeout counters stay separate across peer/no-peer transitions', async () => {
+  const top = {
+    infoHash: 'a'.repeat(40),
+    name: 'GER-4K',
+    title: 'Movie.2026.2160p.WEB-DL.GERMAN\n👤 500\n🇩🇪',
+    behaviorHints: { filename: 'Movie.4K.mkv' }
+  };
+  const second = {
+    infoHash: 'b'.repeat(40),
+    name: 'GER-1080p',
+    title: 'Movie.2026.1080p.WEB-DL.GERMAN\n👤 50\n🇩🇪',
+    behaviorHints: { filename: 'Movie.1080.mkv' }
+  };
+  let clock = 1000;
+  let calls = 0;
+  const logger = silentLogger();
+  const addon = createAddon({
+    config: baseConfig({
+      maxStreams: 2,
+      streamPrefetchCount: 1,
+      streamPrefetchMetadataTimeoutMs: 0
+    }),
+    torrentio: { getStreams: async () => [top, second] },
+    torrServer: {
+      async resolveFileIdWithStatus() {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            id: null,
+            status: {
+              file_stats: [],
+              active_peers: 0,
+              total_peers: 5,
+              connected_seeders: 0
+            }
+          };
+        }
+        return {
+          id: null,
+          status: {
+            file_stats: [],
+            active_peers: 2,
+            total_peers: 5,
+            connected_seeders: 1
+          }
+        };
+      }
+    },
+    logger,
+    now: () => clock
+  });
+  const extra = { _base: 'http://host' };
+  await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  clock += 20_001;
+  await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const third = await addon.handleStream({ type: 'movie', id: 'tt1', extra });
+  assert.deepEqual(
+    third.streams.map((stream) => stream.name),
+    ['GER-4K', 'GER-1080p']
+  );
+  assert.equal(
+    logger.entries.some(
+      (entry) =>
+        entry[1] === 'Stream candidates selected' &&
+        entry[2] &&
+        entry[2].slowMetadataDemotedCount === 1
+    ),
+    false
+  );
+});
+
+test('resolvePlayUrl joins an in-flight longer metadata job and resolves after pending wait', async () => {
+  const started = Date.now();
+  const resolver = createTorrServerResolver({
+    internalUrl: 'http://127.0.0.1:8090',
+    requestTimeoutMs: 100,
+    pollIntervalMs: 5,
+    resolveTimeoutMs: 20,
+    fetchImpl: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      if (payload.action !== 'get') {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          text: async () => JSON.stringify({ status: 'ok' })
+        };
+      }
+      if (Date.now() - started >= 35) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          text: async () =>
+            JSON.stringify({
+              file_stats: [{ id: 4, path: 'Movie.mkv', length: 100 }],
+              active_peers: 2,
+              total_peers: 5,
+              connected_seeders: 1
+            })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () =>
+          JSON.stringify({
+            file_stats: [],
+            active_peers: 2,
+            total_peers: 5,
+            connected_seeders: 1
+          })
+      };
+    },
+    logger: silentLogger()
+  });
+  const addon = createAddon({
+    config: baseConfig({ torrServerPlayMetadataWaitMs: 300 }),
+    torrentio: { getStreams: async () => [] },
+    torrServer: resolver,
+    logger: silentLogger()
+  });
+  const probeJob = resolver.resolveFileIdWithStatus(HASH, 'Movie.mkv', {
+    timeoutMs: 250
+  });
+  const url = await addon.resolvePlayUrl({
+    type: 'movie',
+    id: 'tt1',
+    infoHash: HASH,
+    filename: 'Movie.mkv',
+    fileIndex: 0
+  });
+  assert.equal(
+    url,
+    `${baseConfig().torrServerUrl}/stream/Movie.mkv?link=${HASH}&index=4&play`
+  );
+  await probeJob;
 });

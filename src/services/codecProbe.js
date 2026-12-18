@@ -2,6 +2,7 @@
 
 const { spawn: defaultSpawn } = require('node:child_process');
 const { validInfoHash } = require('../utils/validation');
+const { normalizeAudioLanguageTag } = require('../utils/languages');
 
 const DEFAULT_WAIT_MS = 3000;
 const DEFAULT_TIMEOUT_MS = 30000;
@@ -9,6 +10,7 @@ const DEFAULT_METADATA_TIMEOUT_MS = 15000;
 const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_FAILURE_TTL_MS = 60 * 1000;
+const DEFAULT_PENDING_TTL_MS = 5 * 1000;
 const DEFAULT_CACHE_MAX_ENTRIES = 500;
 const DEFAULT_QUEUE_LIMIT = 128;
 const MAX_FFPROBE_STDOUT_BYTES = 512 * 1024;
@@ -23,7 +25,7 @@ const FFPROBE_ARGS = Object.freeze([
   '-analyzeduration',
   '2M',
   '-show_entries',
-  'stream=codec_type,codec_name,profile,width,height,pix_fmt,bits_per_raw_sample,channels,channel_layout',
+  'stream=codec_type,codec_name,profile,width,height,pix_fmt,bits_per_raw_sample,channels,channel_layout:stream_tags=language',
   '-of',
   'json'
 ]);
@@ -96,14 +98,18 @@ function parseFfprobeOutput(output) {
       if (!codec) continue;
       const channels = Number(stream.channels);
       const layout = normalizeLayout(stream.channel_layout, stream.channels);
-      const audioKey = `${codec}|${layout}`;
+      const tags =
+        stream.tags && typeof stream.tags === 'object' ? stream.tags : {};
+      const language = normalizeAudioLanguageTag(tags.language);
+      const audioKey = `${codec}|${layout}|${language}`;
       if (seenAudio.has(audioKey) || audio.length >= MAX_AUDIO_STREAMS) continue;
       seenAudio.add(audioKey);
       audio.push({
         codec,
         profile: typeof stream.profile === 'string' ? stream.profile.trim() : '',
         channels: Number.isSafeInteger(channels) && channels > 0 ? channels : null,
-        layout
+        layout,
+        language
       });
     }
   }
@@ -214,6 +220,7 @@ function createCodecProbe({
   concurrency = DEFAULT_CONCURRENCY,
   cacheTtlMs = DEFAULT_CACHE_TTL_MS,
   failureTtlMs = DEFAULT_FAILURE_TTL_MS,
+  pendingTtlMs = DEFAULT_PENDING_TTL_MS,
   cacheMaxEntries = DEFAULT_CACHE_MAX_ENTRIES,
   queueLimit = DEFAULT_QUEUE_LIMIT,
   torrServer,
@@ -230,16 +237,17 @@ function createCodecProbe({
   const maxBackgroundConcurrency = maxConcurrency > 1 ? maxConcurrency - 1 : 1;
   let active = 0;
   let activeBackground = 0;
+  let cacheVersion = 0;
 
   function deleteCacheEntry(key) {
-    cache.delete(key);
+    if (cache.delete(key)) cacheVersion += 1;
   }
 
   function getCached(key) {
     const entry = cache.get(key);
     if (!entry) return null;
     if (entry.expiresAt <= now()) {
-      cache.delete(key);
+      deleteCacheEntry(key);
       return null;
     }
     cache.delete(key);
@@ -248,7 +256,12 @@ function createCodecProbe({
   }
 
   function cacheSet(key, result) {
-    const ttl = result.status === 'ok' ? cacheTtlMs : failureTtlMs;
+    const ttl =
+      result.status === 'ok'
+        ? cacheTtlMs
+        : result.status === 'pending'
+          ? pendingTtlMs
+          : failureTtlMs;
     if (ttl <= 0) {
       deleteCacheEntry(key);
       return;
@@ -257,9 +270,10 @@ function createCodecProbe({
     while (cache.size >= cacheMaxEntries) {
       const oldestKey = cache.keys().next().value;
       if (oldestKey === undefined) break;
-      cache.delete(oldestKey);
+      deleteCacheEntry(oldestKey);
     }
     cache.set(key, { result, expiresAt: now() + ttl });
+    cacheVersion += 1;
   }
 
   function buildProbeUrl(infoHash, fileId) {
@@ -291,7 +305,7 @@ function createCodecProbe({
       });
       return { status: 'failed', reason: 'metadata_error' };
     }
-    if (!fileId) return { status: 'failed', reason: 'metadata_timeout' };
+    if (!fileId) return { status: 'pending', reason: 'metadata_pending' };
 
     const result = await runFfprobe({
       ffprobePath,
@@ -383,7 +397,8 @@ function createCodecProbe({
     const pendingKeys = [];
     const enqueueJobs = options.enqueue !== false;
     const budget = Number.isFinite(options.waitMs) ? options.waitMs : waitMs;
-    const foreground = budget > 0;
+    const foreground =
+      options.foreground === true || (options.foreground !== false && budget > 0);
 
     for (const candidate of Array.isArray(candidates) ? candidates : []) {
       if (!candidate || typeof candidate !== 'object') continue;
@@ -441,7 +456,29 @@ function createCodecProbe({
     return new Map(results);
   }
 
+  function getCachedResult(infoHash, filename) {
+    const key = codecCacheKey(
+      String(infoHash || '').trim().toLowerCase(),
+      filename || ''
+    );
+    return getCached(key);
+  }
+
+  function pruneExpiredCache() {
+    const current = now();
+    for (const [key, entry] of cache) {
+      if (entry.expiresAt <= current) deleteCacheEntry(key);
+    }
+  }
+
+  function getVersion() {
+    pruneExpiredCache();
+    return cacheVersion;
+  }
+
   return {
+    getCachedResult,
+    getVersion,
     probeCandidates
   };
 }

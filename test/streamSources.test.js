@@ -5,7 +5,9 @@ const assert = require('node:assert/strict');
 const {
   createStreamSources,
   dedupeStreamCandidates,
+  extractReleaseTitleTokens,
   extractYears,
+  filterCandidatesByTitle,
   filterCometByYear,
   normalizeFileKey
 } = require('../src/services/streamSources');
@@ -280,6 +282,119 @@ test('filterCometByYear rejects mismatched Comet movies, ignores title years and
   );
   // Without title-year metadata a title-year token is still treated as a year.
   assert.equal(filterCometByYear([titleYear], 2019, []).yearFilteredCount, 1);
+});
+
+test('filterCandidatesByTitle drops wrong-film rows and fails open on unclear titles', () => {
+  const porrada = candidate({
+    infoHash: HASH('a'),
+    name: 'Torrentio 1080p',
+    title: 'Porrada 2026 WEB-DL 1080p x264 DUAL 5.1\n👤 13 💾 2.39 GB ⚙️ BluDV',
+    behaviorHints: { filename: 'Porrada 2026 WEB-DL 1080p x264 DUAL 5.1.mkv' }
+  });
+  const right = candidate({
+    infoHash: HASH('b'),
+    name: 'Torrentio 1080p',
+    title: 'You Can See Everything 2026 1080p\n👤 20',
+    behaviorHints: { filename: 'You.Can.See.Everything.2026.1080p.mkv' }
+  });
+  const localized = candidate({
+    infoHash: HASH('c'),
+    name: 'Torrentio 1080p',
+    title: 'Harry Potter und der Halbblutprinz 2002 1080p',
+    behaviorHints: {
+      filename: 'Harry.Potter.und.der.Halbblutprinz.2002.1080p.mkv'
+    }
+  });
+  assert.deepEqual(extractReleaseTitleTokens(porrada), ['porrada']);
+  assert.deepEqual(extractReleaseTitleTokens(right), [
+    'you',
+    'can',
+    'see',
+    'everything'
+  ]);
+
+  const { streams, titleFilteredCount } = filterCandidatesByTitle(
+    [porrada, right, localized],
+    ['You Can See Everything', 'Harry Potter and the Chamber of Secrets']
+  );
+  assert.equal(titleFilteredCount, 1);
+  assert.deepEqual(streams.map((item) => item.infoHash), [HASH('b'), HASH('c')]);
+
+  // Fail open when the title list is missing/empty or a candidate has no
+  // parseable title tokens.
+  assert.equal(
+    filterCandidatesByTitle([porrada], []).titleFilteredCount,
+    0
+  );
+  assert.equal(
+    filterCandidatesByTitle(
+      [candidate({ infoHash: HASH('d'), title: '', behaviorHints: {} })],
+      ['You Can See Everything']
+    ).titleFilteredCount,
+    0
+  );
+  // Title years such as 1917 are preserved rather than treated as release tags.
+  assert.deepEqual(
+    extractReleaseTitleTokens(
+      candidate({
+        title: '1917.2019.1080p.GERMAN',
+        behaviorHints: { filename: '1917.2019.1080p.GERMAN.mkv' }
+      })
+    ),
+    ['1917']
+  );
+});
+
+test('createStreamSources applies title matching to Torrentio rows and supports disabling it', async () => {
+  const torrentioStreams = [
+    candidate({
+      infoHash: HASH('a'),
+      name: 'Porrada-wrong-film',
+      title: 'Porrada 2026 WEB-DL 1080p x264 DUAL 5.1',
+      behaviorHints: { filename: 'Porrada 2026 WEB-DL 1080p x264 DUAL 5.1.mkv' }
+    }),
+    candidate({
+      infoHash: HASH('b'),
+      name: 'You-Can-See-Everything',
+      title: 'You.Can.See.Everything.2026.1080p.GERMAN',
+      behaviorHints: { filename: 'You.Can.See.Everything.2026.1080p.GERMAN.mkv' }
+    })
+  ];
+  const metadata = {
+    getTitleInfo: async () => ({
+      name: 'You Can See Everything',
+      year: 2026,
+      titles: ['You Can See Everything']
+    })
+  };
+  const logger = silentLogger();
+  const service = createStreamSources({
+    sources: [
+      { name: 'torrentio', service: { getStreams: async () => torrentioStreams } }
+    ],
+    metadata,
+    logger
+  });
+  const streams = await service.getStreams({ type: 'movie', id: 'tt45368240' });
+  assert.deepEqual(streams.map((item) => item.name), ['You-Can-See-Everything']);
+  const summary = logger.entries.find(
+    (entry) => entry[1] === 'Stream sources merged'
+  );
+  assert.equal(summary[2].titleFilteredCount, 1);
+
+  const disabled = createStreamSources({
+    sources: [
+      { name: 'torrentio', service: { getStreams: async () => torrentioStreams } }
+    ],
+    metadata,
+    titleFilterEnabled: false,
+    logger: silentLogger()
+  });
+  const unfiltered = await disabled.getStreams({
+    type: 'movie',
+    id: 'tt45368240'
+  });
+  assert.equal(unfiltered.length, 2);
 });
 
 test('createStreamSources merges, dedupes, filters Comet years and logs a summary', async () => {
@@ -712,4 +827,126 @@ test('createStreamSources filters out non-array source results without hiding ot
   });
   const streams = await service.getStreams({ type: 'movie', id: 'tt1' });
   assert.deepEqual(streams.map((item) => item.name), ['Comet']);
+});
+
+test('title matching uses both filename and title line, strips prefix tags and weak words', () => {
+  const genericFilenameWithDuneTitle = candidate({
+    infoHash: HASH('a'),
+    name: 'Torrentio 1080p',
+    title: 'Dune.Part.Two.2024.1080p.GERMAN',
+    behaviorHints: { filename: 'Movie.mkv' }
+  });
+  const prefixed = candidate({
+    infoHash: HASH('b'),
+    name: 'Torrentio 1080p',
+    title: '[YTS] The.Web.2024.1080p.GERMAN',
+    behaviorHints: { filename: '[YTS] The.Web.2024.1080p.GERMAN.mkv' }
+  });
+  const wrongSharedWeakWord = candidate({
+    infoHash: HASH('c'),
+    name: 'Torrentio 1080p',
+    title: 'You.Are.Next.2026.1080p.GERMAN',
+    behaviorHints: { filename: 'You.Are.Next.2026.1080p.GERMAN.mkv' }
+  });
+  const dune = filterCandidatesByTitle(
+    [genericFilenameWithDuneTitle],
+    ['Dune: Part Two']
+  );
+  assert.equal(dune.titleFilteredCount, 0);
+  assert.equal(dune.streams.length, 1);
+
+  const web = filterCandidatesByTitle([prefixed], ['The Web']);
+  assert.equal(web.titleFilteredCount, 0);
+
+  const wrong = filterCandidatesByTitle(
+    [wrongSharedWeakWord],
+    ['You Can See Everything']
+  );
+  assert.equal(wrong.titleFilteredCount, 1);
+  assert.equal(wrong.streams.length, 0);
+});
+
+test('title-year extraction uses originalName/aliases and skips metadata when unused', async () => {
+  const rows = [
+    candidate({
+      infoHash: HASH('a'),
+      name: '1917-GER',
+      source: 'comet',
+      title: '1917.2019.1080p.GERMAN',
+      behaviorHints: { filename: '1917.2019.1080p.GERMAN.mkv' }
+    })
+  ];
+  const service = createStreamSources({
+    sources: [
+      { name: 'torrentio', service: { getStreams: async () => rows } },
+      {
+        name: 'comet',
+        optional: true,
+        service: { getStreams: async () => rows }
+      }
+    ],
+    metadata: {
+      getTitleInfo: async () => ({
+        name: '1917',
+        originalName: '1917',
+        year: 2019,
+        titles: ['1917']
+      })
+    },
+    logger: silentLogger()
+  });
+  const merged = await service.getStreams({ type: 'movie', id: 'tt8579674' });
+  assert.equal(merged.length, 1);
+
+  let metadataCalls = 0;
+  const skipped = createStreamSources({
+    sources: [
+      { name: 'torrentio', service: { getStreams: async () => rows } }
+    ],
+    titleFilterEnabled: false,
+    metadata: {
+      getTitleInfo: async () => {
+        metadataCalls += 1;
+        return { name: '1917', year: 2019, titles: ['1917'] };
+      }
+    },
+    logger: silentLogger()
+  });
+  assert.equal(
+    (await skipped.getStreams({ type: 'movie', id: 'tt1' })).length,
+    1
+  );
+  assert.equal(metadataCalls, 0);
+});
+
+test('title filter warns when it removes every candidate', async () => {
+  const logger = silentLogger();
+  const rows = [
+    candidate({
+      infoHash: HASH('a'),
+      name: 'Porrada',
+      title: 'Porrada 2026 1080p GERMAN',
+      behaviorHints: { filename: 'Porrada.2026.1080p.GERMAN.mkv' }
+    })
+  ];
+  const service = createStreamSources({
+    sources: [
+      { name: 'torrentio', service: { getStreams: async () => rows } }
+    ],
+    metadata: {
+      getTitleInfo: async () => ({
+        name: 'You Can See Everything',
+        year: 2026,
+        titles: ['You Can See Everything']
+      })
+    },
+    logger
+  });
+  const result = await service.getStreams({ type: 'movie', id: 'tt1' });
+  assert.equal(result.length, 0);
+  assert.ok(
+    logger.entries.some(
+      (entry) => entry[0] === 'warn' && entry[1] === 'Title filter removed all candidates'
+    )
+  );
 });

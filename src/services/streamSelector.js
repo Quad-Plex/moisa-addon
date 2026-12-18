@@ -35,6 +35,8 @@ const BLURAY_SOURCE_REGEX = /\b(?:bluray|blu-ray|bdrip|brrip|bdremux)\b/i;
 const WEB_SOURCE_REGEX = /\b(?:web-dl|webrip|web)\b/i;
 const HDTV_SOURCE_REGEX = /\b(?:hdtv|hdtvrip|dvdrip|dvd)\b/i;
 const HDR_REGEX = /\b(?:hdr|hdr10\+?|dolby vision|dovi|dv)\b/i;
+const MAX_TRUSTED_AUDIO_FLAGS = 6;
+const DUAL_AUDIO_REGEX = /\bdual\b/i;
 
 function addTokens(text, target, { allowShortCodes = false } = {}) {
   const tokenText = text.replace(SHORT_CODE_BRACKET_REGEX, ' ');
@@ -77,6 +79,7 @@ function detectAudioLanguagesUncached(candidate) {
   const subtitleLangs = new Set();
   const audioFlagLangs = new Set();
   const plainFlagLangs = new Set();
+  let ignoredAmbiguousAudioFlags = false;
   const lines = [];
   const seenLines = new Set();
   const addLines = (value) => {
@@ -111,13 +114,30 @@ function detectAudioLanguagesUncached(candidate) {
     const hasSubtitleKeyword = SUBTITLE_KEYWORD_REGEX.test(line);
 
     const flags = [];
+    const rawFlags = [];
     line = line.replace(FLAG_REGEX, (flag) => {
+      rawFlags.push(flag);
       flags.push(FLAG_LANGUAGES.get(flag) || 'other');
       return ' ';
     });
 
     if (flags.length > 0) {
-      if (hasAudioKeyword) {
+      const distinctFlags = new Set(rawFlags);
+      const distinctFlagLanguages = new Set(flags);
+      const hasDualAudioClaim =
+        hasAudioKeyword && DUAL_AUDIO_REGEX.test(rawLine);
+      // Provider lines such as "Dual Audio / <20 flags>" list a language
+      // catalogue (often audio+subtitle metadata), not the two audio tracks.
+      // A long flag list or a Dual claim contradicted by the mapped language
+      // count is not reliable audio evidence unless the title/filename names
+      // languages.
+      const untrustedAudioFlags =
+        hasAudioKeyword &&
+        ((hasDualAudioClaim && distinctFlagLanguages.size !== 2) ||
+          distinctFlags.size > MAX_TRUSTED_AUDIO_FLAGS);
+      if (untrustedAudioFlags) {
+        ignoredAmbiguousAudioFlags = true;
+      } else if (hasAudioKeyword) {
         for (const language of flags) audioFlagLangs.add(language);
       } else if (
         hasSubtitleKeyword ||
@@ -187,7 +207,8 @@ function detectAudioLanguagesUncached(candidate) {
 
   return {
     languages,
-    hasSignal: languages.size > 0
+    hasSignal: languages.size > 0,
+    untrustedFlagEvidence: ignoredAmbiguousAudioFlags
   };
 }
 
@@ -338,6 +359,8 @@ function selectStreamCandidates(
     heavyRemuxMinSeeders = 0,
     sizeDemotionBytes = 0,
     isUnhealthy = null,
+    isSlow = null,
+    isLanguageMismatched = null,
     sortKeys,
     maxResults,
     context = {}
@@ -350,6 +373,8 @@ function selectStreamCandidates(
   let seederFilteredCount = 0;
   let unhealthyFilteredCount = 0;
   let unknownSeederCount = 0;
+  let probedLanguageFilteredCount = 0;
+  let untrustedLanguageFilteredCount = 0;
 
   for (let index = 0; index < candidates.length; index += 1) {
     const candidate = candidates[index];
@@ -363,6 +388,12 @@ function selectStreamCandidates(
       continue;
     }
 
+    const filename =
+      candidate.behaviorHints &&
+      typeof candidate.behaviorHints.filename === 'string'
+        ? candidate.behaviorHints.filename
+        : '';
+
     const detected = detectAudioLanguages(candidate);
     let languageRank = languages.findIndex((language) =>
       detected.languages.has(language)
@@ -371,6 +402,9 @@ function selectStreamCandidates(
       if (!detected.hasSignal) {
         if (!allowUnknownLanguages) {
           languageFilteredCount += 1;
+          if (detected.untrustedFlagEvidence) {
+            untrustedLanguageFilteredCount += 1;
+          }
           continue;
         }
         languageRank = languages.length;
@@ -378,6 +412,14 @@ function selectStreamCandidates(
         languageFilteredCount += 1;
         continue;
       }
+    }
+
+    if (
+      typeof isLanguageMismatched === 'function' &&
+      Boolean(isLanguageMismatched(candidate, infoHash, filename))
+    ) {
+      probedLanguageFilteredCount += 1;
+      continue;
     }
 
     const seederInfo = parseSeederInfo(candidate);
@@ -393,11 +435,6 @@ function selectStreamCandidates(
       parseQualityBreakdown(candidate);
     const floor = Number(qualitySeedFloors?.[resolutionTier] || 0);
     const seedFloorFailed = seedersKnown && floor > 0 && seeders < floor;
-    const filename =
-      candidate.behaviorHints &&
-      typeof candidate.behaviorHints.filename === 'string'
-        ? candidate.behaviorHints.filename
-        : '';
     if (
       typeof isUnhealthy === 'function' &&
       Boolean(isUnhealthy(candidate, infoHash, filename))
@@ -405,6 +442,9 @@ function selectStreamCandidates(
       unhealthyFilteredCount += 1;
       continue;
     }
+    const slow =
+      typeof isSlow === 'function' &&
+      Boolean(isSlow(candidate, infoHash, filename));
     const remuxBelowFloor =
       seedersKnown &&
       resolutionTier >= 5 &&
@@ -424,6 +464,7 @@ function selectStreamCandidates(
       seedersKnown,
       qualityScore,
       seedFloorFailed,
+      slow,
       remuxBelowFloor,
       sizeBytes,
       oversize,
@@ -447,9 +488,10 @@ function selectStreamCandidates(
   }
 
   const demotionRank = (entry) => {
-    if (entry.oversize) return 3;
-    if (entry.seedFloorFailed) return 2;
-    if (entry.remuxBelowFloor) return 1;
+    if (entry.oversize) return 4;
+    if (entry.seedFloorFailed) return 3;
+    if (entry.remuxBelowFloor) return 2;
+    if (entry.slow) return 1;
     return 0;
   };
 
@@ -481,6 +523,9 @@ function selectStreamCandidates(
   const oversizeDemotedCount = selected.filter(
     (entry) => entry.oversize
   ).length;
+  const slowMetadataDemotedCount = selected.filter(
+    (entry) => entry.slow
+  ).length;
   const summary = {
     ...context,
     total: candidates.length,
@@ -490,10 +535,13 @@ function selectStreamCandidates(
     seederFilteredCount,
     unhealthyFilteredCount,
     unknownSeederCount,
+    probedLanguageFilteredCount,
+    untrustedLanguageFilteredCount,
     fallbackOnlyFilteredCount,
     seedFloorDemotedCount,
     remuxLowSeedDemotedCount,
-    oversizeDemotedCount
+    oversizeDemotedCount,
+    slowMetadataDemotedCount
   };
   if (selected.length === 0) {
     logger?.warn?.('Stream selection returned no candidates', summary);

@@ -523,6 +523,50 @@ test('/play falls back to the requested file index when TorrServer fails', async
   }
 });
 
+test('/play returns a retryable 503 when TorrServer metadata is still pending', async () => {
+  const logger = silentLogger();
+  const handler = createMoisaHandler({
+    addon: {
+      getManifest() {
+        return { id: 'x' };
+      },
+      async handleStream() {
+        return { streams: [] };
+      },
+      async resolvePlayUrl() {
+        const error = new Error('metadata pending');
+        error.statusCode = 503;
+        error.code = 'METADATA_PENDING';
+        error.publicMessage = 'metadata pending, retry shortly';
+        error.retryAfterSeconds = 2;
+        throw error;
+      }
+    },
+    logger
+  });
+  const server = await startHttpServer(handler);
+  try {
+    const query = new URLSearchParams({
+      infoHash: HASH,
+      type: 'movie',
+      id: 'tt123',
+      filename: 'Movie.mkv'
+    });
+    const res = await fetch(`${server.baseUrl}/play?${query}`, {
+      redirect: 'manual'
+    });
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get('retry-after'), '2');
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await res.json(), { err: 'metadata pending, retry shortly' });
+    assert.ok(
+      logger.entries.some((entry) => entry[1] === 'HTTP handler retryable error')
+    );
+  } finally {
+    await server.close();
+  }
+});
+
 test('/play validates every parameter', async () => {
   const { app } = makeTestApp();
   const server = await startHttpServer(app.handler);

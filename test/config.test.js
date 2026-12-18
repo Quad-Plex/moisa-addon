@@ -31,6 +31,7 @@ test('loadConfig returns validated defaults', () => {
     torrServerRequestTimeoutMs: 3000,
     torrServerPollIntervalMs: 100,
     torrServerResolveTimeoutMs: 8000,
+    torrServerPlayMetadataWaitMs: 22000,
     ffprobePath: '/usr/bin/ffprobe',
     codecProbeEnabled: false,
     codecProbeWaitMs: 3000,
@@ -49,6 +50,8 @@ test('loadConfig returns validated defaults', () => {
     streamSortKeys: ['quality', 'seeders'],
     streamPrefetchCount: 1,
     streamPrefetchBytes: 0,
+    streamPrefetchMetadataTimeoutMs: 120000,
+    streamTitleFilterEnabled: true,
     maxStreams: 10,
     logLevel: 'info'
   });
@@ -81,6 +84,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
     TORRSERVER_URL: 'http://192.168.2.206:8093/ts/',
     TORRSERVER_INTERNAL_URL: 'http://127.0.0.1:8090/',
     TORRSERVER_POLL_INTERVAL_MS: '250',
+    TORRSERVER_PLAY_METADATA_WAIT_MS: '15000',
     FFPROBE_PATH: '/opt/custom/ffprobe',
     CODEC_PROBE_ENABLED: 'true',
     CODEC_PROBE_WAIT_MS: '2500',
@@ -99,6 +103,8 @@ test('loadConfig parses and normalizes environment overrides', () => {
     STREAM_SORT_KEYS: ' seeders , quality ',
     STREAM_PREFETCH_COUNT: '3',
     STREAM_PREFETCH_BYTES: '262144',
+    STREAM_PREFETCH_METADATA_TIMEOUT_MS: '90000',
+    STREAM_TITLE_FILTER_ENABLED: 'false',
     STREAM_MAX_RESULTS: '10',
     LOG_LEVEL: ' DEBUG '
   });
@@ -147,8 +153,11 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.equal(config.streamSourceGraceMs, 1500);
   assert.deepEqual(config.streamSortKeys, ['seeders', 'quality']);
   assert.equal(config.torrServerPollIntervalMs, 250);
+  assert.equal(config.torrServerPlayMetadataWaitMs, 15000);
   assert.equal(config.streamPrefetchCount, 3);
   assert.equal(config.streamPrefetchBytes, 262144);
+  assert.equal(config.streamPrefetchMetadataTimeoutMs, 90000);
+  assert.equal(config.streamTitleFilterEnabled, false);
   assert.equal(config.maxStreams, 10);
   assert.equal(config.logLevel, 'debug');
 });
@@ -242,6 +251,8 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ CODEC_PROBE_WAIT_MS: '30001' }, /CODEC_PROBE_WAIT_MS must be between/],
     [{ CODEC_PROBE_TIMEOUT_MS: '99' }, /CODEC_PROBE_TIMEOUT_MS must be between/],
     [{ CODEC_PROBE_METADATA_TIMEOUT_MS: '30001' }, /CODEC_PROBE_METADATA_TIMEOUT_MS must be between/],
+    [{ TORRSERVER_PLAY_METADATA_WAIT_MS: '-1' }, /TORRSERVER_PLAY_METADATA_WAIT_MS must be an integer/],
+    [{ TORRSERVER_PLAY_METADATA_WAIT_MS: '120001' }, /TORRSERVER_PLAY_METADATA_WAIT_MS must be between/],
     [{ CODEC_PROBE_CONCURRENCY: '17' }, /CODEC_PROBE_CONCURRENCY must be between/],
     [{ FFPROBE_PATH: '  ' }, /FFPROBE_PATH must be a non-empty path/],
     [{ TORRENTIO_TIMEOUT_MS: '10' }, /TORRENTIO_TIMEOUT_MS must be between/],
@@ -254,6 +265,8 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ STREAM_PREFETCH_COUNT: '11' }, /STREAM_PREFETCH_COUNT must be between/],
     [{ STREAM_PREFETCH_BYTES: '-1' }, /STREAM_PREFETCH_BYTES must be (an integer|between)/],
     [{ STREAM_PREFETCH_BYTES: '16777217' }, /STREAM_PREFETCH_BYTES must be between/],
+    [{ STREAM_PREFETCH_METADATA_TIMEOUT_MS: '600001' }, /STREAM_PREFETCH_METADATA_TIMEOUT_MS must be between/],
+    [{ STREAM_TITLE_FILTER_ENABLED: 'maybe' }, /STREAM_TITLE_FILTER_ENABLED must be a boolean/],
     [{ STREAM_PREFETCH_BYTES: 'abc' }, /STREAM_PREFETCH_BYTES must be an integer/],
     [{ MAX_STREAMS: '101' }, /MAX_STREAMS must be between/],
     [{ STREAM_MAX_RESULTS: '0' }, /STREAM_MAX_RESULTS must be between/],
