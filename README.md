@@ -44,6 +44,11 @@ This is the `Quad-Plex/moisa-addon` fork of
   movie rows whose release title shares no meaningful token with the Cinemeta
   name/originalName/aliases are dropped (fail-open, configurable via
   `STREAM_TITLE_FILTER_ENABLED`).
+- **Compact TV-friendly stream titles:** Stremio on Android TV shows only about
+  five description lines. `formatStreamTitle` keeps the first release line,
+  collapses all remaining metadata lines (Comet's emoji `📹`/`⭐`/`🏷️`/`💾`
+  rows) into one long ` | `-separated line, and appends the Audio/Codec line
+  last, so every stream uses at most three lines.
 - **Second source and dedupe union:** Torrentio and Comet are queried in
   parallel (failures of one do not block the other), merged in source order,
   and deduplicated by infoHash + normalized filename before selection. Movie

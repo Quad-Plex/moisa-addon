@@ -206,6 +206,35 @@ test('stream titles replace Torrentio flags with detected audio-only status', ()
   assert.equal(streams[0].name, 'Torrentio\n4k DV | HDR');
 });
 
+test('formatStreamTitle compacts multi-line Comet descriptions to at most three lines', () => {
+  const streams = buildStremioStreams({
+    candidates: [
+      {
+        infoHash: HASH,
+        name: 'Comet\n2160p',
+        title:
+          '📄 Harry.Potter.and.the.Half-Blood.Prince.2009.Eng.Fre.Ger.Ita.2160p.BluRay.Hybrid.Remux.DV.HDR.HEVC.DTS-X.7.1-SGF.mkv\n📹 hevc • DV • HDR | 🔊 DTS Lossless\n⭐ BluRay REMUX | 🏷️ SGF\n💾 66.7 GB 🔎 StremThru\n🌎/🇬🇧/🇩🇪',
+        behaviorHints: { filename: 'Movie.mkv' }
+      }
+    ],
+    type: 'movie',
+    id: 'tt1',
+    selfBase: 'http://host',
+    maxStreams: 1,
+    logger: silentLogger()
+  });
+  assert.equal(streams.length, 1);
+  const lines = streams[0].title.split('\n');
+  assert.equal(lines.length, 3);
+  assert.match(lines[0], /^📄 Harry\.Potter/);
+  assert.equal(
+    lines[1],
+    '📹 hevc • DV • HDR | 🔊 DTS Lossless | ⭐ BluRay REMUX | 🏷️ SGF | 💾 66.7 GB 🔎 StremThru'
+  );
+  assert.match(lines[2], /^Audio: /);
+  assert.equal(streams[0].title.includes('🌎'), false);
+});
+
 test('buildStremioStreams drops overly long filenames and huge file indices', () => {
   const streams = buildStremioStreams({
     candidates: [

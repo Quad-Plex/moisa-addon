@@ -203,20 +203,22 @@ function formatAudioLine(candidate, codec, options = {}) {
 function formatStreamTitle(candidate, fallbackTitle, codec, options = {}) {
   const rawTitle = String(candidate?.title || fallbackTitle || 'Moisa stream');
   const audioLine = formatAudioLine(candidate, codec, options);
-  const lines = rawTitle.split(/\r?\n/);
+  const lines = rawTitle
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !FLAG_CHAR_REGEX.test(line));
+  // Stremio on Android TV shows only ~5 lines. Keep the primary release line
+  // separate, collapse all remaining source metadata lines (Comet often emits
+  // one emoji field per line) into one long line, then append the audio/codec
+  // line: at most 3 lines and long lines are fine.
   const output = [];
-  let placed = false;
-  for (const line of lines) {
-    if (FLAG_CHAR_REGEX.test(line)) {
-      if (!placed) {
-        output.push(audioLine);
-        placed = true;
-      }
-      continue;
+  if (lines.length > 0) {
+    output.push(lines[0]);
+    if (lines.length > 1) {
+      output.push(lines.slice(1).join(' | '));
     }
-    output.push(line);
   }
-  if (!placed) output.push(audioLine);
+  output.push(audioLine);
   return output.join('\n');
 }
 
