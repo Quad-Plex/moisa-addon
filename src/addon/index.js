@@ -654,9 +654,15 @@ function createAddon({
     pruneHealth(timestamp);
     const existing = swarmHealth.get(key);
     const evaluated = evaluateSwarmHealth(existing, result, timestamp);
+    const keepDeadSince = Boolean(
+      existing && existing.healthy === false && evaluated.healthy === false
+    );
     const record = {
       ...evaluated,
-      checkedAt: timestamp
+      // Repeated no-peer observations keep the original dead timestamp so a
+      // dead entry still expires after SWARM_DEAD_TTL_MS instead of sliding
+      // forward on every retry.
+      checkedAt: keepDeadSince ? existing.checkedAt : timestamp
     };
 
     if (swarmHealth.has(key)) swarmHealth.delete(key);
@@ -1659,6 +1665,10 @@ function createAddon({
   }) {
     if (!validInfoHash(infoHash)) return null;
 
+    // Use the same basename normalization as candidate lookup/prefetch health
+    // so /play coalesces with in-flight jobs and updates the same health key.
+    const normalizedFilename = normalizeFilenameHint(filename);
+
     const configuredBase = config.torrServerUrl;
     let torrServerBase;
     if (configuredBase.startsWith('/')) {
@@ -1682,7 +1692,7 @@ function createAddon({
     let index = null;
     let resolved = null;
     try {
-      resolved = await resolveFileWithHealth(infoHash, filename);
+      resolved = await resolveFileWithHealth(infoHash, normalizedFilename);
       index = resolved.id;
     } catch (err) {
       logger?.warn?.('TorrServer file id lookup failed', {
@@ -1702,7 +1712,7 @@ function createAddon({
         resolved.activePeers > 0 || resolved.connectedSeeders > 0;
       if (pendingWaitMs > 0 && peersConnected) {
         try {
-          resolved = await resolveFileWithHealth(infoHash, filename, {
+          resolved = await resolveFileWithHealth(infoHash, normalizedFilename, {
             timeoutMs: pendingWaitMs
           });
           index = resolved.id;
@@ -1743,7 +1753,7 @@ function createAddon({
       });
     }
 
-    const safeName = encodeURIComponent(filename || 'video');
+    const safeName = encodeURIComponent(normalizedFilename || 'video');
     const directUrl =
       `${torrServerBase}/stream/${safeName}` +
       `?link=${encodeURIComponent(infoHash)}&index=${index}&play`;

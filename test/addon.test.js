@@ -944,6 +944,34 @@ test('resolvePlayUrl resolves root-relative TorrServer URLs against the request 
   );
 });
 
+test('resolvePlayUrl normalizes path-shaped filenames to the basename', async () => {
+  let requested;
+  const addon = createAddon({
+    config: baseConfig(),
+    torrentio: { getStreams: async () => [] },
+    torrServer: {
+      async resolveFileId(infoHash, filename) {
+        requested = { infoHash, filename };
+        return 7;
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const url = await addon.resolvePlayUrl({
+    type: 'movie',
+    id: 'tt1',
+    infoHash: HASH,
+    filename: 'Season 1/Episode 1/Movie.mkv',
+    fileIndex: 0
+  });
+  assert.deepEqual(requested, { infoHash: HASH, filename: 'Movie.mkv' });
+  assert.equal(
+    url,
+    `${baseConfig().torrServerUrl}/stream/Movie.mkv?link=${HASH}&index=7&play`
+  );
+});
+
 test('resolvePlayUrl falls back safely when TorrServer lookup fails', async () => {
   const fallbackAddon = createAddon({
     config: baseConfig(),
@@ -3393,8 +3421,21 @@ test('confirmed dead swarms stay filtered past the 5-minute health TTL', async (
   });
   assert.equal(stillFiltered.streams.length, 0);
 
-  // Re-checked after the 6-hour dead-swarm TTL.
-  clock += 6 * 60 * 60_000;
+  // A repeated /play retry on the dead link keeps it filtered but must not
+  // slide the 6-hour dead TTL forward.
+  await assert.rejects(
+    () =>
+      addon.resolvePlayUrl({
+        type: 'movie',
+        id: 'tt1',
+        infoHash: HASH,
+        filename: 'Movie.mkv'
+      }),
+    /metadata/i
+  );
+
+  // Re-checked after the original 6-hour dead-swarm TTL from first marking.
+  clock += 5 * 60 * 60_000 + 55 * 60_000 + 2_000;
   const rechecked = await addon.handleStream({
     type: 'movie',
     id: 'tt1',

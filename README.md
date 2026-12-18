@@ -392,11 +392,12 @@ Multi Audio `MULTi` rows.
   cached codec/probed language changes), rather than trusting a stale seeder
   count forever. Torrentio and Comet each have their own cache/cooldown; a failed source is skipped for a 30s cooldown and never blocks the other. Transport errors are not
   treated as dead swarms. Ordinary health entries expire after 5 minutes;
-  confirmed dead entries stay filtered for 6 hours so an unseeded Comet row
-  does not reappear after 5 minutes and repeatedly return `503` from `/play`
-  (it is re-checked after expiry and still requires two fresh no-peer timeouts,
-  and a successful lookup or connected peers clears the dead latch earlier).
-  Health entries are capped at 300 entries.
+  confirmed dead entries stay filtered for 6 hours (the original dead timestamp
+  is kept on repeated no-peer retries instead of sliding forward) so an
+  unseeded Comet row does not reappear after 5 minutes and repeatedly return
+  `503` from `/play` (it is re-checked after expiry and still requires two fresh
+  no-peer timeouts, and a successful lookup or connected peers clears the dead
+  latch earlier). Health entries are capped at 300 entries.
 - Torrentio's `fileIdx` is 0-based in the scraper's torrent order, while
   TorrServer exposes 1-based IDs sorted by path. On `/play`, Moisa calls
   `TORRSERVER_INTERNAL_URL` (`POST /torrents` with `action: "get"`/`"add"`),
@@ -406,9 +407,12 @@ Multi Audio `MULTi` rows.
   missing, and re-adds it once if TorrServer drops it during polling. Polling
   starts at `TORRSERVER_POLL_INTERVAL_MS` (default 100 ms) and after the first
   1.5 seconds backs off to `max(2 × interval, 250 ms)` for up to 8 seconds
-  total (bounded by the overall deadline). A final poll that times out at the
-  deadline keeps the last pending status instead of throwing away the lookup
-  and guessing a file index. If metadata is still pending and peers are
+  total (bounded by the overall deadline). A poll whose timeout was capped by
+  the deadline keeps the last pending status and marks it `timedOut` instead of
+  throwing away the lookup and guessing a file index; earlier poll timeouts
+  still propagate as transport failures. `/play` normalizes path-shaped
+  filenames to their basename so it coalesces with prefetch/probe jobs and
+  updates the same health key. If metadata is still pending and peers are
   connected, `/play` waits up to `TORRSERVER_PLAY_METADATA_WAIT_MS` longer; if
   metadata is still unavailable it returns a retryable `503` with
   `Retry-After` instead of guessing a file index. If the API itself is

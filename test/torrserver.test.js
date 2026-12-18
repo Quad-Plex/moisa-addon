@@ -649,7 +649,7 @@ test('hasCachedFileStats reflects cached metadata for a resolved torrent', async
   assert.equal(resolver.hasCachedFileStats('b'.repeat(40)), false);
 });
 
-test('resolveFileId keeps a pending status when a final poll times out', async () => {
+test('resolveFileId keeps a pending status when a deadline-capped poll times out', async () => {
   let time = 0;
   let getCount = 0;
   const resolver = makeResolver(
@@ -673,7 +673,7 @@ test('resolveFileId keeps a pending status when a final poll times out', async (
       throw abort;
     },
     {
-      resolveTimeoutMs: 200,
+      resolveTimeoutMs: 50,
       requestTimeoutMs: 100,
       pollIntervalMs: 10,
       now: () => time,
@@ -689,5 +689,72 @@ test('resolveFileId keeps a pending status when a final poll times out', async (
   );
   assert.equal(result.id, null);
   assert.equal(result.status.total_peers, 3);
-  assert.equal(result.timedOut, undefined);
+  assert.equal(result.timedOut, true);
+});
+
+test('resolveFileId marks a deadline timeout with no status as timedOut', async () => {
+  let time = 0;
+  let getCount = 0;
+  const resolver = makeResolver(
+    async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      if (payload.action === 'add') return jsonResponse({ status: 'ok' });
+      getCount += 1;
+      if (getCount <= 2) {
+        return jsonResponse({ error: 'not found' }, { status: 404 });
+      }
+      const abort = new Error('aborted');
+      abort.name = 'AbortError';
+      throw abort;
+    },
+    {
+      resolveTimeoutMs: 60,
+      requestTimeoutMs: 100,
+      pollIntervalMs: 10,
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      }
+    }
+  );
+
+  const result = await resolver.resolveFileIdWithStatus(
+    'a'.repeat(40),
+    'Movie.mkv'
+  );
+  assert.equal(result.id, null);
+  assert.equal(result.status, null);
+  assert.equal(result.timedOut, true);
+});
+
+test('resolveFileId propagates early poll timeouts as transport failures', async () => {
+  let time = 0;
+  let getCount = 0;
+  const resolver = makeResolver(
+    async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      if (payload.action === 'add') return jsonResponse({ status: 'ok' });
+      getCount += 1;
+      if (getCount === 1) {
+        return jsonResponse({ error: 'not found' }, { status: 404 });
+      }
+      const abort = new Error('aborted');
+      abort.name = 'AbortError';
+      throw abort;
+    },
+    {
+      resolveTimeoutMs: 500,
+      requestTimeoutMs: 50,
+      pollIntervalMs: 10,
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      }
+    }
+  );
+
+  await assert.rejects(
+    () => resolver.resolveFileIdWithStatus('a'.repeat(40), 'Movie.mkv'),
+    /Request timed out/
+  );
 });
