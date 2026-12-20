@@ -1726,3 +1726,29 @@ test('isHeavyRemuxCandidate flags remuxes and oversized/high-bitrate files but n
   );
   assert.equal(isHeavyRemuxCandidate(null), false);
 });
+
+test('detectAudioLanguages does not treat ordinary uppercase DE or a lone flag on French releases as German audio', () => {
+  const frenchMulti = detectAudioLanguages(
+    candidate({
+      title:
+        'Harry.Potter.ET.LES.RELIQUES.DE.LA.MORT.MULTI.VFF.1080p.BluRay\n👤 6 💾 16 GB\n🇩🇪'
+    })
+  );
+  assert.equal(frenchMulti.languages.has('ger'), false);
+  assert.equal(frenchMulti.languages.has('other'), true);
+
+  const explicitGerman = detectAudioLanguages(
+    candidate({
+      title:
+        'Harry.Potter.und.der.Halbblutprinz.2009.German.DL.1080p.BluRay\n👤 6 💾 16 GB'
+    })
+  );
+  assert.equal(explicitGerman.languages.has('ger'), true);
+
+  const bracketedGerman = detectAudioLanguages(
+    candidate({
+      title: 'Harry.Potter.2009.1080p.[DE]\n👤 6 💾 16 GB'
+    })
+  );
+  assert.equal(bracketedGerman.languages.has('ger'), true);
+});

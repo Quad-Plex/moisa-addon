@@ -361,3 +361,29 @@ test('stream warmup reports first bytes once and supports external cancellation'
   assert.equal(await pending, false);
   assert.equal(aborted, true);
 });
+
+test('stream warmup reports actual received bytes and total size through onComplete', async () => {
+  let completion;
+  const warmup = createStreamWarmup({
+    baseUrl: 'http://127.0.0.1:8090',
+    fetchImpl: async () =>
+      streamResponse([Buffer.alloc(512), Buffer.alloc(512)], {
+        status: 206,
+        headers: {
+          'content-length': '1024',
+          'content-range': 'bytes 0-1023/10000'
+        }
+      })
+  });
+  const ok = await warmup.warm({
+    infoHash: HASH,
+    filename: 'Movie.mkv',
+    index: 1,
+    bytes: 1024,
+    onComplete: (info) => {
+      completion = info;
+    }
+  });
+  assert.equal(ok, true);
+  assert.deepEqual(completion, { received: 1024, totalBytes: 10000 });
+});

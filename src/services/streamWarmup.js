@@ -83,6 +83,7 @@ function createStreamWarmup({
     index,
     bytes,
     onFirstByte,
+    onComplete,
     signal
   }) {
     const limit = Number(bytes);
@@ -114,12 +115,25 @@ function createStreamWarmup({
       else signal.addEventListener('abort', abortFromExternal, { once: true });
     }
     let firstByteNotified = false;
+    let completeNotified = false;
+    let totalBytes = null;
     const notifyFirstByte = (length) => {
       if (firstByteNotified || !(length > 0)) return;
       firstByteNotified = true;
       if (typeof onFirstByte === 'function') {
         try {
           onFirstByte();
+        } catch {
+          // readiness hooks must never break warmup
+        }
+      }
+    };
+    const notifyComplete = (received) => {
+      if (completeNotified) return;
+      completeNotified = true;
+      if (typeof onComplete === 'function') {
+        try {
+          onComplete({ received, totalBytes });
         } catch {
           // readiness hooks must never break warmup
         }
@@ -140,12 +154,40 @@ function createStreamWarmup({
         return false;
       }
 
+      if (response.headers && typeof response.headers.get === 'function') {
+        const contentRange = response.headers.get('content-range');
+        const rangeMatch =
+          typeof contentRange === 'string'
+            ? /\/(\d+)\s*$/.exec(contentRange.trim())
+            : null;
+        if (rangeMatch) {
+          const parsedTotal = Number(rangeMatch[1]);
+          if (Number.isSafeInteger(parsedTotal) && parsedTotal > 0) {
+            totalBytes = parsedTotal;
+          }
+        }
+        if (totalBytes === null) {
+          const contentLength = response.headers.get('content-length');
+          if (contentLength !== null && contentLength !== undefined) {
+            const parsedLength = Number(contentLength);
+            if (
+              Number.isSafeInteger(parsedLength) &&
+              parsedLength > 0 &&
+              Number(response.status) === 200
+            ) {
+              totalBytes = parsedLength;
+            }
+          }
+        }
+      }
+
       const body = response.body;
       if (!body || typeof body.getReader !== 'function') {
         if (typeof response.arrayBuffer === 'function') {
           const buffer = await response.arrayBuffer();
           if (buffer && buffer.byteLength > 0) {
             notifyFirstByte(buffer.byteLength);
+            notifyComplete(buffer.byteLength);
             return true;
           }
           return false;
@@ -203,6 +245,7 @@ function createStreamWarmup({
           // already released
         }
       }
+      if (received > 0) notifyComplete(received);
       return received > 0;
     } catch {
       return false;

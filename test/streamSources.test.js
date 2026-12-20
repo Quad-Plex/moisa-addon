@@ -236,7 +236,7 @@ test('extractYears ignores resolutions, color-space tokens and finds multiple ye
   assert.deepEqual(extractYears('No year 2160p x265'), []);
 });
 
-test('filterCometByYear rejects mismatched Comet movies, ignores title years and leaves Torrentio alone', () => {
+test('filterCometByYear rejects mismatched movies from all sources, ignores title years and preserves ranges', () => {
   const candidates = [
     candidate({ source: 'comet', name: 'wrong-2011', title: 'Movie.2011.1080p.GERMAN', behaviorHints: { filename: 'Movie.2011.mkv' } }),
     candidate({ source: 'comet', name: 'wrong-2005', title: 'Movie.2005.1080p.GERMAN', behaviorHints: { filename: 'Movie.2005.mkv' } }),
@@ -248,10 +248,10 @@ test('filterCometByYear rejects mismatched Comet movies, ignores title years and
     candidate({ source: 'comet', name: 'color-space', title: 'Movie.Rec.2020.GERMAN', behaviorHints: { filename: 'Movie.mkv' } })
   ];
   const { streams, yearFilteredCount } = filterCometByYear(candidates, 2002);
-  assert.equal(yearFilteredCount, 2);
+  assert.equal(yearFilteredCount, 3);
   assert.deepEqual(
     streams.map((item) => item.name),
-    ['right', 'plus-one', 'no-year', 'torrentio-2011', 'resolution', 'color-space']
+    ['right', 'plus-one', 'no-year', 'resolution', 'color-space']
   );
   assert.equal(filterCometByYear(candidates, null).yearFilteredCount, 0);
 
@@ -306,6 +306,72 @@ test('filterCometByYear rejects mismatched Comet movies, ignores title years and
   );
   // Without title-year metadata a title-year token is still treated as a year.
   assert.equal(filterCometByYear([titleYear], 2019, []).yearFilteredCount, 1);
+
+  // Explicit IMDb IDs from either source must match the requested movie.
+  const wrongImdb = candidate({
+    source: undefined,
+    name: 'Part 2 wrong id',
+    title: 'Harry Potter Part 2 [imdbid-tt1201607]',
+    behaviorHints: { filename: 'Harry.Potter.Part.2.[imdbid-tt1201607].mkv' }
+  });
+  const rightImdb = candidate({
+    source: 'comet',
+    name: 'Part 1 right id',
+    title: 'Harry Potter Part 1 [imdbid-tt0926084]',
+    behaviorHints: { filename: 'Harry.Potter.Part.1.[imdbid-tt0926084].mkv' }
+  });
+  const imdbFiltered = filterCometByYear(
+    [wrongImdb, rightImdb],
+    2010,
+    [],
+    {
+      expectedId: 'tt0926084',
+      expectedTitles: ['Harry Potter and the Deathly Hallows: Part 1']
+    }
+  );
+  assert.equal(imdbFiltered.yearFilteredCount, 1);
+  assert.deepEqual(
+    imdbFiltered.streams.map((item) => item.name),
+    ['Part 1 right id']
+  );
+
+  // Part 2 rows cannot pass as Part 1 via the single-year tolerance.
+  const part2NoYear = candidate({
+    source: 'comet',
+    name: 'Part 2 2011',
+    title: 'Harry Potter and the Deathly Hallows Part 2 (2011) 1080p',
+    behaviorHints: {
+      filename: 'Harry.Potter.Deathly.Hallows.Part.2.2011.1080p.mkv'
+    }
+  });
+  const part2NoYearText = candidate({
+    source: 'comet',
+    name: 'Part 2 marker',
+    title: 'Harry Potter Deathly Hallows Partie 2 1080p',
+    behaviorHints: { filename: 'Harry.Potter.Partie.2.1080p.mkv' }
+  });
+  const part1 = candidate({
+    source: 'comet',
+    name: 'Part 1 2010',
+    title: 'Harry Potter and the Deathly Hallows Part 1 (2010) 1080p',
+    behaviorHints: {
+      filename: 'Harry.Potter.Deathly.Hallows.Part.1.2010.1080p.mkv'
+    }
+  });
+  const partFiltered = filterCometByYear(
+    [part2NoYear, part2NoYearText, part1],
+    2010,
+    [],
+    {
+      expectedId: 'tt0926084',
+      expectedTitles: ['Harry Potter and the Deathly Hallows: Part 1']
+    }
+  );
+  assert.equal(partFiltered.yearFilteredCount, 2);
+  assert.deepEqual(
+    partFiltered.streams.map((item) => item.name),
+    ['Part 1 2010']
+  );
 });
 
 test('filterCandidatesByTitle drops wrong-film rows and fails open on unclear titles', () => {

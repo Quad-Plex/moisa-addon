@@ -62,6 +62,9 @@ test('loadConfig returns validated defaults', () => {
     streamReadinessReadyBytes: 4194304,
     streamReadinessHeavySizeGb: 30,
     streamReadinessHeavyBitrateMbps: 35,
+    streamReadinessPreferredGraceMs: 8000,
+    streamReadinessReadyResults: 1,
+    streamReadinessMinBitrateMbps: 2,
     streamTitleFilterEnabled: true,
     maxStreams: 10,
     logLevel: 'info'
@@ -126,6 +129,9 @@ test('loadConfig parses and normalizes environment overrides', () => {
     STREAM_READINESS_READY_BYTES: '8388608',
     STREAM_READINESS_HEAVY_SIZE_GB: '40',
     STREAM_READINESS_HEAVY_BITRATE_MBPS: '50',
+    STREAM_READINESS_PREFERRED_GRACE_MS: '5000',
+    STREAM_READINESS_READY_RESULTS: '3',
+    STREAM_READINESS_MIN_BITRATE_MBPS: '3',
     STREAM_TITLE_FILTER_ENABLED: 'false',
     STREAM_MAX_RESULTS: '10',
     LOG_LEVEL: ' DEBUG '
@@ -190,6 +196,9 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.equal(config.streamReadinessReadyBytes, 8388608);
   assert.equal(config.streamReadinessHeavySizeGb, 40);
   assert.equal(config.streamReadinessHeavyBitrateMbps, 50);
+  assert.equal(config.streamReadinessPreferredGraceMs, 5000);
+  assert.equal(config.streamReadinessReadyResults, 3);
+  assert.equal(config.streamReadinessMinBitrateMbps, 3);
   assert.equal(config.streamTitleFilterEnabled, false);
   assert.equal(config.maxStreams, 10);
   assert.equal(config.logLevel, 'debug');

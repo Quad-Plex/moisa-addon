@@ -40,6 +40,9 @@ function baseConfig(overrides = {}) {
     streamTitleFilterEnabled: true,
     streamPrefetchCount: 0,
     streamPrefetchBytes: 0,
+    streamReadinessPreferredGraceMs: 0,
+    streamReadinessReadyResults: 1,
+    streamReadinessMinBitrateMbps: 2,
     maxStreams: 25,
     logLevel: 'silent',
     ...overrides
@@ -4258,6 +4261,136 @@ test('readiness gate rejects a candidate whose post-first-byte transfer is too s
       }
     },
     now: () => currentTime,
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(warmCalls, 1);
+  assert.deepEqual(result.streams, []);
+});
+
+test('readiness gate waits a bounded preferred-language grace and returns multiple ready streams in ranking order', async () => {
+  const germanHash = '7'.repeat(40);
+  const englishHash = '8'.repeat(40);
+  const fileIds = new Map([
+    [germanHash, 1],
+    [englishHash, 2]
+  ]);
+  const addon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 500,
+      streamReadinessProbeCount: 4,
+      streamReadinessReadyBytes: 1024,
+      streamReadinessReadyResults: 3,
+      streamReadinessPreferredGraceMs: 150,
+      maxStreams: 15
+    }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: germanHash,
+          name: 'Torrentio\n4k',
+          title: 'Movie.2009.2160p.WEB-DL.HEVC.GERMAN\n👤 7 💾 20 GB\n🇩🇪',
+          behaviorHints: { filename: 'Movie.2009.2160p.GERMAN.mkv' }
+        },
+        {
+          infoHash: englishHash,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2009.1080p.WEB-DL.H264.ENGLISH\n👤 800 💾 2 GB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.2009.1080p.ENGLISH.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash, filename) {
+        return {
+          id: fileIds.get(infoHash),
+          status: {
+            file_stats: [{ id: fileIds.get(infoHash), path: filename }],
+            active_peers: 3,
+            total_peers: 5,
+            connected_seeders: 2
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ infoHash, onFirstByte, onComplete }) {
+        const complete = () => {
+          if (typeof onFirstByte === 'function') onFirstByte();
+          if (typeof onComplete === 'function') {
+            onComplete({ received: 1024, totalBytes: 8 * 1024 * 1024 });
+          }
+          return true;
+        };
+        if (infoHash === englishHash) return Promise.resolve(complete());
+        return new Promise((resolve) => {
+          setTimeout(() => resolve(complete()), 25);
+        });
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt0926084',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 2);
+  assert.ok(result.streams[0].url.includes(germanHash));
+  assert.ok(result.streams[1].url.includes(englishHash));
+});
+
+test('readiness gate rejects a short response that reports fewer bytes than the ready target', async () => {
+  const hash = '9'.repeat(40);
+  let warmCalls = 0;
+  const addon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 200,
+      streamReadinessProbeCount: 1,
+      streamReadinessReadyBytes: 1024,
+      maxStreams: 15
+    }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: hash,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2009.1080p.WEB-DL.GERMAN\n👤 10 💾 2 GB\n🇩🇪',
+          behaviorHints: { filename: 'Movie.2009.1080p.GERMAN.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus() {
+        return {
+          id: 1,
+          status: {
+            file_stats: [{ id: 1, path: 'Movie.2009.1080p.GERMAN.mkv' }],
+            active_peers: 3,
+            total_peers: 5,
+            connected_seeders: 2
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ onFirstByte, onComplete }) {
+        warmCalls += 1;
+        if (typeof onFirstByte === 'function') onFirstByte();
+        if (typeof onComplete === 'function') {
+          onComplete({ received: 512, totalBytes: 8 * 1024 * 1024 });
+        }
+        return Promise.resolve(true);
+      }
+    },
     logger: silentLogger()
   });
 

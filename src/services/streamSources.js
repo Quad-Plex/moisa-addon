@@ -211,6 +211,68 @@ function extractYearRanges(text) {
   return ranges;
 }
 
+const ROMAN_PART_VALUES = new Map([
+  ['i', 1],
+  ['ii', 2],
+  ['iii', 3],
+  ['iv', 4],
+  ['v', 5],
+  ['vi', 6],
+  ['vii', 7],
+  ['viii', 8],
+  ['ix', 9],
+  ['x', 10]
+]);
+
+function parsePartToken(value) {
+  const token = String(value || '').trim().toLowerCase();
+  if (/^\d+$/.test(token)) {
+    const number = Number(token);
+    return Number.isSafeInteger(number) && number > 0 && number <= 100
+      ? number
+      : null;
+  }
+  return ROMAN_PART_VALUES.get(token) || null;
+}
+
+function extractPartNumbers(text) {
+  const parts = new Set();
+  const value = String(text || '');
+  for (const match of value.matchAll(
+    /(?:^|[^a-z0-9])part(?:ie)?[\s._-]*(\d{1,3}|[ivx]{1,5})(?![a-z0-9])/gi
+  )) {
+    const number = parsePartToken(match[1]);
+    if (number !== null) parts.add(number);
+  }
+  for (const match of value.matchAll(
+    /(?:^|[^a-z0-9])(\d{1,3})(?:ere|ème|eme|e)?[\s._-]*partie(?![a-z0-9])/gi
+  )) {
+    const number = parsePartToken(match[1]);
+    if (number !== null) parts.add(number);
+  }
+  return [...parts];
+}
+
+function extractExplicitImdbIds(text) {
+  const ids = new Set();
+  for (const match of String(text || '').matchAll(/\btt\d{7,10}\b/gi)) {
+    ids.add(match[0].toLowerCase());
+  }
+  return [...ids];
+}
+
+function candidateIdentityText(candidate) {
+  return [
+    candidate && candidate.name,
+    candidate && candidate.title,
+    candidate &&
+      candidate.behaviorHints &&
+      candidate.behaviorHints.filename
+  ]
+    .filter((value) => typeof value === 'string')
+    .join('\n');
+}
+
 const TITLE_STOPWORDS = new Set([
   'a',
   'an',
@@ -522,18 +584,22 @@ function filterCandidatesByTitle(candidates, titles, options = {}) {
 }
 
 /**
- * Drop Comet candidates whose explicit release year contradicts the expected
- * movie year. A single distinct year gets ±1 tolerance for festival/release-date
- * differences; multiple distinct years must include the expected year exactly
- * (or a year range covering it, e.g. a collection "2001-2011"), so a row whose
- * title/filename contain conflicting wrong years (2010/2011 for a 2009 film)
- * cannot slip through on tolerance. Years belonging to the movie title
- * (e.g. "1917", "2001: A Space Odyssey") are ignored via titleYears, as are
- * resolution and color-space tokens. Candidates without an explicit year are
- * kept; Torrentio candidates are trusted as-is. Missing expected year disables
- * filtering (fail-open).
+ * Drop candidates whose explicit release year, IMDb ID or part/sequel marker
+ * contradicts the expected movie identity. This applies to both Torrentio and
+ * Comet rows: an explicit IMDb ID different from the requested one is decisive,
+ * a conflicting Part/Partie number is rejected, and a single-year +/-1 tolerance
+ * is not allowed when the expected title itself has a part marker (so Part 2
+ * 2011 cannot slip through as Part 1 2010). Multiple distinct years must
+ * include the expected year exactly or a range covering it (e.g. a collection
+ * "2001-2011"); title years such as "1917" and resolution/color tokens are
+ * ignored. Missing expected year disables filtering (fail-open).
  */
-function filterCometByYear(candidates, expectedYear, titleYears = []) {
+function filterCometByYear(
+  candidates,
+  expectedYear,
+  titleYears = [],
+  options = {}
+) {
   if (
     !Number.isSafeInteger(expectedYear) ||
     expectedYear < 1800 ||
@@ -546,17 +612,41 @@ function filterCometByYear(candidates, expectedYear, titleYears = []) {
       Number.isSafeInteger(year)
     )
   );
+  const expectedId =
+    typeof options.expectedId === 'string' &&
+    /^tt\d{7,10}$/i.test(options.expectedId.trim())
+      ? options.expectedId.trim().toLowerCase()
+      : null;
+  const expectedParts = new Set();
+  for (const title of Array.isArray(options.expectedTitles)
+    ? options.expectedTitles
+    : []) {
+    for (const part of extractPartNumbers(title)) expectedParts.add(part);
+  }
   const streams = [];
   let yearFilteredCount = 0;
   for (const candidate of candidates) {
-    if (candidate && candidate.source === 'comet') {
-      const text = [
-        candidate.name,
-        candidate.title,
-        candidate.behaviorHints && candidate.behaviorHints.filename
-      ]
-        .filter((value) => typeof value === 'string')
-        .join('\n');
+    if (candidate) {
+      const text = candidateIdentityText(candidate);
+      const imdbIds = extractExplicitImdbIds(text);
+      if (
+        expectedId &&
+        imdbIds.length > 0 &&
+        !imdbIds.includes(expectedId)
+      ) {
+        yearFilteredCount += 1;
+        continue;
+      }
+      if (expectedParts.size > 0) {
+        const candidateParts = extractPartNumbers(text);
+        if (
+          candidateParts.length > 0 &&
+          !candidateParts.some((part) => expectedParts.has(part))
+        ) {
+          yearFilteredCount += 1;
+          continue;
+        }
+      }
       const years = extractYears(text).filter(
         (year) => !ignoredTitleYears.has(year)
       );
@@ -567,6 +657,7 @@ function filterCometByYear(candidates, expectedYear, titleYears = []) {
           ([start, end]) => expectedYear >= start && expectedYear <= end
         );
         const singleYearWithinTolerance =
+          expectedParts.size === 0 &&
           distinctYears.size === 1 &&
           years.some((year) => Math.abs(year - expectedYear) <= 1);
         if (!exactMatch && !rangeCoversExpected && !singleYearWithinTolerance) {
@@ -869,7 +960,11 @@ function createStreamSources({
     const { streams: yearFiltered, yearFilteredCount } = filterCometByYear(
       unique,
       expectedYear,
-      expectedTitleYears
+      expectedTitleYears,
+      {
+        expectedId: type === 'movie' && typeof id === 'string' ? id : null,
+        expectedTitles
+      }
     );
     const {
       streams: merged,
@@ -918,6 +1013,8 @@ function createStreamSources({
 module.exports = {
   createStreamSources,
   dedupeStreamCandidates,
+  extractExplicitImdbIds,
+  extractPartNumbers,
   extractReleaseTitleTokens,
   extractYears,
   filterCandidatesByTitle,

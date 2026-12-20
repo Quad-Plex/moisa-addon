@@ -90,28 +90,30 @@ This is the `Quad-Plex/moisa-addon` fork of
   `/stream` no longer returns a list of hopeful torrents that the user has to
   try and time out one by one. Moisa ranks all eligible candidates, hides
   heavy remuxes/oversized/high-bitrate files as fallbacks (they are only probed
-  when no normal smaller-encode candidate exists), and races up to
+  when no compatible normal smaller-encode candidate exists), and races up to
   `STREAM_READINESS_PROBE_COUNT` normal candidates across the configured
   language groups (`4` on the Pi), skipping candidates advertising a demoted
   TV codec (`STREAM_DEMOTE_VIDEO_CODECS`, AV1/VC-1) while a compatible normal
-  encode exists. Probe priority balances advertised seeders, quality and
-  estimated file bitrate, and recent readiness results; a stream is returned
-  **only** after TorrServer delivers `STREAM_READINESS_READY_BYTES` (default
-  4 MiB; Pi 8 MiB) of verified stream bytes within
-  `STREAM_READINESS_WAIT_MS` (Pi 30 s) and its post-first-byte average rate is
-  at least 85% of its estimated file bitrate (startup piece fill is excluded,
-  so a stream that fills a large first piece then transfers steadily passes;
-  slow second pieces and stalls fail). First bytes that stall are rejected, slow
-  remuxes and dead swarms are hidden, non-chosen probes are cancelled, and if
-  no candidate qualifies the response is empty rather than a list of
-  unplayable links. The Pi readiness request returns the one verified-ready
-  stream (live HP6 returned Vio 2160p HDR HEVC with German DTS 5.1, 20.32 GB,
-  in 10.4 s gate / 13.0 s total) with its first 8 MiB already cached for an
-  immediate `/play` click. Comma-separated bracketed language lists such as
-  Comet's `[ger, eng]` are parsed as audio evidence while hyphen pairs like
-  `[ES-EN]` remain metadata. This mode bypasses background codec probes/prefetch queues
-  so nothing competes with the stream being opened; the legacy fast path
-  below remains available with the gate disabled.
+  encode exists. Probe priority uses log-compressed advertised seeders, quality,
+  estimated bitrate and recent readiness results. A stream is ready **only**
+  after TorrServer actually transfers `STREAM_READINESS_READY_BYTES` (default
+  4 MiB; Pi 8 MiB) within `STREAM_READINESS_WAIT_MS` (Pi 30 s), short/truncated
+  responses are rejected, and the post-first-byte rate is at least 85% of its
+  estimated file bitrate (startup piece fill is excluded; a 2 Mbps fallback
+  floor applies when size/runtime metadata is missing). The gate returns up to
+  `STREAM_READINESS_READY_RESULTS` verified streams in ranking order (Pi 3),
+  waiting up to `STREAM_READINESS_PREFERRED_GRACE_MS` (default 8 s) while a
+  higher-priority language candidate is still pending, plus a short 500 ms batch
+  window for co-ready alternatives. Probes aborted because the gate closed are
+  not marked slow. If none qualifies the response is empty. Each returned stream
+  has its first 8 MiB cached for an immediate `/play` click. Live HP7/HP6 both
+  return German Vio 2160p HDR HEVC DTS 5.1 as the first verified stream (when
+  YIFY 1080p becomes ready in the batch/preferred window it is returned as a
+  second verified fallback). Comma-separated
+  bracketed language lists such as Comet's `[ger, eng]` are parsed as audio
+  evidence while hyphen pairs like `[ES-EN]` remain metadata. This mode bypasses
+  background codec probes/prefetch queues; the legacy fast path below remains
+  available with the gate disabled.
 - **Faster first playback and live swarm health (gate disabled):** after
   `/stream`, Moisa warms TorrServer metadata for the top selected candidate(s)
   (`STREAM_PREFETCH_COUNT`) and polls new metadata every 100 ms by default, so
@@ -132,7 +134,7 @@ This is the `Quad-Plex/moisa-addon` fork of
 
 ### Features
 
-- Fetches Torrentio and Comet stream candidates in parallel, deduplicates them by infoHash + normalized filename (Torrentio wins exact duplicates), validates movie year/title against cached Cinemeta metadata (Comet year cross-check plus title/original/alias matching for both sources, fail-open), and returns Stremio `/play` proxy URLs. Comet rows without a seeder count are treated as unknown rather than zero; explicit zero-seeder rows still honor `STREAM_MIN_SEEDERS`.
+- Fetches Torrentio and Comet stream candidates in parallel, deduplicates them by infoHash + normalized filename (Torrentio wins exact duplicates), validates movie year/title against cached Cinemeta metadata for both sources (year/identity filter rejects wrong-model IMDb IDs and conflicting Part/Partie sequel markers, disables ±1 tolerance when the expected title has a part marker, and applies to Torrentio rows as well as Comet; title/original/alias matching remains fail-open), and returns Stremio `/play` proxy URLs. Uppercase `DE`/`EN` prose inside all-caps titles and lone flags on French `MULTi VFF/VFQ/VOSTFR` releases no longer count as German/English audio; French markers classify the row as other-language when no explicit audio text exists. Comet rows without a seeder count are treated as unknown rather than zero; explicit zero-seeder rows still honor `STREAM_MIN_SEEDERS`.
 - Resolves the exact video file in TorrServer via its `file_stats` metadata,
   avoiding subtitle/readme mix-ups in multi-file torrents. Resolved
   `file_stats` are cached per torrent hash for up to 60 seconds (bounded to
@@ -282,12 +284,15 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_PREFETCH_BYTES` | `0` | After metadata resolves for the top prefetched stream, fetch up to this many initial bytes from TorrServer into its cache in the background (`0` disables, max `16777216`; byte warmup applies only to the top selected stream) |
 | `STREAM_PREFETCH_WARMUP_TIMEOUT_MS` | `5000` | Maximum time for the background top-stream byte warmup before aborting (`100-120000`); raise together with `STREAM_PREFETCH_BYTES` for slow swarms with large (4-16 MiB) pieces |
 | `STREAM_PREFETCH_METADATA_TIMEOUT_MS` | `120000` | If the initial top prefetch times out with connected peers, keep watching for metadata in the background up to this long and warm once it resolves (`0-600000`; `0` disables the late watcher) |
-| `STREAM_READINESS_GATE_ENABLED` | `false` | Enables the free P2P readiness gate: hide heavy remuxes/oversized/high-bitrate fallbacks when normal encodes exist, race up to `STREAM_READINESS_PROBE_COUNT` candidates across languages, and return only streams that deliver `STREAM_READINESS_READY_BYTES` within `STREAM_READINESS_WAIT_MS` at a post-first-byte rate matching their estimated bitrate (empty list if none qualifies; startup piece fill excluded). The Pi unit sets `true`, probe count `4`; bypasses background codec probes/prefetch while active |
+| `STREAM_READINESS_GATE_ENABLED` | `false` | Enables the free P2P readiness gate: hide heavy remuxes/oversized/high-bitrate fallbacks when compatible normal encodes exist, race up to `STREAM_READINESS_PROBE_COUNT` candidates across languages, and return up to `STREAM_READINESS_READY_RESULTS` streams that actually deliver `STREAM_READINESS_READY_BYTES` within `STREAM_READINESS_WAIT_MS` at a post-first-byte rate matching their estimated bitrate (empty list if none qualifies; startup piece fill excluded). The Pi unit sets `true`, probe count `4`, ready results `3`; bypasses background codec probes/prefetch while active |
 | `STREAM_READINESS_WAIT_MS` | `20000` | Total readiness-gate deadline from after source/selection (`100-60000`); the Pi unit uses `30000`. Includes per-candidate metadata lookup and verified byte transfer; unready probes are aborted at timeout |
-| `STREAM_READINESS_PROBE_COUNT` | `4` | Maximum normal candidates raced concurrently by the readiness gate (`1-8`); picks round-robin across configured language groups by probe priority (advertised seeders, quality, estimated bitrate, recent readiness health) |
-| `STREAM_READINESS_READY_BYTES` | `4194304` | Verified byte target a candidate must deliver before it is considered ready (`1048576-16777216`, default 4 MiB; Pi unit uses `8388608` = 8 MiB). Prevents accepting a single cached 1 MiB chunk from a stalled swarm |
+| `STREAM_READINESS_PROBE_COUNT` | `4` | Maximum normal candidates raced concurrently by the readiness gate (`1-8`); picks round-robin across configured language groups by probe priority (log-compressed advertised seeders, quality, estimated bitrate, recent readiness health) |
+| `STREAM_READINESS_READY_BYTES` | `4194304` | Verified byte target a candidate must actually deliver before it is considered ready (`1048576-16777216`, default 4 MiB; Pi unit uses `8388608` = 8 MiB). Short/truncated responses are rejected; prevents accepting a single cached 1 MiB chunk from a stalled swarm |
 | `STREAM_READINESS_HEAVY_SIZE_GB` | `30` | Readiness-gate heavy fallback size threshold in GB (`0-1000`); normal encodes are probed before heavy remuxes |
 | `STREAM_READINESS_HEAVY_BITRATE_MBPS` | `35` | Readiness-gate heavy fallback estimated bitrate threshold in Mbps from size and Cinemeta runtime (`0-1000`); REMUX/BDRemux titles are always classified heavy |
+| `STREAM_READINESS_PREFERRED_GRACE_MS` | `8000` | After a ready candidate appears, keep waiting up to this long while a higher-priority language candidate is still pending, so a slower German stream can outrank a fast English fallback (`0-30000`) |
+| `STREAM_READINESS_READY_RESULTS` | `1` | Maximum verified-ready streams returned per request in ranking order (`1-10`; Pi unit uses `3`). The gate also waits a short 500 ms batch window for co-ready alternatives before closing |
+| `STREAM_READINESS_MIN_BITRATE_MBPS` | `2` | Fallback sustained-rate floor when candidate size or Cinemeta runtime is unknown (`0-1000`); measured post-first-byte rate must be at least 85% of this floor |
 | `STREAM_TITLE_FILTER_ENABLED` | `true` | Drop movie rows whose parsed release title shares no meaningful token with the Cinemeta name/originalName/aliases, except rows advertising explicit configured-language audio which are kept as demoted localized-title fallbacks (`titleMismatch`, tier 9; fail-open when metadata or title is missing; disable to skip title filtering entirely) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`, or `silent` |
 
@@ -301,7 +306,7 @@ Moisa are exposed on the same reverse-proxy origin (for example Caddy routes
 
 ### Stream selection
 
-Stream selection is deterministic and orders language groups strictly first, then playback feasibility/quality within each language group. When `STREAM_READINESS_GATE_ENABLED=true`, that ranking feeds the readiness probe groups/priorities, but the final response is the single candidate that actually delivered verified bytes at a sufficient rate; if no candidate qualifies, `/stream` returns an empty list rather than unverified streams. By default:
+Stream selection is deterministic and orders language groups strictly first, then playback feasibility/quality within each language group. When `STREAM_READINESS_GATE_ENABLED=true`, that ranking feeds the readiness probe groups/priorities, but the final response contains only candidate(s) that actually delivered verified bytes at a sufficient rate (up to `STREAM_READINESS_READY_RESULTS`, ranked, with preferred-language grace); if none qualifies, `/stream` returns an empty list rather than unverified streams. By default:
 
 1. Only streams advertising or inferring German or English audio are kept;
    subtitle-only markers such as `Sub (Rus Eng Deu Heb)` and `Multi Subs / 🇩🇪`
@@ -572,6 +577,8 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `STREAM_READINESS_GATE_ENABLED`, `STREAM_READINESS_WAIT_MS`,
 `STREAM_READINESS_PROBE_COUNT`, `STREAM_READINESS_READY_BYTES`,
 `STREAM_READINESS_HEAVY_SIZE_GB`, `STREAM_READINESS_HEAVY_BITRATE_MBPS`,
+`STREAM_READINESS_PREFERRED_GRACE_MS`, `STREAM_READINESS_READY_RESULTS`,
+`STREAM_READINESS_MIN_BITRATE_MBPS`,
 `STREAM_TITLE_FILTER_ENABLED`,
 `COMET_ENABLED`, `COMET_BASE`, `COMET_PATH_PREFIX`, `COMET_TIMEOUT_MS`,
 `COMET_CACHE_TTL_MS`, `COMET_CACHE_MAX_ENTRIES`, `COMET_CACHE_MAX_BYTES`,

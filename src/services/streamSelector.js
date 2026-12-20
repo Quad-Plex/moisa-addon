@@ -28,6 +28,8 @@ const MULTI_AUDIO_KEYWORD_REGEX = /\bmulti\s+audio\b/i;
 const MULTI_RELEASE_REGEX = /\bmulti\b/i;
 const STANDALONE_SUBTITLE_LINE_REGEX =
   /^\s*(?:(?:multi\s+)?subs?|subtitles?|subbed|subtitled)\s*(?::|-)?\s*$/i;
+const FRENCH_RELEASE_MARKER_REGEX =
+  /\b(?:vff|vfq|vf2|truefrench|vostfr|french)\b/i;
 const SHORT_CODE_BRACKET_REGEX = /\[\s*[A-Z]{2}(?:\s*[-/,]\s*[A-Z]{2})*\s*\]/g;
 const BRACKET_CODE_REGEX =
   /\[\s*([A-Za-z]{2,3}(?:\s*[-/,]\s*[A-Za-z]{2,3})*)\s*\]/g;
@@ -242,10 +244,11 @@ function addTokens(text, target, { allowShortCodes = false } = {}) {
   for (const match of tokenText.matchAll(WORD_REGEX)) {
     const raw = match[0];
     const token = raw.toLowerCase();
-    if (
-      (token === 'de' || token === 'en') &&
-      !(allowShortCodes || raw === raw.toUpperCase())
-    ) {
+    // Standalone DE/EN tokens in all-caps release prose (especially French
+    // MULTi VFF titles) are commonly ordinary words, not language tags.
+    // Bracketed [DE]/[EN] and explicit subtitle parser calls still resolve
+    // through their dedicated paths.
+    if ((token === 'de' || token === 'en') && !allowShortCodes) {
       continue;
     }
     if (AMBIGUOUS_SHORT_CODES.has(token) && raw !== raw.toUpperCase()) {
@@ -257,7 +260,16 @@ function addTokens(text, target, { allowShortCodes = false } = {}) {
   // Bracketed language pairs such as "[ES-EN]" are subtitle/metadata tags and
   // not reliable standalone audio evidence.
   const upperText = tokenText.replace(/\[[^\]]*\]/g, ' ');
+  // In an all-caps title (e.g. French "...RELIQUES.DE.LA.MORT.MULTI.VFF...")
+  // two-letter words like DE/EN are ordinary prose, not language codes.
+  const uppercaseWordCount = (tokenText.match(/\b[A-Z]{3,}\b/g) || []).length;
   for (const match of upperText.matchAll(UPPER_TWO_LETTER_REGEX)) {
+    if (
+      uppercaseWordCount >= 3 &&
+      (match[1] === 'DE' || match[1] === 'EN')
+    ) {
+      continue;
+    }
     const language = UPPER_TWO_LETTER_LANGUAGES.get(match[1]);
     if (language) target.add(language);
   }
@@ -427,6 +439,9 @@ function detectAudioLanguagesUncached(candidate, options = {}) {
     addTokens(cleaned, audioTextLangs);
   }
 
+  const candidateHasFrenchReleaseMarker = lines.some((line) =>
+    FRENCH_RELEASE_MARKER_REGEX.test(line)
+  );
   const languages = new Set(audioTextLangs);
   for (const language of audioFlagLangs) languages.add(language);
 
@@ -438,11 +453,19 @@ function detectAudioLanguagesUncached(candidate, options = {}) {
   } else {
     // Without text, trust a single plain flag; multi-language plain rows are
     // too ambiguous (often subtitle lists) to prefer a language like German.
+    // A French release marker plus a lone flag is likewise metadata noise
+    // unless explicit German audio text corroborates it.
     const distinctPlainFlags = new Set(plainFlagLangs);
-    if (distinctPlainFlags.size === 1) {
+    if (distinctPlainFlags.size === 1 && !candidateHasFrenchReleaseMarker) {
       const [language] = distinctPlainFlags;
       if (!subtitleLangs.has(language)) languages.add(language);
     }
+  }
+  // A French release marker such as MULTi VFF/VFQ/VOSTFR is explicit evidence
+  // of non-German/non-English audio. Do not let the English original-language
+  // inference relabel it as English, and do not trust a lone flag over it.
+  if (candidateHasFrenchReleaseMarker && languages.size === 0) {
+    languages.add('other');
   }
 
   return {

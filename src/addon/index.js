@@ -1201,8 +1201,21 @@ function createAddon({
   function candidateReadinessLanguageRank(
     candidate,
     ignoreTitles,
-    originalLanguage
+    originalLanguage,
+    infoHash,
+    filename
   ) {
+    const probed =
+      typeof infoHash === 'string'
+        ? lookupProbedLanguageInfo(infoHash, filename, null)
+        : null;
+    if (probed && Array.isArray(probed.languages) && probed.languages.length > 0) {
+      const probedRank = config.streamLanguages.findIndex((language) =>
+        probed.languages.includes(language)
+      );
+      if (probedRank !== -1) return probedRank;
+      if (probed.complete) return config.streamLanguages.length;
+    }
     const detected = detectAudioLanguages(candidate, { ignoreTitles });
     let rank = config.streamLanguages.findIndex((language) =>
       detected.languages.has(language)
@@ -1222,8 +1235,14 @@ function createAddon({
     const candidate = entry.candidate;
     const seedInfo = parseSeederInfo(candidate);
     const seeds = seedInfo.known ? Math.max(0, seedInfo.count) : 0;
-    const seedWeight = seeds + (seedInfo.known ? 1 : 0.25);
+    // Raw seed counts are noisy and linear weighting lets tiny, heavily seeded
+    // encodes permanently crowd out 4K/5.1 releases. Compress the seeder term
+    // and let quality/source/audio evidence matter while bitrate remains a
+    // feasibility preference rather than a hard quality veto.
+    const seedWeight = Math.log2(2 + seeds);
+    const unknownSeedWeight = seedInfo.known ? 1 : 0.35;
     const quality = Math.max(1, parseQualityScore(candidate));
+    const qualityWeight = Math.pow(quality, 1.25);
     const sizeBytes = parseSizeBytes(candidate);
     const runtime = Number(runtimeMinutes);
     const bitrateMbps =
@@ -1238,8 +1257,8 @@ function createAddon({
           ? 0.25
           : 1;
     return (
-      (readinessWeight * seedWeight * quality) /
-      (1 + Math.max(0, bitrateMbps))
+      (readinessWeight * seedWeight * unknownSeedWeight * qualityWeight) /
+      Math.sqrt(1 + Math.max(0, bitrateMbps))
     );
   }
 
@@ -1266,7 +1285,8 @@ function createAddon({
           ? heavyBitrateMbps
           : undefined
       });
-      const codec = parseVideoCodec(candidate);
+      const probedCodec = lookupProbedVideoCodec(infoHash, filename, null);
+      const codec = probedCodec || parseVideoCodec(candidate);
       const demotedCodec = Boolean(
         codec &&
           Array.isArray(config.streamDemoteVideoCodecs) &&
@@ -1297,8 +1317,11 @@ function createAddon({
       const rank = candidateReadinessLanguageRank(
         entry.candidate,
         ignoreTitles,
-        originalLanguage
+        originalLanguage,
+        entry.infoHash,
+        entry.filename
       );
+      entry.languageRank = rank;
       if (rank >= 0 && rank < groupCount) {
         groups[rank].push(entry);
       } else {
@@ -1357,20 +1380,48 @@ function createAddon({
       Number.isSafeInteger(configuredReadyBytes) && configuredReadyBytes > 0
         ? Math.min(configuredReadyBytes, 16 * 1024 * 1024)
         : 4194304;
+    const configuredPreferredGrace = Number(
+      config.streamReadinessPreferredGraceMs
+    );
+    const preferredGraceMs = Number.isFinite(configuredPreferredGrace)
+      ? Math.max(0, configuredPreferredGrace)
+      : 8000;
+    const configuredReadyResults = Number(config.streamReadinessReadyResults);
+    const maxReadyResults = Math.max(
+      1,
+      Math.min(
+        10,
+        Number.isSafeInteger(configuredReadyResults) && configuredReadyResults > 0
+          ? configuredReadyResults
+          : 1
+      )
+    );
+    const configuredMinBitrate = Number(config.streamReadinessMinBitrateMbps);
+    const minBitrateMbps = Number.isFinite(configuredMinBitrate)
+      ? Math.max(0, configuredMinBitrate)
+      : 2;
+    const BATCH_GRACE_MS = 500;
     const gateStarted = now();
+    const deadlineAt = gateStarted + waitMs;
     let gateClosed = false;
-    let timer = null;
+    let deadlineTimer = null;
+    let graceTimer = null;
+    let firstReadyAt = null;
+    let preferredGraceDeadline = null;
+    let batchDeadline = null;
+    const readyTasks = new Map();
+    const tasks = [];
+    let pending = probeList.length;
     let resolveGate;
     const gatePromise = new Promise((resolve) => {
       resolveGate = resolve;
     });
-    const tasks = [];
-    let pending = probeList.length;
 
-    const closeGate = (winner) => {
+    const closeGate = (reason) => {
       if (gateClosed) return;
       gateClosed = true;
-      if (timer) clearTimeout(timer);
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      if (graceTimer) clearTimeout(graceTimer);
       for (const task of tasks) {
         if (task.ready) continue;
         try {
@@ -1380,7 +1431,7 @@ function createAddon({
         }
       }
       const elapsedMs = Math.max(0, now() - gateStarted);
-      const readyKeys = new Set(winner ? [winner.key] : []);
+      const readyKeys = new Set(readyTasks.keys());
       const readyCandidates = [];
       for (const candidate of selectedCandidates) {
         const infoHash =
@@ -1390,48 +1441,146 @@ function createAddon({
         const key = healthKey(infoHash, candidateFilename(candidate));
         if (readyKeys.has(key)) {
           readyCandidates.push(candidate);
-          break;
+          if (readyCandidates.length >= maxReadyResults) break;
         }
       }
       for (const task of tasks) {
-        recordReadinessStatus(
-          task.key,
-          readyKeys.has(task.key) ? 'ready' : 'slow',
-          readyKeys.has(task.key) ? task.startupMs : null
-        );
+        if (task.ready) {
+          recordReadinessStatus(task.key, 'ready', task.startupMs);
+          continue;
+        }
+        // Only genuine rate/response/metadata failures and gate timeouts count
+        // as slow. A probe aborted because enough ready candidates arrived (or
+        // because a preferred-language batch closed early) must not poison the
+        // five-minute readiness health for the next request.
+        const failed =
+          task.failureReason === 'slow_rate' ||
+          task.failureReason === 'short_response' ||
+          task.failureReason === 'warm_failed' ||
+          task.failureReason === 'metadata_failed';
+        if (reason === 'deadline' || reason === 'exhausted' || failed) {
+          recordReadinessStatus(task.key, 'slow', null);
+        }
       }
+      logger?.debug?.('Readiness gate closed', {
+        type,
+        id,
+        closeReason: reason,
+        elapsedMs,
+        readyCandidates: readyCandidates.length,
+        probes: tasks.map((task) => ({
+          filename: task.filename,
+          languageRank: task.languageRank,
+          ready: task.ready,
+          settled: task.settled,
+          failureReason: task.failureReason,
+          firstByteMs: task.firstByteMs,
+          startupMs: task.startupMs,
+          receivedBytes: task.receivedBytes
+        }))
+      });
       resolveGate({
         readyCandidates,
-        winner: winner || null,
+        winner: readyCandidates[0] || null,
         elapsedMs,
-        probeCount: tasks.length
+        probeCount: tasks.length,
+        closeReason: reason,
+        readyCount: readyCandidates.length
       });
     };
 
-    timer = setTimeout(() => closeGate(null), waitMs);
+    const pendingPreferredExists = () => {
+      if (readyTasks.size === 0) return false;
+      let bestRank = Infinity;
+      for (const task of readyTasks.values()) {
+        if (task.languageRank < bestRank) bestRank = task.languageRank;
+      }
+      return tasks.some(
+        (task) =>
+          !task.settled &&
+          !task.ready &&
+          task.languageRank < bestRank
+      );
+    };
+
+    const recomputeGrace = () => {
+      if (gateClosed || readyTasks.size === 0) return;
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      const remaining = deadlineAt - now();
+      if (remaining <= 0) {
+        closeGate('deadline');
+        return;
+      }
+      let target;
+      if (pendingPreferredExists()) {
+        target = preferredGraceDeadline;
+      } else if (
+        readyTasks.size < maxReadyResults &&
+        tasks.some((task) => !task.settled)
+      ) {
+        target = batchDeadline;
+      } else {
+        target = now();
+      }
+      const delay = Math.max(0, Math.min(target - now(), remaining));
+      if (delay <= 0) {
+        closeGate('ready');
+        return;
+      }
+      graceTimer = setTimeout(() => {
+        if (gateClosed) return;
+        if (pendingPreferredExists() && now() < preferredGraceDeadline) {
+          recomputeGrace();
+          return;
+        }
+        closeGate('ready');
+      }, delay);
+    };
+
+    deadlineTimer = setTimeout(() => closeGate('deadline'), waitMs);
     for (const entry of probeList) {
       const controller = new AbortController();
       const task = {
         ...entry,
+        languageRank: Number.isInteger(entry.languageRank)
+          ? entry.languageRank
+          : config.streamLanguages.length,
         controller,
         ready: false,
+        settled: false,
+        failureReason: null,
         startupMs: null,
         firstByteMs: null,
         firstByteAt: null,
         warmStarted: false,
-        warmStartedAt: null
+        warmStartedAt: null,
+        transferNotified: false,
+        receivedBytes: 0,
+        totalBytes: null
       };
       tasks.push(task);
-      let settled = false;
       const resolveProbe = (ready) => {
-        if (settled) return;
-        settled = true;
+        if (task.settled) return;
+        task.settled = true;
         pending -= 1;
         if (gateClosed) return;
         if (ready) {
-          closeGate(ready);
+          task.ready = true;
+          task.startupMs = Math.max(0, now() - gateStarted);
+          readyTasks.set(task.key, task);
+          if (firstReadyAt === null) {
+            firstReadyAt = now();
+            preferredGraceDeadline = firstReadyAt + preferredGraceMs;
+            batchDeadline = firstReadyAt + BATCH_GRACE_MS;
+          }
+          recomputeGrace();
+        } else if (readyTasks.size > 0) {
+          recomputeGrace();
         } else if (pending <= 0) {
-          closeGate(null);
+          closeGate('exhausted');
         }
       };
       Promise.resolve()
@@ -1443,6 +1592,7 @@ function createAddon({
           }
           const index = result && result.id;
           if (!Number.isSafeInteger(index) || index <= 0) {
+            task.failureReason = 'metadata_failed';
             resolveProbe(false);
             return null;
           }
@@ -1460,6 +1610,18 @@ function createAddon({
                   if (gateClosed || task.firstByteMs !== null) return;
                   task.firstByteAt = now();
                   task.firstByteMs = Math.max(0, task.firstByteAt - gateStarted);
+                },
+                onComplete: (info) => {
+                  if (!info || typeof info !== 'object') return;
+                  task.transferNotified = true;
+                  const received = Number(info.received);
+                  if (Number.isSafeInteger(received) && received >= 0) {
+                    task.receivedBytes = received;
+                  }
+                  const total = Number(info.totalBytes);
+                  if (Number.isSafeInteger(total) && total > 0) {
+                    task.totalBytes = total;
+                  }
                 }
               })
             )
@@ -1470,6 +1632,29 @@ function createAddon({
             .then((warmed) => {
               if (task.ready) return;
               if (!warmed || gateClosed) {
+                if (!warmed && !gateClosed) task.failureReason = 'warm_failed';
+                resolveProbe(false);
+                return;
+              }
+              const expectedBytes =
+                task.transferNotified &&
+                task.totalBytes !== null &&
+                task.totalBytes < readyBytes
+                  ? task.totalBytes
+                  : readyBytes;
+              const actualReceived = task.transferNotified
+                ? task.receivedBytes
+                : readyBytes;
+              if (actualReceived < expectedBytes) {
+                task.failureReason = 'short_response';
+                logger?.debug?.('Readiness probe received short response', {
+                  type,
+                  id,
+                  filename: entry.filename,
+                  expectedBytes,
+                  receivedBytes: actualReceived,
+                  totalBytes: task.totalBytes
+                });
                 resolveProbe(false);
                 return;
               }
@@ -1488,7 +1673,7 @@ function createAddon({
                   ? Math.max(1, now() - task.firstByteAt)
                   : warmElapsedMs;
               const measuredMbps =
-                ((readyBytes * 8) / (transferMs / 1000)) / 1e6;
+                ((actualReceived * 8) / (transferMs / 1000)) / 1e6;
               const sizeBytes = parseSizeBytes(entry.candidate);
               const runtime = Number(runtimeMinutes);
               const requiredMbps =
@@ -1496,15 +1681,17 @@ function createAddon({
                 Number.isFinite(runtime) &&
                 runtime > 0
                   ? (sizeBytes * 8) / (runtime * 60) / 1e6
-                  : null;
+                  : minBitrateMbps;
               if (
-                requiredMbps !== null &&
+                requiredMbps > 0 &&
                 measuredMbps < requiredMbps * 0.85
               ) {
+                task.failureReason = 'slow_rate';
                 logger?.debug?.('Readiness probe too slow for stream bitrate', {
                   type,
                   id,
                   filename: entry.filename,
+                  receivedBytes: actualReceived,
                   readyBytes,
                   warmElapsedMs,
                   transferMs,
@@ -1515,8 +1702,6 @@ function createAddon({
                 resolveProbe(false);
                 return;
               }
-              task.ready = true;
-              task.startupMs = Math.max(0, now() - gateStarted);
               resolveProbe({ key: task.key, startupMs: task.startupMs });
             });
         })
@@ -1530,7 +1715,9 @@ function createAddon({
       id,
       probes: probeList.map((entry) => entry.filename),
       readyBytes,
-      waitMs
+      waitMs,
+      preferredGraceMs,
+      readyResults: maxReadyResults
     });
     return gatePromise;
   }
@@ -1751,11 +1938,13 @@ function createAddon({
           });
           return { streams: [] };
         }
-        logger?.info?.('Readiness gate selected ready stream', {
+        logger?.info?.('Readiness gate selected ready stream(s)', {
           type,
           id,
           elapsedMs: readiness.elapsedMs,
-          probed: readiness.probeCount
+          probed: readiness.probeCount,
+          readyCount: readiness.readyCount,
+          closeReason: readiness.closeReason
         });
       } else if (config.streamReadinessGateEnabled && prefetchEnabled) {
         logger?.warn?.('Readiness gate skipped: stream warmup unavailable', {
