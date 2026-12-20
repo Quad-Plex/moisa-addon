@@ -4202,3 +4202,70 @@ test('readiness gate prefers compatible normal encodes over demoted TV codecs', 
   );
   assert.ok(warmCalls.includes(h264Hash));
 });
+
+test('readiness gate rejects a candidate whose post-first-byte transfer is too slow for its bitrate', async () => {
+  const hash = '6'.repeat(40);
+  let currentTime = 1000;
+  let warmCalls = 0;
+  const addon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 200,
+      streamReadinessProbeCount: 1,
+      streamReadinessReadyBytes: 1024,
+      maxStreams: 15
+    }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: hash,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2009.1080p.WEB-DL.GERMAN\n👤 10 💾 10 GB\n🇩🇪',
+          behaviorHints: { filename: 'Movie.2009.1080p.WEB-DL.GERMAN.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus() {
+        return {
+          id: 1,
+          status: {
+            file_stats: [{ id: 1, path: 'Movie.2009.1080p.WEB-DL.GERMAN.mkv' }],
+            active_peers: 10,
+            total_peers: 20,
+            connected_seeders: 5
+          }
+        };
+      }
+    },
+    metadata: {
+      async getTitleInfo() {
+        return {
+          name: 'Movie',
+          year: 2009,
+          titles: ['Movie'],
+          originalLanguage: 'eng',
+          runtimeMinutes: 60
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ onFirstByte }) {
+        warmCalls += 1;
+        if (typeof onFirstByte === 'function') onFirstByte();
+        currentTime += 5000;
+        return Promise.resolve(true);
+      }
+    },
+    now: () => currentTime,
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(warmCalls, 1);
+  assert.deepEqual(result.streams, []);
+});

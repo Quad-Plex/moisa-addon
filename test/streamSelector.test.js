@@ -1131,6 +1131,18 @@ test('oversize candidates are demoted below smaller healthy streams', () => {
   );
 });
 
+test('detectAudioLanguages treats comma-separated bracketed language lists as audio', () => {
+  const result = detectAudioLanguages(
+    candidate({
+      title:
+        'Harry Potter und der Halbblutprinz (2009) [2160p] [HDR] [5.1, 7.1] [ger, eng] [Vio].mkv\n👤 7 💾 20.32 GB\n🌎/🇬🇧/🇩🇪'
+    })
+  );
+  assert.equal(result.languages.has('ger'), true);
+  assert.equal(result.languages.has('eng'), true);
+  assert.equal(result.hasSignal, true);
+});
+
 test('detectAudioLanguages handles bracketed codes, title words and subtitle catalogues', () => {
   const repeatedBracket = detectAudioLanguages(
     candidate({

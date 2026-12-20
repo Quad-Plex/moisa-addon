@@ -92,20 +92,24 @@ This is the `Quad-Plex/moisa-addon` fork of
   heavy remuxes/oversized/high-bitrate files as fallbacks (they are only probed
   when no normal smaller-encode candidate exists), and races up to
   `STREAM_READINESS_PROBE_COUNT` normal candidates across the configured
-  language groups (`6` on the Pi), skipping candidates advertising a demoted
+  language groups (`4` on the Pi), skipping candidates advertising a demoted
   TV codec (`STREAM_DEMOTE_VIDEO_CODECS`, AV1/VC-1) while a compatible normal
   encode exists. Probe priority balances advertised seeders, quality and
   estimated file bitrate, and recent readiness results; a stream is returned
   **only** after TorrServer delivers `STREAM_READINESS_READY_BYTES` (default
   4 MiB; Pi 8 MiB) of verified stream bytes within
-  `STREAM_READINESS_WAIT_MS` (Pi 30 s) and its measured rate is at least 85%
-  of its estimated file bitrate. First bytes that stall are rejected, slow
+  `STREAM_READINESS_WAIT_MS` (Pi 30 s) and its post-first-byte average rate is
+  at least 85% of its estimated file bitrate (startup piece fill is excluded,
+  so a stream that fills a large first piece then transfers steadily passes;
+  slow second pieces and stalls fail). First bytes that stall are rejected, slow
   remuxes and dead swarms are hidden, non-chosen probes are cancelled, and if
   no candidate qualifies the response is empty rather than a list of
   unplayable links. The Pi readiness request returns the one verified-ready
-  stream (e.g. HP6 returns a working 1080p English fallback instead of dead
-  German 4K remuxes) with its first 8 MiB already cached for an immediate
-  `/play` click. This mode bypasses background codec probes/prefetch queues
+  stream (live HP6 returned Vio 2160p HDR HEVC with German DTS 5.1, 20.32 GB,
+  in 10.4 s gate / 13.0 s total) with its first 8 MiB already cached for an
+  immediate `/play` click. Comma-separated bracketed language lists such as
+  Comet's `[ger, eng]` are parsed as audio evidence while hyphen pairs like
+  `[ES-EN]` remain metadata. This mode bypasses background codec probes/prefetch queues
   so nothing competes with the stream being opened; the legacy fast path
   below remains available with the gate disabled.
 - **Faster first playback and live swarm health (gate disabled):** after
@@ -278,7 +282,7 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_PREFETCH_BYTES` | `0` | After metadata resolves for the top prefetched stream, fetch up to this many initial bytes from TorrServer into its cache in the background (`0` disables, max `16777216`; byte warmup applies only to the top selected stream) |
 | `STREAM_PREFETCH_WARMUP_TIMEOUT_MS` | `5000` | Maximum time for the background top-stream byte warmup before aborting (`100-120000`); raise together with `STREAM_PREFETCH_BYTES` for slow swarms with large (4-16 MiB) pieces |
 | `STREAM_PREFETCH_METADATA_TIMEOUT_MS` | `120000` | If the initial top prefetch times out with connected peers, keep watching for metadata in the background up to this long and warm once it resolves (`0-600000`; `0` disables the late watcher) |
-| `STREAM_READINESS_GATE_ENABLED` | `false` | Enables the free P2P readiness gate: hide heavy remuxes/oversized/high-bitrate fallbacks when normal encodes exist, race up to `STREAM_READINESS_PROBE_COUNT` candidates across languages, and return only streams that deliver `STREAM_READINESS_READY_BYTES` within `STREAM_READINESS_WAIT_MS` at a rate matching their estimated bitrate (empty list if none qualifies). The Pi unit sets `true`, probe count `6`; bypasses background codec probes/prefetch while active |
+| `STREAM_READINESS_GATE_ENABLED` | `false` | Enables the free P2P readiness gate: hide heavy remuxes/oversized/high-bitrate fallbacks when normal encodes exist, race up to `STREAM_READINESS_PROBE_COUNT` candidates across languages, and return only streams that deliver `STREAM_READINESS_READY_BYTES` within `STREAM_READINESS_WAIT_MS` at a post-first-byte rate matching their estimated bitrate (empty list if none qualifies; startup piece fill excluded). The Pi unit sets `true`, probe count `4`; bypasses background codec probes/prefetch while active |
 | `STREAM_READINESS_WAIT_MS` | `20000` | Total readiness-gate deadline from after source/selection (`100-60000`); the Pi unit uses `30000`. Includes per-candidate metadata lookup and verified byte transfer; unready probes are aborted at timeout |
 | `STREAM_READINESS_PROBE_COUNT` | `4` | Maximum normal candidates raced concurrently by the readiness gate (`1-8`); picks round-robin across configured language groups by probe priority (advertised seeders, quality, estimated bitrate, recent readiness health) |
 | `STREAM_READINESS_READY_BYTES` | `4194304` | Verified byte target a candidate must deliver before it is considered ready (`1048576-16777216`, default 4 MiB; Pi unit uses `8388608` = 8 MiB). Prevents accepting a single cached 1 MiB chunk from a stalled swarm |

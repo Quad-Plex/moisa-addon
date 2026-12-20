@@ -213,14 +213,21 @@ function extractBracketLanguages(text) {
   const cleaned = String(text || '').replace(
     BRACKET_CODE_REGEX,
     (match, content) => {
-      const parts = String(content).split(/\s*[-/,]\s*/);
+      const rawContent = String(content);
+      const parts = rawContent.split(/\s*[-/,]\s*/);
       const parsed = [];
       for (const part of parts) {
         const language = resolveBracketLanguageToken(part);
         if (language && !parsed.includes(language)) parsed.push(language);
       }
       if (parsed.length === 0) return match;
-      const target = parts.length > 1 ? pairLanguages : audioLanguages;
+      // Hyphen/slash pairs like [ES-EN] are commonly subtitle/metadata
+      // markers, while comma-separated language lists such as [ger, eng]
+      // (Comet's audio-track catalogue) are audio evidence.
+      const target =
+        parts.length > 1 && !rawContent.includes(',')
+          ? pairLanguages
+          : audioLanguages;
       for (const language of parsed) {
         if (!target.includes(language)) target.push(language);
       }

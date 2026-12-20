@@ -1417,6 +1417,7 @@ function createAddon({
         ready: false,
         startupMs: null,
         firstByteMs: null,
+        firstByteAt: null,
         warmStarted: false,
         warmStartedAt: null
       };
@@ -1457,7 +1458,8 @@ function createAddon({
                 signal: controller.signal,
                 onFirstByte: () => {
                   if (gateClosed || task.firstByteMs !== null) return;
-                  task.firstByteMs = Math.max(0, now() - gateStarted);
+                  task.firstByteAt = now();
+                  task.firstByteMs = Math.max(0, task.firstByteAt - gateStarted);
                 }
               })
             )
@@ -1475,8 +1477,18 @@ function createAddon({
                 1,
                 now() - (task.warmStartedAt ?? gateStarted)
               );
+              // Judge sustained transfer after the first verified bytes arrive.
+              // A high-bitrate stream can legitimately spend seconds filling
+              // its first large piece (e.g. Vio's 16 MiB piece at ~20 Mbps)
+              // before TorrServer releases buffered bytes; counting that startup
+              // wait against the file bitrate rejects playable streams, while a
+              // stalled second piece still shows a low post-first-byte rate.
+              const transferMs =
+                task.firstByteAt !== null
+                  ? Math.max(1, now() - task.firstByteAt)
+                  : warmElapsedMs;
               const measuredMbps =
-                ((readyBytes * 8) / (warmElapsedMs / 1000)) / 1e6;
+                ((readyBytes * 8) / (transferMs / 1000)) / 1e6;
               const sizeBytes = parseSizeBytes(entry.candidate);
               const runtime = Number(runtimeMinutes);
               const requiredMbps =
@@ -1495,6 +1507,7 @@ function createAddon({
                   filename: entry.filename,
                   readyBytes,
                   warmElapsedMs,
+                  transferMs,
                   measuredMbps: Number(measuredMbps.toFixed(2)),
                   requiredMbps: Number(requiredMbps.toFixed(2)),
                   firstByteMs: task.firstByteMs
