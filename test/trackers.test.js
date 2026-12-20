@@ -49,3 +49,12 @@ test('buildMagnetLink adds encoded trackers only for valid hashes', () => {
   assert.equal(buildMagnetLink(hash, []), hash);
   assert.equal(buildMagnetLink('not-a-hash', ['udp://t.example:80/a']), 'not-a-hash');
 });
+
+test('tracker normalization rejects websocket trackers and oversized URLs', () => {
+  assert.equal(normalizeTrackerUrl('ws://tracker.example:8080/announce'), null);
+  assert.equal(normalizeTrackerUrl('wss://tracker.example/announce'), null);
+  assert.equal(
+    normalizeTrackerUrl(`udp://tracker.example:80/${'a'.repeat(600)}`),
+    null
+  );
+});

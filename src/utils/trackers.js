@@ -1,8 +1,9 @@
 'use strict';
 
 const MAX_TRACKERS = 30;
-const TRACKER_PROTOCOLS = new Set(['udp:', 'http:', 'https:', 'ws:', 'wss:']);
-const TRACKER_PATTERN = /^(?:udp|https?|wss?):\/\/[^\s\u0000-\u001f\u007f]+$/i;
+const MAX_TRACKER_URL_LENGTH = 512;
+const TRACKER_PROTOCOLS = new Set(['udp:', 'http:', 'https:']);
+const TRACKER_PATTERN = /^(?:udp|https?):\/\/[^\s\u0000-\u001f\u007f]+$/i;
 
 function normalizeTrackerUrl(value) {
   if (typeof value !== 'string') return null;
@@ -11,6 +12,7 @@ function normalizeTrackerUrl(value) {
   const withoutPrefix = /^tracker:/i.test(trimmed)
     ? trimmed.replace(/^tracker:/i, '').trim()
     : trimmed;
+  if (withoutPrefix.length > MAX_TRACKER_URL_LENGTH) return null;
   if (!TRACKER_PATTERN.test(withoutPrefix)) return null;
   try {
     const parsed = new URL(withoutPrefix);
@@ -49,7 +51,7 @@ function extractTrackerUrls(sources) {
     if (typeof source !== 'string') continue;
     const trimmed = source.trim();
     if (!trimmed) continue;
-    if (!/^tracker:/i.test(trimmed) && !/^(?:udp|https?|wss?):\/\//i.test(trimmed)) {
+    if (!/^tracker:/i.test(trimmed) && !/^(?:udp|https?):\/\//i.test(trimmed)) {
       continue;
     }
     const normalized = normalizeTrackerUrl(trimmed);
@@ -73,6 +75,7 @@ function buildMagnetLink(infoHash, trackers) {
 
 module.exports = {
   MAX_TRACKERS,
+  MAX_TRACKER_URL_LENGTH,
   buildMagnetLink,
   extractTrackerUrls,
   normalizeTrackerList,

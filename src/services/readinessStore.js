@@ -8,6 +8,7 @@ const DEFAULT_MAX_ENTRIES = 300;
 const VALID_STATUSES = new Set(['ready', 'slow']);
 
 function finiteNonNegative(value) {
+  if (value === null || value === undefined || value === '') return null;
   const number = Number(value);
   return Number.isFinite(number) && number >= 0 ? number : null;
 }
@@ -156,20 +157,41 @@ function createReadinessStore({
     return entry;
   }
 
-  function set(key, value) {
+  function setMany(items) {
     load();
-    if (typeof key !== 'string' || !key) return false;
-    const entry = normalizeEntry(value, now(), effectiveTtlMs);
-    if (!entry) return false;
-    entries.delete(key);
-    entries.set(key, entry);
+    const timestamp = now();
+    let changed = 0;
+    for (const item of Array.isArray(items) ? items : []) {
+      const key = Array.isArray(item)
+        ? item[0]
+        : item && typeof item === 'object'
+          ? item.key
+          : null;
+      const value = Array.isArray(item)
+        ? item[1]
+        : item && typeof item === 'object'
+          ? item.entry !== undefined
+            ? item.entry
+            : item.value
+          : null;
+      if (typeof key !== 'string' || !key) continue;
+      const entry = normalizeEntry(value, timestamp, effectiveTtlMs);
+      if (!entry) continue;
+      entries.delete(key);
+      entries.set(key, entry);
+      changed += 1;
+    }
     while (entries.size > effectiveMaxEntries) {
       const oldestKey = entries.keys().next().value;
       if (oldestKey === undefined) break;
       entries.delete(oldestKey);
     }
-    persist();
-    return true;
+    if (changed > 0) persist();
+    return changed;
+  }
+
+  function set(key, value) {
+    return setMany([[key, value]]) > 0;
   }
 
   function snapshot() {
@@ -183,6 +205,7 @@ function createReadinessStore({
     get,
     prune,
     set,
+    setMany,
     snapshot
   };
 }

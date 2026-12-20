@@ -384,10 +384,53 @@ function createAddon({
       logger,
       now
     });
+  const activeProbeLookups = new Map();
+  const recentlyServedHashes = new Map();
+  const RECENTLY_SERVED_TTL_MS = 2 * 60_000;
+  const RECENTLY_SERVED_MAX_ENTRIES = 500;
   let activePrefetches = 0;
   let activeLate = 0;
   let activeWarmups = 0;
   let healthVersion = 0;
+
+  function adjustActiveProbeLookup(infoHash, delta) {
+    const hash = String(infoHash || '').trim().toLowerCase();
+    if (!hash) return 0;
+    const next = Math.max(0, (activeProbeLookups.get(hash) || 0) + delta);
+    if (next === 0) activeProbeLookups.delete(hash);
+    else activeProbeLookups.set(hash, next);
+    return next;
+  }
+
+  function pruneRecentlyServedHashes(timestamp = now()) {
+    for (const [hash, servedAt] of recentlyServedHashes) {
+      if (timestamp - servedAt >= RECENTLY_SERVED_TTL_MS) {
+        recentlyServedHashes.delete(hash);
+      }
+    }
+  }
+
+  function markHashServed(infoHash) {
+    const hash = String(infoHash || '').trim().toLowerCase();
+    if (!validInfoHash(hash)) return;
+    const timestamp = now();
+    pruneRecentlyServedHashes(timestamp);
+    recentlyServedHashes.delete(hash);
+    recentlyServedHashes.set(hash, timestamp);
+    while (recentlyServedHashes.size > RECENTLY_SERVED_MAX_ENTRIES) {
+      const oldest = recentlyServedHashes.keys().next().value;
+      if (oldest === undefined) break;
+      recentlyServedHashes.delete(oldest);
+    }
+  }
+
+  function isHashRecentlyServed(infoHash) {
+    const hash = String(infoHash || '').trim().toLowerCase();
+    if (!hash) return false;
+    const timestamp = now();
+    pruneRecentlyServedHashes(timestamp);
+    return recentlyServedHashes.has(hash);
+  }
 
   function drainPrefetchQueue() {
     while (
@@ -530,25 +573,31 @@ function createAddon({
     return readinessStore.get(key);
   }
 
-  function recordReadinessStatus(key, status, details = null) {
-    const previous = readinessStore.get(key);
-    const timestamp = now();
+  function buildReadinessEntry(status, details, previous, timestamp) {
     const source =
       details && typeof details === 'object'
         ? details
         : Number.isFinite(details)
           ? { startupMs: details }
           : {};
-    const startupValue = Number(source.startupMs);
-    const startupMs =
-      Number.isFinite(startupValue) && startupValue >= 0
-        ? startupValue
-        : previous?.startupMs ?? null;
+    const hasStartup =
+      source.startupMs !== null &&
+      source.startupMs !== undefined &&
+      source.startupMs !== '';
+    const startupValue = hasStartup ? Number(source.startupMs) : NaN;
     const entry = {
       status,
-      checkedAt: timestamp,
-      startupMs
+      checkedAt: timestamp
     };
+    if (Number.isFinite(startupValue) && startupValue >= 0) {
+      entry.startupMs = startupValue;
+    } else if (
+      previous &&
+      previous.startupMs !== null &&
+      previous.startupMs !== undefined
+    ) {
+      entry.startupMs = previous.startupMs;
+    }
     for (const field of [
       'firstByteMs',
       'receivedBytes',
@@ -556,7 +605,11 @@ function createAddon({
       'requiredMbps',
       'transferMs'
     ]) {
-      const value = Number(source[field]);
+      const rawValue = source[field];
+      if (rawValue === null || rawValue === undefined || rawValue === '') {
+        continue;
+      }
+      const value = Number(rawValue);
       if (Number.isFinite(value) && value >= 0) entry[field] = value;
     }
     if (
@@ -565,10 +618,35 @@ function createAddon({
     ) {
       entry.failureReason = source.failureReason;
     }
-    readinessStore.set(key, entry);
-    if (!previous || previous.status !== status) {
-      healthVersion += 1;
+    return entry;
+  }
+
+  function updateReadinessStatuses(updates) {
+    const timestamp = now();
+    const entries = [];
+    let versionChanged = false;
+    for (const update of Array.isArray(updates) ? updates : []) {
+      if (!update || typeof update.key !== 'string' || !update.key) continue;
+      const previous = readinessStore.get(update.key);
+      const entry = buildReadinessEntry(
+        update.status,
+        update.details,
+        previous,
+        timestamp
+      );
+      if (!previous || previous.status !== update.status) {
+        versionChanged = true;
+      }
+      entries.push([update.key, entry]);
     }
+    if (entries.length === 0) return 0;
+    const saved = readinessStore.setMany(entries);
+    if (versionChanged) healthVersion += 1;
+    return saved;
+  }
+
+  function recordReadinessStatus(key, status, details = null) {
+    return updateReadinessStatuses([{ key, status, details }]);
   }
 
   function isReadinessSlow(infoHash, filename) {
@@ -861,10 +939,15 @@ function createAddon({
         metadataPending: false,
         activePeers: 0,
         totalPeers: 0,
-        connectedSeeders: 0
+        connectedSeeders: 0,
+        added: result.added === true
       };
     }
-    return recordResolveHealth(infoHash, filename, result);
+    const health = recordResolveHealth(infoHash, filename, result);
+    return {
+      ...health,
+      added: Boolean(result && result.added === true)
+    };
   }
 
   function registerCandidateTrackers(candidates) {
@@ -1381,7 +1464,6 @@ function createAddon({
       classified.filter((entry) => entry.heavy && !entry.demotedCodec),
       classified.filter((entry) => entry.heavy && entry.demotedCodec)
     ];
-    const maxPerTier = Math.max(maxProbes, Math.min(24, maxProbes * 2));
     const buildTier = (pool) => {
       if (pool.length === 0) return [];
       const groupCount = config.streamLanguages.length;
@@ -1411,17 +1493,16 @@ function createAddon({
           candidateReadinessPriority(left, runtimeMinutes)
       );
       const list = [];
+      let remaining = groups.reduce((total, group) => total + group.length, 0);
       let cursor = 0;
-      const maxCursor = maxPerTier * denominator;
-      while (list.length < maxPerTier && cursor < maxCursor) {
+      while (remaining > 0) {
         const group = groups[cursor % denominator];
-        if (group.length > 0) list.push(group.shift());
         cursor += 1;
-        if (groups.every((entries) => entries.length === 0)) break;
+        if (group.length === 0) continue;
+        list.push(group.shift());
+        remaining -= 1;
       }
-      while (list.length < maxPerTier && fallbackGroup.length > 0) {
-        list.push(fallbackGroup.shift());
-      }
+      for (const entry of fallbackGroup) list.push(entry);
       return list;
     };
     const tiers = pools.map(buildTier).filter((tier) => tier.length > 0);
@@ -1430,7 +1511,14 @@ function createAddon({
 
   async function runReadinessGate(
     selectedCandidates,
-    { type, id, ignoreTitles, originalLanguage, runtimeMinutes }
+    {
+      type,
+      id,
+      ignoreTitles,
+      originalLanguage,
+      runtimeMinutes,
+      deadlineAt: externalDeadlineAt
+    }
   ) {
     const { tiers, maxProbes } = buildReadinessProbeTiers(
       selectedCandidates,
@@ -1446,9 +1534,25 @@ function createAddon({
       };
     }
     const configuredWaitMs = Number(config.streamReadinessWaitMs);
-    const waitMs = Number.isFinite(configuredWaitMs)
+    const requestedWaitMs = Number.isFinite(configuredWaitMs)
       ? Math.max(0, configuredWaitMs)
       : 20000;
+    const gateStarted = now();
+    const externalDeadline = Number(externalDeadlineAt);
+    const deadlineAt =
+      Number.isFinite(externalDeadline) && externalDeadline > 0
+        ? Math.min(gateStarted + requestedWaitMs, externalDeadline)
+        : gateStarted + requestedWaitMs;
+    const waitMs = Math.max(0, deadlineAt - gateStarted);
+    if (waitMs <= 0) {
+      return {
+        readyCandidates: [],
+        elapsedMs: 0,
+        probeCount: 0,
+        closeReason: 'deadline',
+        readyCount: 0
+      };
+    }
     const configuredReadyBytes = Number(config.streamReadinessReadyBytes);
     const readyBytes =
       Number.isSafeInteger(configuredReadyBytes) && configuredReadyBytes > 0
@@ -1475,8 +1579,6 @@ function createAddon({
       ? Math.max(0, configuredMinBitrate)
       : 2;
     const BATCH_GRACE_MS = 500;
-    const gateStarted = now();
-    const deadlineAt = gateStarted + waitMs;
     let gateClosed = false;
     let deadlineTimer = null;
     let graceTimer = null;
@@ -1503,6 +1605,50 @@ function createAddon({
       transferMs: task.transferMs,
       failureReason: task.failureReason
     });
+
+    const maybeDropProbeTorrent = (task) => {
+      if (
+        !task ||
+        task.ready ||
+        task.cleanupAttempted ||
+        !task.addedTorrent ||
+        !task.metadataStarted ||
+        !torrServer ||
+        typeof torrServer.dropTorrent !== 'function'
+      ) {
+        return;
+      }
+      task.cleanupAttempted = true;
+      const hash = task.infoHash;
+      if (!hash || isHashRecentlyServed(hash)) return;
+      if ((activeProbeLookups.get(hash) || 0) > 0) return;
+      if (
+        typeof torrServer.isResolvingHash === 'function' &&
+        torrServer.isResolvingHash(hash)
+      ) {
+        return;
+      }
+      Promise.resolve()
+        .then(() => torrServer.dropTorrent(hash))
+        .catch(() => {});
+    };
+
+    const requestProbeCleanup = (task) => {
+      if (
+        !task ||
+        task.ready ||
+        !task.metadataStarted ||
+        task.cleanupRequested
+      ) {
+        return;
+      }
+      task.cleanupRequested = true;
+      if (task.asyncSettled) {
+        maybeDropProbeTorrent(task);
+      } else {
+        task.cleanupAfterSettle = () => maybeDropProbeTorrent(task);
+      }
+    };
 
     const closeGate = (reason) => {
       if (gateClosed) return;
@@ -1532,19 +1678,21 @@ function createAddon({
           if (readyCandidates.length >= maxReadyResults) break;
         }
       }
-      const readyHashes = new Set(
-        readyCandidates
-          .map((candidate) =>
-            typeof candidate?.infoHash === 'string'
-              ? candidate.infoHash.trim().toLowerCase()
-              : ''
-          )
-          .filter(Boolean)
-      );
-      const cleanupHashes = new Set();
+      for (const task of tasks) {
+        if (!task.ready) continue;
+        markHashServed(task.infoHash);
+      }
+      for (const candidate of readyCandidates) {
+        markHashServed(candidate && candidate.infoHash);
+      }
+      const readinessUpdates = [];
       for (const task of tasks) {
         if (task.ready) {
-          recordReadinessStatus(task.key, 'ready', taskDetails(task));
+          readinessUpdates.push({
+            key: task.key,
+            status: 'ready',
+            details: taskDetails(task)
+          });
           continue;
         }
         const failed =
@@ -1553,23 +1701,15 @@ function createAddon({
           task.failureReason === 'warm_failed' ||
           task.failureReason === 'metadata_failed';
         if (reason === 'deadline' || reason === 'exhausted' || failed) {
-          recordReadinessStatus(task.key, 'slow', taskDetails(task));
+          readinessUpdates.push({
+            key: task.key,
+            status: 'slow',
+            details: taskDetails(task)
+          });
         }
-        if (task.metadataStarted && !readyHashes.has(task.infoHash)) {
-          cleanupHashes.add(task.infoHash);
-        }
+        requestProbeCleanup(task);
       }
-      if (
-        cleanupHashes.size > 0 &&
-        torrServer &&
-        typeof torrServer.dropTorrent === 'function'
-      ) {
-        for (const hash of cleanupHashes) {
-          Promise.resolve()
-            .then(() => torrServer.dropTorrent(hash))
-            .catch(() => {});
-        }
-      }
+      updateReadinessStatuses(readinessUpdates);
       logger?.debug?.('Readiness gate closed', {
         type,
         id,
@@ -1599,18 +1739,41 @@ function createAddon({
       });
     };
 
-    const pendingPreferredExists = () => {
-      if (readyTasks.size === 0) return false;
+    const bestReadyLanguageRank = () => {
       let bestRank = Infinity;
       for (const task of readyTasks.values()) {
         if (task.languageRank < bestRank) bestRank = task.languageRank;
       }
-      return tasks.some(
-        (task) =>
-          !task.settled &&
-          !task.ready &&
-          task.languageRank < bestRank
-      );
+      return bestRank;
+    };
+
+    const pendingPreferredExists = () => {
+      if (readyTasks.size === 0) return false;
+      const bestRank = bestReadyLanguageRank();
+      if (
+        tasks.some(
+          (task) =>
+            !task.settled &&
+            !task.ready &&
+            task.languageRank < bestRank
+        )
+      ) {
+        return true;
+      }
+      let readyTier = Infinity;
+      for (const task of readyTasks.values()) {
+        if (task.tier < readyTier) readyTier = task.tier;
+      }
+      const maxQueueTier = Math.min(currentTier, readyTier);
+      for (let tier = 0; tier <= maxQueueTier; tier += 1) {
+        if (
+          tierQueues[tier] &&
+          tierQueues[tier].some((entry) => entry.languageRank < bestRank)
+        ) {
+          return true;
+        }
+      }
+      return false;
     };
 
     const recomputeGrace = () => {
@@ -1648,6 +1811,31 @@ function createAddon({
         }
         closeGate('ready');
       }, delay);
+    };
+
+    const refillDuringGrace = () => {
+      if (gateClosed || readyTasks.size === 0) return;
+      let readyTier = Infinity;
+      for (const task of readyTasks.values()) {
+        if (task.tier < readyTier) readyTier = task.tier;
+      }
+      const bestRank = bestReadyLanguageRank();
+      while (
+        activeTasks < maxProbes &&
+        currentTier <= readyTier &&
+        tierQueues[currentTier] &&
+        tierQueues[currentTier].length > 0
+      ) {
+        const queue = tierQueues[currentTier];
+        const preferredIndex = queue.findIndex(
+          (entry) => entry.languageRank < bestRank
+        );
+        const entry =
+          preferredIndex >= 0
+            ? queue.splice(preferredIndex, 1)[0]
+            : queue.shift();
+        startTask(entry, currentTier);
+      }
     };
 
     const startAvailable = () => {
@@ -1699,7 +1887,12 @@ function createAddon({
         requiredMbps: null,
         transferMs: null,
         metadataStarted: false,
-        abortedByGate: false
+        abortedByGate: false,
+        addedTorrent: false,
+        asyncSettled: false,
+        cleanupRequested: false,
+        cleanupAttempted: false,
+        cleanupAfterSettle: null
       };
       tasks.push(task);
       const resolveProbe = (ready) => {
@@ -1717,21 +1910,26 @@ function createAddon({
             preferredGraceDeadline = firstReadyAt + preferredGraceMs;
             batchDeadline = firstReadyAt + BATCH_GRACE_MS;
           }
+          refillDuringGrace();
           recomputeGrace();
         } else if (readyTasks.size > 0) {
+          refillDuringGrace();
           recomputeGrace();
         } else {
           startAvailable();
         }
       };
       task.metadataStarted = true;
-      Promise.resolve()
-        .then(() =>
-          resolveFileWithHealth(entry.infoHash, entry.filename, {
-            signal: controller.signal
-          })
-        )
+      adjustActiveProbeLookup(entry.infoHash, 1);
+      const metadataPromise = Promise.resolve().then(() =>
+        resolveFileWithHealth(entry.infoHash, entry.filename, {
+          signal: controller.signal,
+          timeoutMs: Math.max(1, deadlineAt - now())
+        })
+      );
+      const chain = metadataPromise
         .then((result) => {
+          task.addedTorrent = Boolean(result && result.added === true);
           if (task.settled) return null;
           if (gateClosed || controller.signal.aborted) {
             resolveProbe(false);
@@ -1860,8 +2058,21 @@ function createAddon({
             });
         })
         .catch(() => {
+          if (!task.failureReason && !gateClosed) {
+            task.failureReason = 'warm_failed';
+          }
           resolveProbe(false);
+        })
+        .finally(() => {
+          adjustActiveProbeLookup(entry.infoHash, -1);
+          task.asyncSettled = true;
+          if (task.cleanupAfterSettle) {
+            const callback = task.cleanupAfterSettle;
+            task.cleanupAfterSettle = null;
+            callback();
+          }
         });
+      task.chain = chain;
     };
 
     logger?.debug?.('Readiness gate probing candidates', {
@@ -2086,7 +2297,8 @@ function createAddon({
           id,
           ignoreTitles,
           originalLanguage,
-          runtimeMinutes
+          runtimeMinutes,
+          deadlineAt: requestDeadline
         });
         selectedCandidates = readiness.readyCandidates;
         readinessGateApplied = true;
@@ -2098,6 +2310,9 @@ function createAddon({
             probed: readiness.probeCount
           });
           return { streams: [] };
+        }
+        for (const candidate of selectedCandidates) {
+          markHashServed(candidate && candidate.infoHash);
         }
         logger?.info?.('Readiness gate selected ready stream(s)', {
           type,
@@ -2115,34 +2330,94 @@ function createAddon({
           const configuredCodecWait = Number(
             config.streamReadinessCodecProbeWaitMs
           );
-          const codecProbeWaitMs = Number.isFinite(configuredCodecWait)
+          let codecProbeWaitMs = Number.isFinite(configuredCodecWait)
             ? Math.max(0, configuredCodecWait)
             : 3000;
-          if (codecProbeWaitMs > 0) {
-            try {
-              const probeItems = selectedCandidates
-                .slice(0, config.maxStreams)
-                .map((candidate) => {
-                  const infoHash =
-                    typeof candidate?.infoHash === 'string'
-                      ? candidate.infoHash.trim().toLowerCase()
-                      : '';
-                  return {
-                    infoHash,
-                    filename: candidateFilename(candidate)
-                  };
-                });
-              const probed = await codecProbe.probeCandidates(probeItems, {
-                waitMs: codecProbeWaitMs,
-                foreground: true
+          if (requestDeadline !== null) {
+            const remaining = requestDeadline - now();
+            codecProbeWaitMs =
+              remaining <= 0
+                ? 0
+                : Math.min(codecProbeWaitMs, Math.floor(remaining));
+          }
+          try {
+            const probeItems = selectedCandidates
+              .slice(0, config.maxStreams)
+              .map((candidate) => {
+                const infoHash =
+                  typeof candidate?.infoHash === 'string'
+                    ? candidate.infoHash.trim().toLowerCase()
+                    : '';
+                return {
+                  infoHash,
+                  filename: candidateFilename(candidate)
+                };
               });
-              if (probed instanceof Map) codecs = probed;
-            } catch (err) {
-              logger?.warn?.('Readiness gate codec probing failed', {
-                type,
-                id,
-                message: err?.message || String(err)
-              });
+            const probed =
+              codecProbeWaitMs > 0
+                ? await codecProbe.probeCandidates(probeItems, {
+                    waitMs: codecProbeWaitMs,
+                    foreground: true
+                  })
+                : await codecProbe.probeCandidates(probeItems, {
+                    waitMs: 0,
+                    foreground: false,
+                    enqueue: false
+                  });
+            if (probed instanceof Map) codecs = probed;
+          } catch (err) {
+            logger?.warn?.('Readiness gate codec probing failed', {
+              type,
+              id,
+              message: err?.message || String(err)
+            });
+          }
+          if (codecs instanceof Map && codecs.size > 0) {
+            const compatible = [];
+            const demoted = [];
+            for (const candidate of selectedCandidates) {
+              const infoHash =
+                typeof candidate?.infoHash === 'string'
+                  ? candidate.infoHash.trim().toLowerCase()
+                  : '';
+              const filename = candidateFilename(candidate);
+              const codec = codecs.get(codecCacheKey(infoHash, filename));
+              if (codec && codec.status === 'ok') {
+                const audioInfo = probedAudioLanguageInfo(codec);
+                if (audioInfo && audioInfo.complete) {
+                  const canonical = audioInfo.languages
+                    .map((language) => canonicalAudioLanguageTag(language))
+                    .filter(Boolean);
+                  const allowed = canonical.some((language) =>
+                    config.streamLanguages.includes(language)
+                  );
+                  if (canonical.length > 0 && !allowed) {
+                    logger?.info?.(
+                      'Readiness gate dropped probe-confirmed foreign stream',
+                      { type, id, filename }
+                    );
+                    continue;
+                  }
+                }
+                const videoCodec = normalizeVideoCodec(codec.video?.codec);
+                if (
+                  videoCodec &&
+                  Array.isArray(config.streamDemoteVideoCodecs) &&
+                  config.streamDemoteVideoCodecs.includes(videoCodec)
+                ) {
+                  demoted.push(candidate);
+                  continue;
+                }
+              }
+              compatible.push(candidate);
+            }
+            selectedCandidates = [...compatible, ...demoted];
+            if (!selectedCandidates.length) {
+              logger?.warn?.(
+                'Readiness gate candidates filtered after codec probe',
+                { type, id }
+              );
+              return { streams: [] };
             }
           }
         }
@@ -2667,6 +2942,7 @@ function createAddon({
     requestBaseUrl
   }) {
     if (!validInfoHash(infoHash)) return null;
+    markHashServed(infoHash);
 
     // Use the same basename normalization as candidate lookup/prefetch health
     // so /play coalesces with in-flight jobs and updates the same health key.

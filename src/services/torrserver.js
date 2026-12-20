@@ -108,7 +108,9 @@ function createTorrServerResolver({
     const normalized = normalizeTrackerList(trackers);
     if (normalized.length === 0) return 0;
     const timestamp = now();
-    pruneTrackerCache(timestamp);
+    if (trackerCache.size >= trackerCacheMaxEntries) {
+      pruneTrackerCache(timestamp);
+    }
     const existing = trackerCache.get(hash);
     const merged =
       existing && existing.expiresAt > timestamp
@@ -132,10 +134,13 @@ function createTorrServerResolver({
   function getTrackers(infoHash) {
     const hash = String(infoHash || '').trim().toLowerCase();
     if (!hash) return [];
-    const timestamp = now();
-    pruneTrackerCache(timestamp);
     const entry = trackerCache.get(hash);
-    return entry ? entry.trackers : [];
+    if (!entry) return [];
+    if (entry.expiresAt <= now()) {
+      trackerCache.delete(hash);
+      return [];
+    }
+    return entry.trackers;
   }
 
   function addLink(infoHash) {
@@ -282,7 +287,8 @@ function createTorrServerResolver({
     const abortedResult = () => ({
       id: null,
       status: entry?.statusBox?.status || null,
-      aborted: true
+      aborted: true,
+      added: entry?.added === true
     });
     if (signal && signal.aborted) return abortedResult();
 
@@ -316,6 +322,7 @@ function createTorrServerResolver({
       // and is still fetching metadata; only add when it was actually missing.
       let readded = false;
       if (status === null) {
+        if (entry) entry.added = true;
         await post(
           { action: 'add', link: addLink(infoHash) },
           Math.max(1, Math.min(requestTimeoutMs, afterGetRemaining)),
@@ -379,6 +386,7 @@ function createTorrServerResolver({
         if (status === null && !readded) {
           const addRemaining = deadline - now();
           if (addRemaining <= 0) return { id: null, status };
+          if (entry) entry.added = true;
           await post(
             { action: 'add', link: addLink(infoHash) },
             Math.max(1, Math.min(requestTimeoutMs, addRemaining)),
@@ -415,7 +423,8 @@ function createTorrServerResolver({
       statusBox: { status: null },
       controller: new AbortController(),
       waiters: 0,
-      finished: false
+      finished: false,
+      added: false
     };
     const job = resolveFileOnce(
       infoHash,
@@ -423,7 +432,13 @@ function createTorrServerResolver({
       timeoutMs,
       entry,
       entry.controller.signal
-    ).then((result) => attachSharedToken(result, entry.statusBox));
+    ).then((result) => {
+      const decorated = { ...result };
+      if (result?.added === true || entry.added === true) {
+        decorated.added = true;
+      }
+      return attachSharedToken(decorated, entry.statusBox);
+    });
     entry.promise = job;
     inflight.set(key, entry);
     const cleanup = () => {
@@ -438,6 +453,7 @@ function createTorrServerResolver({
     return new Promise((resolve, reject) => {
       let settled = false;
       let timer = null;
+      const currentAdded = () => entry?.added === true;
       const finish = (handler, value) => {
         if (settled) return;
         settled = true;
@@ -446,17 +462,13 @@ function createTorrServerResolver({
         handler(value);
       };
       const onAbort = () => {
-        finish(
-          resolve,
-          attachSharedToken(
-            {
-              id: null,
-              status: entry?.statusBox?.status || null,
-              aborted: true
-            },
-            entry?.statusBox
-          )
-        );
+        const result = {
+          id: null,
+          status: entry?.statusBox?.status || null,
+          aborted: true
+        };
+        if (currentAdded()) result.added = true;
+        finish(resolve, attachSharedToken(result, entry?.statusBox));
       };
       if (signal) {
         if (signal.aborted) {
@@ -466,17 +478,13 @@ function createTorrServerResolver({
         signal.addEventListener('abort', onAbort, { once: true });
       }
       timer = setTimeout(() => {
-        finish(
-          resolve,
-          attachSharedToken(
-            {
-              id: null,
-              status: entry?.statusBox?.status || null,
-              timedOut: true
-            },
-            entry?.statusBox
-          )
-        );
+        const result = {
+          id: null,
+          status: entry?.statusBox?.status || null,
+          timedOut: true
+        };
+        if (currentAdded()) result.added = true;
+        finish(resolve, attachSharedToken(result, entry?.statusBox));
       }, timeoutMs);
       Promise.resolve(promise).then(
         (value) => finish(resolve, value),
@@ -517,38 +525,69 @@ function createTorrServerResolver({
         statusBox: prior.statusBox,
         controller: new AbortController(),
         waiters: 0,
-        finished: false
+        finished: false,
+        added: prior.added === true,
+        prior,
+        priorReleased: false
       };
-      const extendedPromise = prior.promise.then((priorResult) => {
-        if (
-          priorResult &&
-          priorResult.id !== null &&
-          priorResult.id !== undefined
-        ) {
-          return priorResult;
+      prior.waiters = (prior.waiters || 0) + 1;
+      const releasePrior = () => {
+        if (extended.priorReleased || !extended.prior) return;
+        extended.priorReleased = true;
+        const dependency = extended.prior;
+        dependency.waiters = Math.max(0, (dependency.waiters || 1) - 1);
+        if (dependency.waiters === 0 && !dependency.finished) {
+          try {
+            dependency.controller?.abort();
+          } catch {
+            // ignore
+          }
         }
-        if (extended.controller.signal.aborted) {
-          return attachSharedToken(
-            {
+      };
+      extended.releasePrior = releasePrior;
+      const extendedPromise = prior.promise
+        .then((priorResult) => {
+          if (priorResult && priorResult.added === true) {
+            extended.added = true;
+          }
+          if (
+            priorResult &&
+            priorResult.id !== null &&
+            priorResult.id !== undefined
+          ) {
+            return priorResult;
+          }
+          if (extended.controller.signal.aborted) {
+            const aborted = {
               id: null,
               status: extended.statusBox.status || null,
               aborted: true
-            },
-            extended.statusBox
+            };
+            if (extended.added) aborted.added = true;
+            return attachSharedToken(aborted, extended.statusBox);
+          }
+          const remaining = Math.max(
+            1,
+            requestedTimeout - (now() - startedAt)
           );
-        }
-        const remaining = Math.max(
-          1,
-          requestedTimeout - (now() - startedAt)
-        );
-        return resolveFileOnce(
-          infoHash,
-          filename,
-          remaining,
-          extended,
-          extended.controller.signal
-        ).then((result) => attachSharedToken(result, extended.statusBox));
-      });
+          return resolveFileOnce(
+            infoHash,
+            filename,
+            remaining,
+            extended,
+            extended.controller.signal
+          );
+        })
+        .then((result) => {
+          const decorated = { ...result };
+          if (result?.added === true || extended.added === true) {
+            decorated.added = true;
+          }
+          return attachSharedToken(decorated, extended.statusBox);
+        })
+        .finally(() => {
+          releasePrior();
+        });
       extended.promise = extendedPromise;
       inflight.set(key, extended);
       const cleanupExtended = () => {
@@ -562,14 +601,13 @@ function createTorrServerResolver({
     entry.waiters = (entry.waiters || 0) + 1;
     try {
       if (signal && signal.aborted) {
-        return attachSharedToken(
-          {
-            id: null,
-            status: entry?.statusBox?.status || null,
-            aborted: true
-          },
-          entry?.statusBox
-        );
+        const aborted = {
+          id: null,
+          status: entry?.statusBox?.status || null,
+          aborted: true
+        };
+        if (entry?.added === true) aborted.added = true;
+        return attachSharedToken(aborted, entry?.statusBox);
       }
       if (!signal && waitTimeout >= entry.timeoutMs) return await entry.promise;
       return await waitWithTimeout(entry.promise, waitTimeout, entry, signal);
@@ -580,6 +618,9 @@ function createTorrServerResolver({
           entry.controller?.abort();
         } catch {
           // ignore
+        }
+        if (typeof entry.releasePrior === 'function') {
+          entry.releasePrior();
         }
         if (inflight.get(key) === entry) inflight.delete(key);
       }
@@ -608,6 +649,16 @@ function createTorrServerResolver({
     }
   }
 
+  function isResolvingHash(infoHash) {
+    const hash = String(infoHash || '').trim().toLowerCase();
+    if (!hash) return false;
+    const prefix = `${hash}:`;
+    for (const key of inflight.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
   function hasCachedFileStats(infoHash) {
     if (!infoHash) return false;
     const status = getCachedFileStats(String(infoHash).trim().toLowerCase());
@@ -621,6 +672,7 @@ function createTorrServerResolver({
   return {
     dropTorrent,
     hasCachedFileStats,
+    isResolvingHash,
     rememberTrackers,
     resolveFileId,
     resolveFileIdWithStatus

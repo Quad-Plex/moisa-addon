@@ -109,8 +109,8 @@ This is the `Quad-Plex/moisa-addon` fork of
   polling/fetch) and non-chosen probe torrents are best-effort dropped from
   TorrServer. If none qualifies the response is empty. Each returned stream has
   its first 8 MiB cached for an immediate `/play` click. A brief foreground
-  codec probe (`STREAM_READINESS_CODEC_PROBE_WAIT_MS`, default 3 s) runs only on
-  the gate-selected winner(s), so rows show actual labels such as
+  codec probe (`STREAM_READINESS_CODEC_PROBE_WAIT_MS`, default 3 s; Pi 5 s)
+  runs only on the gate-selected winner(s), so rows show actual labels such as
   `Video: HEVC 10-bit 3840x1600 · Audio codec: DTS 5.1, DTS 7.1`. Readiness
   health persists across restarts via `STREAM_READINESS_STATE_PATH` (atomic
   JSON temp+rename, TTL-pruned, max 300 entries). Candidate tracker lists from
@@ -299,7 +299,7 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_READINESS_PREFERRED_GRACE_MS` | `8000` | After a ready candidate appears, keep waiting up to this long while a higher-priority language candidate is still pending, so a slower German stream can outrank a fast English fallback (`0-30000`) |
 | `STREAM_READINESS_READY_RESULTS` | `1` | Maximum verified-ready streams returned per request in ranking order (`1-10`; Pi unit uses `3`). The gate also waits a short 500 ms batch window for co-ready alternatives before closing |
 | `STREAM_READINESS_MIN_BITRATE_MBPS` | `2` | Fallback sustained-rate floor when candidate size or Cinemeta runtime is unknown (`0-1000`); measured post-first-byte rate must be at least 85% of this floor |
-| `STREAM_READINESS_CODEC_PROBE_WAIT_MS` | `3000` | Brief foreground codec-probe budget for the gate-selected winner(s) so rows show actual `Video:`/`Audio codec: … 5.1` labels (`0-15000`; `0` disables; cached probes return immediately, unfinished probes show `Codec: probing` and continue in background) |
+| `STREAM_READINESS_CODEC_PROBE_WAIT_MS` | `3000` | Brief foreground codec-probe budget for the gate-selected winner(s) so rows show actual `Video:`/`Audio codec: … 5.1` labels (`0-15000`; Pi unit uses `5000`; `0` uses cached codec results only without queuing new probes; unfinished probes show `Codec: probing` and continue in background when budget > 0). Probe-confirmed complete-foreign winners are dropped and probed AV1/VC-1 winners are demoted behind compatible ready candidates |
 | `STREAM_READINESS_STATE_PATH` | unset | Optional JSON path to persist readiness health (`ready`/`slow`, latency, measured Mbps) across restarts with atomic temp+rename writes, TTL pruning, and a 300-entry cap; unset keeps health in memory. The Pi unit uses `/var/lib/torrent-vpn/moisa-readiness.json` (`ReadWritePaths=/var/lib/torrent-vpn`) |
 | `STREAM_TITLE_FILTER_ENABLED` | `true` | Drop movie rows whose parsed release title shares no meaningful token with the Cinemeta name/originalName/aliases, except rows advertising explicit configured-language audio which are kept as demoted localized-title fallbacks (`titleMismatch`, tier 9; fail-open when metadata or title is missing; disable to skip title filtering entirely) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`, or `silent` |
@@ -588,8 +588,6 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `STREAM_READINESS_PREFERRED_GRACE_MS`, `STREAM_READINESS_READY_RESULTS`,
 `STREAM_READINESS_MIN_BITRATE_MBPS`, `STREAM_READINESS_CODEC_PROBE_WAIT_MS`,
 `STREAM_READINESS_STATE_PATH`,
-`STREAM_READINESS_PREFERRED_GRACE_MS`, `STREAM_READINESS_READY_RESULTS`,
-`STREAM_READINESS_MIN_BITRATE_MBPS`,
 `STREAM_TITLE_FILTER_ENABLED`,
 `COMET_ENABLED`, `COMET_BASE`, `COMET_PATH_PREFIX`, `COMET_TIMEOUT_MS`,
 `COMET_CACHE_TTL_MS`, `COMET_CACHE_MAX_ENTRIES`, `COMET_CACHE_MAX_BYTES`,

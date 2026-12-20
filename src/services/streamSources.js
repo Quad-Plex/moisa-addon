@@ -114,10 +114,38 @@ function mergeFilenameHints(primary, donor) {
   ) {
     behaviorHints.videoSize = donorHints.videoSize;
   }
-  const merged = { ...primary, behaviorHints };
+  const merged = mergeTrackerFields(
+    { ...primary, behaviorHints },
+    donor
+  );
   const donorFileIdx = toNonNegativeInteger(donor.fileIdx);
   if (toNonNegativeInteger(merged.fileIdx) === undefined && donorFileIdx !== undefined) {
     merged.fileIdx = donorFileIdx;
+  }
+  return merged;
+}
+
+function mergeTrackerFields(primary, donor) {
+  if (!primary || typeof primary !== 'object' || !donor) return primary;
+  const merged = { ...primary };
+  if (
+    Array.isArray(primary.trackers) ||
+    Array.isArray(donor.trackers)
+  ) {
+    merged.trackers = [
+      ...new Set([
+        ...(Array.isArray(primary.trackers) ? primary.trackers : []),
+        ...(Array.isArray(donor.trackers) ? donor.trackers : [])
+      ])
+    ];
+  }
+  if (Array.isArray(primary.sources) || Array.isArray(donor.sources)) {
+    merged.sources = [
+      ...new Set([
+        ...(Array.isArray(primary.sources) ? primary.sources : []),
+        ...(Array.isArray(donor.sources) ? donor.sources : [])
+      ])
+    ];
   }
   return merged;
 }
@@ -156,6 +184,11 @@ function dedupeStreamCandidates(candidates) {
     }
 
     if (fileKey === null) {
+      if (Array.isArray(candidate.trackers) || Array.isArray(candidate.sources)) {
+        const merged = mergeTrackerFields(existing.candidate, candidate);
+        streams[existing.index] = merged;
+        existing.candidate = merged;
+      }
       dedupedCount += 1;
       continue;
     }
@@ -171,6 +204,11 @@ function dedupeStreamCandidates(candidates) {
       continue;
     }
     if ([...existing.keys].some((key) => fileKeysMatch(key, fileKey))) {
+      if (Array.isArray(candidate.trackers) || Array.isArray(candidate.sources)) {
+        const merged = mergeTrackerFields(existing.candidate, candidate);
+        streams[existing.index] = merged;
+        existing.candidate = merged;
+      }
       dedupedCount += 1;
       continue;
     }

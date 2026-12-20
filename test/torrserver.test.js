@@ -843,3 +843,51 @@ test('resolveFileIdWithStatus abort signal stops metadata polling and returns ab
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(calls, callsAfterAbort);
 });
+
+test('aborting a short waiter keeps an extended waiter on the same shared job', async () => {
+  const hash = 'c'.repeat(40);
+  const filename = 'Movie.mkv';
+  let calls = 0;
+  let getCount = 0;
+  let adds = 0;
+  const resolver = makeResolver(
+    async (_url, init) => {
+      calls += 1;
+      const payload = JSON.parse(init.body);
+      if (payload.action === 'add') {
+        adds += 1;
+        return jsonResponse({ status: 'ok' });
+      }
+      if (payload.action === 'drop') return jsonResponse({ status: 'ok' });
+      getCount += 1;
+      if (getCount === 1) {
+        return jsonResponse({ error: 'missing' }, { status: 404 });
+      }
+      if (getCount < 5) {
+        return jsonResponse({
+          file_stats: [],
+          active_peers: 1,
+          total_peers: 2,
+          connected_seeders: 0
+        });
+      }
+      return jsonResponse({ file_stats: FILES });
+    },
+    { resolveTimeoutMs: 200, pollIntervalMs: 5, requestTimeoutMs: 100 }
+  );
+  const shortController = new AbortController();
+  const short = resolver.resolveFileIdWithStatus(hash, filename, {
+    timeoutMs: 150,
+    signal: shortController.signal
+  });
+  const long = resolver.resolveFileIdWithStatus(hash, filename, {
+    timeoutMs: 250
+  });
+  setTimeout(() => shortController.abort(), 15);
+  const shortResult = await short;
+  assert.equal(shortResult.aborted, true);
+  const longResult = await long;
+  assert.equal(longResult.id, 2);
+  assert.equal(adds, 1);
+  assert.ok(calls >= 5);
+});

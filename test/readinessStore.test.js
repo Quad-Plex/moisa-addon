@@ -73,3 +73,44 @@ test('readiness store tolerates a missing or corrupt state file', () => {
   assert.equal(corrupt.set('x', { status: 'ready', checkedAt: Date.now() }), true);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('readiness store omits null metrics and setMany persists a batch', () => {
+  const dir = tempDir();
+  const filePath = path.join(dir, 'readiness.json');
+  const time = 1000;
+  const store = createReadinessStore({
+    filePath,
+    ttlMs: 5000,
+    now: () => time,
+    logger: silentLogger()
+  });
+  assert.equal(
+    store.setMany([
+      [
+        'slow:Movie.mkv',
+        {
+          status: 'slow',
+          checkedAt: time,
+          startupMs: null,
+          firstByteMs: undefined,
+          receivedBytes: '',
+          measuredMbps: null,
+          failureReason: 'metadata_failed'
+        }
+      ],
+      ['ready:Movie.mkv', { status: 'ready', checkedAt: time, startupMs: 12 }]
+    ]),
+    2
+  );
+  const snapshot = store.snapshot();
+  const slow = snapshot.find((entry) => entry.key === 'slow:Movie.mkv');
+  assert.equal(slow.status, 'slow');
+  assert.equal(slow.failureReason, 'metadata_failed');
+  assert.equal(Object.hasOwn(slow, 'startupMs'), false);
+  assert.equal(Object.hasOwn(slow, 'firstByteMs'), false);
+  assert.equal(Object.hasOwn(slow, 'receivedBytes'), false);
+  assert.equal(Object.hasOwn(slow, 'measuredMbps'), false);
+  const ready = snapshot.find((entry) => entry.key === 'ready:Movie.mkv');
+  assert.equal(ready.startupMs, 12);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

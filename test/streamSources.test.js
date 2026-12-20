@@ -1273,3 +1273,28 @@ test('filterCandidatesByTitle keeps fully localized configured-language releases
   assert.equal(summary[2].titleFallbackCount, 1);
   assert.equal(summary[2].titleFilteredCount, 0);
 });
+
+test('dedupeStreamCandidates preserves trackers supplied by a later duplicate source', () => {
+  const hash = 'a'.repeat(40);
+  const primary = {
+    name: 'Torrentio',
+    title: 'Movie.2009.1080p.GERMAN',
+    infoHash: hash,
+    behaviorHints: { filename: 'Movie.mkv' },
+    sources: ['dht:' + hash]
+  };
+  const donor = {
+    name: 'Comet',
+    title: 'Movie.2009.1080p.GERMAN',
+    infoHash: hash,
+    behaviorHints: { filename: 'Movie.mkv' },
+    trackers: ['udp://tracker.opentrackr.org:1337/announce'],
+    sources: ['dht:' + hash]
+  };
+  const { streams } = dedupeStreamCandidates([primary, donor]);
+  assert.equal(streams.length, 1);
+  assert.deepEqual(streams[0].trackers, [
+    'udp://tracker.opentrackr.org:1337/announce'
+  ]);
+  assert.ok(streams[0].sources.includes('dht:' + hash));
+});
