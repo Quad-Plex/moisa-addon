@@ -698,7 +698,7 @@ test('selectStreamCandidates skips invalid infoHashes and uses stable tie-breaki
   );
 });
 
-test('quality seed floors demote low-seed high-resolution streams below healthy lower tiers', () => {
+test('quality seed floors demote low-seed high-resolution streams within the same language group', () => {
   const candidates = [
     candidate({
       infoHash: HASH('1'),
@@ -730,18 +730,113 @@ test('quality seed floors demote low-seed high-resolution streams below healthy 
       ...options
     });
 
+  // Strict language-first order puts all German streams (healthy then
+  // fallback) ahead of every English stream.
   assert.deepEqual(
     select().map((item) => item.name),
-    ['GER-1080p-50', 'ENG-1080p-100', 'GER-4K-3', 'ENG-4K-2']
+    ['GER-1080p-50', 'GER-4K-3', 'ENG-1080p-100', 'ENG-4K-2']
   );
   assert.deepEqual(
     select({ maxResults: 2 }).map((item) => item.name),
-    ['GER-1080p-50', 'ENG-1080p-100']
+    ['GER-1080p-50', 'GER-4K-3']
   );
   assert.deepEqual(
     select({ qualitySeedFloors: {} }).map((item) => item.name),
     ['GER-4K-3', 'GER-1080p-50', 'ENG-4K-2', 'ENG-1080p-100']
   );
+});
+
+test('strictly orders German quality/well-seeded, German fallback, English quality/well-seeded, English fallback', () => {
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'GER-4K-good',
+      title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 50\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'GER-1080p-good',
+      title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 200\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('3'),
+      name: 'GER-4K-lowseed',
+      title: 'Movie.2024.2160p.WEB-DL.GERMAN\n👤 3\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('4'),
+      name: 'ENG-4K-good',
+      title: 'Movie.2024.2160p.WEB-DL\n👤 50\n🇬🇧'
+    }),
+    candidate({
+      infoHash: HASH('5'),
+      name: 'ENG-1080p-good',
+      title: 'Movie.2024.1080p.WEB-DL\n👤 200\n🇬🇧'
+    }),
+    candidate({
+      infoHash: HASH('6'),
+      name: 'ENG-4K-lowseed',
+      title: 'Movie.2024.2160p.WEB-DL\n👤 3\n🇬🇧'
+    })
+  ];
+  const result = selectStreamCandidates(candidates, {
+    languages: ['ger', 'eng'],
+    sortKeys: ['quality', 'seeders'],
+    maxResults: 10,
+    qualitySeedFloors: { 5: 5, 3: 2 }
+  });
+  assert.deepEqual(
+    result.map((item) => item.name),
+    [
+      'GER-4K-good',
+      'GER-1080p-good',
+      'GER-4K-lowseed',
+      'ENG-4K-good',
+      'ENG-1080p-good',
+      'ENG-4K-lowseed'
+    ]
+  );
+});
+
+test('4K remuxes are not demoted when bandwidth, size and heavy-remux demotion are disabled', () => {
+  const candidates = [
+    candidate({
+      infoHash: HASH('1'),
+      name: 'GER-4K-REMUX-66GB',
+      title: 'Movie.2009.2160p.BluRay.REMUX.HEVC.GERMAN\n👤 16 💾 66.7 GB\n🇩🇪'
+    }),
+    candidate({
+      infoHash: HASH('2'),
+      name: 'GER-1080p-8GB',
+      title: 'Movie.2009.1080p.WEB-DL.HEVC.GERMAN\n👤 100 💾 8 GB\n🇩🇪'
+    })
+  ];
+  const logger = silentLogger();
+  const result = selectStreamCandidates(
+    candidates,
+    {
+      languages: ['ger', 'eng'],
+      sortKeys: ['quality', 'seeders'],
+      maxResults: 10,
+      qualitySeedFloors: { 5: 8, 3: 4 },
+      heavyRemuxMinSeeders: 0,
+      sizeDemotionBytes: 0,
+      maxBitrateMbps: 0,
+      runtimeMinutes: 153,
+      demoteVideoCodecs: []
+    },
+    logger
+  );
+  assert.deepEqual(
+    result.map((item) => item.name),
+    ['GER-4K-REMUX-66GB', 'GER-1080p-8GB']
+  );
+  const summary = logger.entries.find(
+    (entry) => entry[1] === 'Stream candidates selected'
+  );
+  assert.equal(summary[2].bitrateDemotedCount, 0);
+  assert.equal(summary[2].oversizeDemotedCount, 0);
+  assert.equal(summary[2].remuxLowSeedDemotedCount, 0);
 });
 
 test('selectStreamCandidates filters probed-language mismatches and demotes slow-metadata streams', () => {
@@ -825,7 +920,7 @@ test('selectStreamCandidates removes confirmed unhealthy swarms and backfills', 
   );
   assert.deepEqual(
     result.map((item) => item.name),
-    ['GER-1080p-50', 'ENG-1080p-80', 'GER-4K-3']
+    ['GER-1080p-50', 'GER-4K-3', 'ENG-1080p-80']
   );
   assert.ok(
     logger.entries.some(
@@ -1539,5 +1634,43 @@ test('active peers alone do not count as connected seeders for Comet promotion',
   assert.deepEqual(
     result.map((item) => item.name),
     ['COMET-known-low', 'COMET-leechers-only']
+  );
+});
+
+test('localized-title fallback is demoted within its language but still precedes English', () => {
+  const localizedGerman = candidate({
+    infoHash: HASH('a'),
+    name: 'Torrentio\n1080p',
+    title:
+      'Die Verurteilten (1994) [1080p] [ger eng]\n👤 20 💾 3 GB',
+    behaviorHints: { filename: 'Die.Verurteilten.1994.1080p.mkv' },
+    titleMismatch: true
+  });
+  const matchedGerman = candidate({
+    infoHash: HASH('b'),
+    name: 'Torrentio\n1080p',
+    title: 'Shawshank.Redemption.1994.1080p.GERMAN\n👤 5 💾 3 GB',
+    behaviorHints: { filename: 'Shawshank.Redemption.1994.1080p.GERMAN.mkv' }
+  });
+  const matchedEnglish = candidate({
+    infoHash: HASH('c'),
+    name: 'Torrentio\n4k',
+    title: 'The.Shawshank.Redemption.1994.2160p.WEB-DL.ENGLISH\n👤 100 💾 10 GB',
+    behaviorHints: {
+      filename: 'The.Shawshank.Redemption.1994.2160p.WEB-DL.ENGLISH.mkv'
+    }
+  });
+  const result = selectStreamCandidates(
+    [matchedEnglish, localizedGerman, matchedGerman],
+    {
+      languages: ['ger', 'eng'],
+      sortKeys: ['quality', 'seeders'],
+      maxResults: 10
+    },
+    silentLogger()
+  );
+  assert.deepEqual(
+    result.map((item) => item.infoHash),
+    [HASH('b'), HASH('a'), HASH('c')]
   );
 });

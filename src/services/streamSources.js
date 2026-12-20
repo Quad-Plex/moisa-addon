@@ -1,6 +1,7 @@
 'use strict';
 
 const { validInfoHash } = require('../utils/validation');
+const { detectAudioLanguages } = require('./streamSelector');
 
 const MAX_MERGED_CACHE_ENTRIES = 50;
 const MAX_MERGED_CACHE_BYTES = 8 * 1024 * 1024;
@@ -195,6 +196,19 @@ function extractYears(text) {
     years.add(Number(match[1]));
   }
   return [...years];
+}
+
+function extractYearRanges(text) {
+  const ranges = [];
+  const sanitized = sanitizeYearText(text);
+  const regex =
+    /(?:^|[^\d])((?:18|19|20)\d{2})\s*[-–—]\s*((?:18|19|20)\d{2})(?![xX×*]\d)(?=[^\d]|$)/g;
+  for (const match of sanitized.matchAll(regex)) {
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    if (end >= start) ranges.push([start, end]);
+  }
+  return ranges;
 }
 
 const TITLE_STOPWORDS = new Set([
@@ -448,14 +462,34 @@ function candidateTitleMatches(tokens, expectedSets) {
  * the Cinemeta title/original/alias names (fail-open when either side has no
  * usable title text). This catches cross-mapped rows such as a Portuguese
  * "Porrada" release attached to an unrelated English film id.
+ *
+ * Cinemeta currently returns only the English name for many titles, so a
+ * legitimate fully-localized German release (e.g. "Die Verurteilten" for The
+ * Shawshank Redemption) has no token overlap. When
+ * `options.allowedAudioLanguages` is set, a mismatched row advertising audio
+ * in one of those configured languages is retained as a shallow copy marked
+ * `titleMismatch: true` so the selector can use it only as a demoted fallback
+ * within its language group instead of silently dropping all such releases.
+ * Mismatched rows without explicit configured-language audio (and all
+ * mismatches when no allowed languages are supplied) are still dropped.
  */
-function filterCandidatesByTitle(candidates, titles) {
+function filterCandidatesByTitle(candidates, titles, options = {}) {
   const expectedSets = expectedTitleTokenSets(titles);
   if (expectedSets.length === 0) {
-    return { streams: candidates, titleFilteredCount: 0 };
+    return {
+      streams: candidates,
+      titleFilteredCount: 0,
+      titleFallbackCount: 0
+    };
   }
+  const allowedAudioLanguages = Array.isArray(options.allowedAudioLanguages)
+    ? options.allowedAudioLanguages.filter(
+        (language) => typeof language === 'string' && language
+      )
+    : [];
   const streams = [];
   let titleFilteredCount = 0;
+  let titleFallbackCount = 0;
   for (const candidate of candidates) {
     if (
       candidate &&
@@ -464,21 +498,40 @@ function filterCandidatesByTitle(candidates, titles) {
         expectedSets
       )
     ) {
-      titleFilteredCount += 1;
+      const detected =
+        allowedAudioLanguages.length > 0
+          ? detectAudioLanguages(candidate, { ignoreTitles: titles })
+          : null;
+      const hasAllowedAudio = Boolean(
+        detected &&
+          allowedAudioLanguages.some((language) =>
+            detected.languages.has(language)
+          )
+      );
+      if (hasAllowedAudio) {
+        streams.push({ ...candidate, titleMismatch: true });
+        titleFallbackCount += 1;
+      } else {
+        titleFilteredCount += 1;
+      }
       continue;
     }
     streams.push(candidate);
   }
-  return { streams, titleFilteredCount };
+  return { streams, titleFilteredCount, titleFallbackCount };
 }
 
 /**
  * Drop Comet candidates whose explicit release year contradicts the expected
- * movie year (±1 year tolerance for festival/release-date differences).
- * Years belonging to the movie title (e.g. "1917", "2001: A Space Odyssey")
- * are ignored via titleYears, as are resolution and color-space tokens.
- * Candidates without an explicit year are kept; Torrentio candidates are
- * trusted as-is. Missing expected year disables filtering (fail-open).
+ * movie year. A single distinct year gets ±1 tolerance for festival/release-date
+ * differences; multiple distinct years must include the expected year exactly
+ * (or a year range covering it, e.g. a collection "2001-2011"), so a row whose
+ * title/filename contain conflicting wrong years (2010/2011 for a 2009 film)
+ * cannot slip through on tolerance. Years belonging to the movie title
+ * (e.g. "1917", "2001: A Space Odyssey") are ignored via titleYears, as are
+ * resolution and color-space tokens. Candidates without an explicit year are
+ * kept; Torrentio candidates are trusted as-is. Missing expected year disables
+ * filtering (fail-open).
  */
 function filterCometByYear(candidates, expectedYear, titleYears = []) {
   if (
@@ -507,12 +560,19 @@ function filterCometByYear(candidates, expectedYear, titleYears = []) {
       const years = extractYears(text).filter(
         (year) => !ignoredTitleYears.has(year)
       );
-      if (
-        years.length > 0 &&
-        !years.some((year) => Math.abs(year - expectedYear) <= 1)
-      ) {
-        yearFilteredCount += 1;
-        continue;
+      if (years.length > 0) {
+        const distinctYears = new Set(years);
+        const exactMatch = distinctYears.has(expectedYear);
+        const rangeCoversExpected = extractYearRanges(text).some(
+          ([start, end]) => expectedYear >= start && expectedYear <= end
+        );
+        const singleYearWithinTolerance =
+          distinctYears.size === 1 &&
+          years.some((year) => Math.abs(year - expectedYear) <= 1);
+        if (!exactMatch && !rangeCoversExpected && !singleYearWithinTolerance) {
+          yearFilteredCount += 1;
+          continue;
+        }
       }
     }
     streams.push(candidate);
@@ -527,7 +587,8 @@ function createStreamSources({
   now = Date.now,
   sourceGraceMs = DEFAULT_SOURCE_GRACE_MS,
   failureCooldownMs = DEFAULT_FAILURE_COOLDOWN_MS,
-  titleFilterEnabled = true
+  titleFilterEnabled = true,
+  allowedAudioLanguages = []
 }) {
   const mergedCache = new Map();
   const sourceCooldowns = new Map();
@@ -810,9 +871,15 @@ function createStreamSources({
       expectedYear,
       expectedTitleYears
     );
-    const { streams: merged, titleFilteredCount } = titleFilterEnabled
-      ? filterCandidatesByTitle(yearFiltered, expectedTitles)
-      : { streams: yearFiltered, titleFilteredCount: 0 };
+    const {
+      streams: merged,
+      titleFilteredCount,
+      titleFallbackCount = 0
+    } = titleFilterEnabled
+      ? filterCandidatesByTitle(yearFiltered, expectedTitles, {
+          allowedAudioLanguages
+        })
+      : { streams: yearFiltered, titleFilteredCount: 0, titleFallbackCount: 0 };
     if (titleFilteredCount > 0 && merged.length === 0 && rawMerged.length > 0) {
       logger?.warn?.('Title filter removed all candidates', {
         type,
@@ -836,6 +903,7 @@ function createStreamSources({
       dedupedCount,
       yearFilteredCount,
       titleFilteredCount,
+      titleFallbackCount,
       expectedYear,
       mergedCount: merged.length
     });

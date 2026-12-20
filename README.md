@@ -42,8 +42,12 @@ This is the `Quad-Plex/moisa-addon` fork of
   foreign-origin untagged rows stay unknown. Movie-title words, bracketed
   codes (`[EN]`) and subtitle catalogues are separated from audio evidence, and
   movie rows whose release title shares no meaningful token with the Cinemeta
-  name/originalName/aliases are dropped (fail-open, configurable via
-  `STREAM_TITLE_FILTER_ENABLED`).
+  name/originalName/aliases are dropped unless they advertise explicit audio
+  in a configured `STREAM_LANGUAGES` language: those fully-localized titles
+  (e.g. German `Die Verurteilten` for *The Shawshank Redemption*) are retained
+  as demoted `titleMismatch` fallbacks within their language group instead of
+  being lost when Cinemeta has no localized alias. Fail-open and configurable
+  via `STREAM_TITLE_FILTER_ENABLED`.
 - **Compact TV-friendly stream titles:** Stremio on Android TV shows only about
   five description lines. `formatStreamTitle` keeps the first release line,
   collapses all remaining metadata lines (Comet's emoji `📹`/`⭐`/`🏷️`/`💾`
@@ -56,23 +60,25 @@ This is the `Quad-Plex/moisa-addon` fork of
   year validation plus title/original/alias matching for both sources) to drop
   cross-mapped wrong films. Bilingual/localized titles keep Latin title tokens
   after a non-Latin prefix so e.g. Chinese+CJK titles with an embedded English
-  release name are not falsely filtered. Optional
-  `STREAM_SIZE_DEMOTION_GB` moves oversized releases below smaller encodes
-  without dropping them.
-- **Configurable stream selection:** playback feasibility is ranked before
-  quality or language: incompatible video codecs
-  (`STREAM_DEMOTE_VIDEO_CODECS`), estimated bitrate above
-  `STREAM_MAX_BITRATE_MBPS` (from size and Cinemeta runtime for movies) or
-  oversized files, unverified unknown-seed Comet rows, below-floor seed tiers
-  (`STREAM_QUALITY_SEED_FLOORS`), heavy 4K-remux seeder floors
-  (`STREAM_HEAVY_REMUX_MIN_SEEDERS`) and slow metadata swarms are demoted
-  (never dropped) below healthy playable streams. Within the same feasibility
-  tier, German/English language preference comes first, then
-  `STREAM_SORT_KEYS` (default `quality,seeders`; `seeders,quality` prioritizes
-  reliable swarms). Also supports original-language inference for untagged
-  releases (`STREAM_INFER_ORIGINAL_LANGUAGE`), strict preferred-language
-  fallback (`STREAM_LANGUAGE_FALLBACK_ONLY`), minimum-seeder filtering and a
-  capped result list (default 10).
+  release name are not falsely filtered. Comet rows whose title/filename carry
+  conflicting wrong years are rejected by the year check instead of slipping
+  through the single-year ±1 tolerance.
+- **Configurable stream selection:** candidates are ordered strictly by
+  language group (`STREAM_LANGUAGES`, German before English by default), so
+  every candidate in the preferred language precedes every later-language
+  candidate. Within a language group, playback feasibility/quality comes next:
+  incompatible video codecs (`STREAM_DEMOTE_VIDEO_CODECS`), unverified
+  unknown-seed Comet rows, below-floor seed tiers
+  (`STREAM_QUALITY_SEED_FLOORS`) and slow metadata swarms are demoted (never
+  dropped) below healthy streams, then `STREAM_SORT_KEYS` (default
+  `quality,seeders`; `seeders,quality` prioritizes reliable swarms). Optional
+  bandwidth/remux demotions (`STREAM_MAX_BITRATE_MBPS`,
+  `STREAM_SIZE_DEMOTION_GB`, `STREAM_HEAVY_REMUX_MIN_SEEDERS`) are available
+  but disabled by default (0), so 4K remuxes are not demoted by size or
+  bitrate. Also supports original-language inference for untagged releases
+  (`STREAM_INFER_ORIGINAL_LANGUAGE`), strict preferred-language fallback
+  (`STREAM_LANGUAGE_FALLBACK_ONLY`), minimum-seeder filtering and a capped
+  result list (default 10).
 - **Probed codec labels:** every listed stream is probed with ffprobe through
   TorrServer's loopback responsive stream endpoint (`?probe`) and the result is
   appended to the existing `Audio:` line (video codec, bit depth, resolution;
@@ -129,7 +135,9 @@ This is the `Quad-Plex/moisa-addon` fork of
   recognizable language marker remain excluded by default and can be appended
   after known languages with `STREAM_ALLOW_UNKNOWN_LANGUAGES=true`. Movie rows
   whose release title does not resemble the Cinemeta title/original/aliases are
-  dropped (fail-open, `STREAM_TITLE_FILTER_ENABLED`). Once ffprobe reports
+  dropped (fail-open, `STREAM_TITLE_FILTER_ENABLED`), except rows advertising
+  explicit configured-language audio which are retained as demoted
+  localized-title fallbacks. Once ffprobe reports
   actual audio languages, complete foreign tracks are filtered out, verified
   configured-language tracks are promoted, and the remaining list is backfilled
   from the next candidate.
@@ -181,7 +189,7 @@ This is the `Quad-Plex/moisa-addon` fork of
   recommended) or Docker
 - A reachable TorrServer instance
 - Optional: `ffprobe` (part of ffmpeg) on the Moisa host when
-  `CODEC_PROBE_ENABLED=true`; the Autodarts unit uses `/usr/bin/ffprobe` and a
+  `CODEC_PROBE_ENABLED=true`; the deployed Pi unit uses `/usr/bin/ffprobe` and a
   TorrServer build with the loopback `?probe` responsive-stream patch. The
   stock `ghcr.io/yourok/torrserver:latest` Compose image and Moisa Docker image
   lack that patch/ffprobe, so codec probing is disabled in Compose by default.
@@ -220,7 +228,7 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `TORRSERVER_POLL_INTERVAL_MS` | `100` | Poll interval while waiting for TorrServer metadata after adding a torrent (`25-5000`) |
 | `TORRSERVER_PLAY_METADATA_WAIT_MS` | `22000` | When `/play` finds metadata still pending and peers connected, wait up to this long longer (on top of the initial lookup timeout, default 8 s) before returning a retryable `503` instead of guessing a file index (`0-120000`); `0` returns `503` after the initial lookup timeout |
 | `FFPROBE_PATH` | `/usr/bin/ffprobe` | ffprobe executable used when codec probing is enabled |
-| `CODEC_PROBE_ENABLED` | `false` | Probe actual video/audio codecs for every listed stream and append them to the `Audio:` line (the Autodarts unit sets `true`) |
+| `CODEC_PROBE_ENABLED` | `false` | Probe actual video/audio codecs for every listed stream and append them to the `Audio:` line (the deployed Pi unit sets `true`) |
 | `CODEC_PROBE_WAIT_MS` | `3000` | Legacy top-stream foreground probe wait (`0-30000`), used only when `STREAM_RESULT_WAIT_MS=0`; unfinished probes keep running in the background and fill the cache for the next listing |
 | `CODEC_PROBE_TIMEOUT_MS` | `30000` | Per-stream ffprobe timeout (`100-30000`); cold remux headers can take 10-25 s from slow swarms |
 | `CODEC_PROBE_METADATA_TIMEOUT_MS` | `15000` | Per-stream TorrServer metadata timeout before a codec probe is cached as `pending`/`metadata_pending` for 5 s and retried (`100-30000`) |
@@ -238,12 +246,12 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_DEMOTE_VIDEO_CODECS` | empty (disabled) | Comma-separated video codecs to demote below compatible encodes (`av1`, `vc1`, `hevc`, `h264`, `vp9`, `mpeg2`, `mpeg4`; aliases like `vc-1`, `x265`, `x264` accepted). Title/filename heuristics are used before probing; probed codec results override them and trigger reselection. |
 | `STREAM_SOURCE_GRACE_MS` | `2000` | Maximum wait for optional Comet/Cinemeta after primary Torrentio settles when `STREAM_RESULT_WAIT_MS=0` (`100-30000`). Slow optional results continue in the background and cache for the next request; failed sources skip for a 30 s cooldown. With a result wait budget the caller's absolute deadline caps primary, optional and metadata waits; a hanging optional source may consume the remaining budget, leaving less time for probing. |
 | `STREAM_RESULT_WAIT_MS` | `10000` | Total `/stream` wait budget from request start (`0-30000`; `0` disables and uses legacy `CODEC_PROBE_WAIT_MS` top-only wait + background rest). When non-zero, primary/optional source and metadata waits are capped at the deadline, all selected streams are probed within the remaining budget (top foreground, rest background queue), probed promotions/foreign filtering trigger reselection and backfilled candidates are probed within the same budget; returns early when probes settle. |
-| `STREAM_SORT_KEYS` | `quality,seeders` | Ordered sort keys within each feasibility tier and language preference; supported keys are `quality` and `seeders` (e.g. `seeders,quality` to prioritize reliable swarms first) |
+| `STREAM_SORT_KEYS` | `quality,seeders` | Ordered sort keys within each language group and feasibility tier; supported keys are `quality` and `seeders` (e.g. `seeders,quality` to prioritize reliable swarms first) |
 | `STREAM_MAX_RESULTS` | `10` | Maximum streams returned per request (`1-100`); legacy `MAX_STREAMS` is accepted as an alias when `STREAM_MAX_RESULTS` is empty/unset (the bundled Compose file forwards both) |
 | `STREAM_PREFETCH_COUNT` | `1` | Number of top selected streams whose torrent metadata is warmed in TorrServer after `/stream` returns (`0-10`; `0` disables; never runs for `HEAD`) |
 | `STREAM_PREFETCH_BYTES` | `0` | After metadata resolves for the top prefetched stream, fetch up to this many initial bytes from TorrServer into its cache in the background (`0` disables, max `16777216`; warmup is capped at 5 s after metadata resolves; byte warmup applies only to the top selected stream) |
 | `STREAM_PREFETCH_METADATA_TIMEOUT_MS` | `120000` | If the initial top prefetch times out with connected peers, keep watching for metadata in the background up to this long and warm once it resolves (`0-600000`; `0` disables the late watcher) |
-| `STREAM_TITLE_FILTER_ENABLED` | `true` | Drop movie rows whose parsed release title shares no meaningful token with the Cinemeta name/originalName/aliases (fail-open when metadata or title is missing; disable if localized titles are filtered incorrectly) |
+| `STREAM_TITLE_FILTER_ENABLED` | `true` | Drop movie rows whose parsed release title shares no meaningful token with the Cinemeta name/originalName/aliases, except rows advertising explicit configured-language audio which are kept as demoted localized-title fallbacks (`titleMismatch`, tier 9; fail-open when metadata or title is missing; disable to skip title filtering entirely) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`, or `silent` |
 
 `TORRSERVER_URL` is sent to the Stremio client, while
@@ -256,7 +264,7 @@ Moisa are exposed on the same reverse-proxy origin (for example Caddy routes
 
 ### Stream selection
 
-Stream selection is deterministic and ranks playback feasibility before language preference. By default:
+Stream selection is deterministic and orders language groups strictly first, then playback feasibility/quality within each language group. By default:
 
 1. Only streams advertising or inferring German or English audio are kept;
    subtitle-only markers such as `Sub (Rus Eng Deu Heb)` and `Multi Subs / 🇩🇪`
@@ -274,27 +282,34 @@ Stream selection is deterministic and ranks playback feasibility before language
    `STREAM_ALLOW_UNKNOWN_LANGUAGES=true`. Explicitly foreign-language releases
    without German/English remain excluded. Movie rows whose parsed release title
    shares no meaningful token with the Cinemeta name/originalName/aliases are
-   dropped before selection (`STREAM_TITLE_FILTER_ENABLED`). Complete probed
+   dropped before selection (`STREAM_TITLE_FILTER_ENABLED`), unless they
+   advertise explicit audio in a configured `STREAM_LANGUAGES` language: those
+   fully-localized titles are retained as shallow copies marked
+   `titleMismatch` so the selector keeps them as demoted fallbacks within their
+   language group rather than silently dropping them (rows without allowed
+   explicit audio are still dropped). Complete probed
    audio tracks with no configured language are filtered out, probed
    configured-language tracks promote the candidate (only candidates admitted
    by metadata/inference/unknown fallback are probed; foreign-tagged rows are
    filtered before probing), and the list backfills from the next candidate.
-2. Groups follow `STREAM_LANGUAGES` order (`ger` before `eng` by default).
-   Streams containing the first preferred language, even when they also contain
-   English or other tracks, rank ahead of streams that only contain later
-   languages. By default lower-priority languages fill remaining slots (up to
-   the result cap) when fewer preferred-language streams exist; set
+2. Language is the primary sort key: groups follow `STREAM_LANGUAGES` order
+   (`ger` before `eng` by default). Every candidate containing the first
+   preferred language — healthy, high-quality/well-seeded or lower-quality
+   fallback — ranks ahead of every candidate that only contains later
+   languages; then the same ordering repeats for English. Streams containing
+   multiple configured languages count under their first matching language.
+   When fewer preferred-language candidates exist, lower-priority languages
+   fill the remaining slots up to the result cap; set
    `STREAM_LANGUAGE_FALLBACK_ONLY=true` to return only the first language group
-   that has candidates after filtering — e.g. only German streams whenever any
-   German stream survives `STREAM_MIN_SEEDERS` and health filtering, with
-   English appearing only as a fallback when no live German candidate remains.
-   Unknown languages (when `STREAM_ALLOW_UNKNOWN_LANGUAGES=true`) follow the
-   same fallback-only rule. Confirmed dead streams are removed before this
-   choice, so dead German entries never block English fallback.
-3. Candidates are ranked by **playback feasibility tier first**, then language
-   preference, then `STREAM_SORT_KEYS`. The demotion tiers (higher number =
-   ranked later, never dropped) are: bitrate above `STREAM_MAX_BITRATE_MBPS`
-   (8), incompatible codec in `STREAM_DEMOTE_VIDEO_CODECS` (7), size above
+   that has candidates after filtering. Unknown languages (when
+   `STREAM_ALLOW_UNKNOWN_LANGUAGES=true`) follow the same ordering. Confirmed
+   dead streams are removed before this choice, so dead German entries never
+   block English or German backfill.
+3. Within a language group, candidates are ranked by **playback feasibility
+   tier**, then `STREAM_SORT_KEYS`. The demotion tiers (higher number = ranked
+   later, never dropped) are: localized-title fallback marked `titleMismatch`
+   (9), bitrate above `STREAM_MAX_BITRATE_MBPS` (8),
+   incompatible codec in `STREAM_DEMOTE_VIDEO_CODECS` (7), size above
    `STREAM_SIZE_DEMOTION_GB` when no bitrate estimate applies (6), unverified
    unknown-seed Comet candidate (5), below its `STREAM_QUALITY_SEED_FLOORS`
    tier floor (4), low-seed 2160p REMUX/BDRemux below
@@ -302,12 +317,14 @@ Stream selection is deterministic and ranks playback feasibility before language
    healthy (0). Comet rows omit seeders; once health knows metadata resolved,
    their observed `active_peers`/`connected_seeders` count is used as an
    effective seeder count, so a verified Comet release can enter tier 0 while
-   untested ones stay demoted. This means a German remux or AV1 release never
-   outranks a playable English 1080p/4K encode; German remains preferred
-   within the same feasibility tier.
-4. Within a feasibility tier, `STREAM_SORT_KEYS` controls ordering after the
-   language rank. `quality` ranks resolution (4K/2160p > 1440p > 1080p > 720p
-   > SD), then source (REMUX > BluRay > WEB > HDTV/DVD) and HDR/Dolby Vision;
+   untested ones stay demoted. The language group is never crossed by these
+   tiers: a German fallback still precedes English healthy streams. With the
+   default `STREAM_HEAVY_REMUX_MIN_SEEDERS=0`, `STREAM_SIZE_DEMOTION_GB=0`
+   and `STREAM_MAX_BITRATE_MBPS=0` (the Pi stack), size/bitrate/heavy-remux
+   demotions are disabled and 4K remuxes are not demoted by bandwidth.
+4. Within a language group and feasibility tier, `STREAM_SORT_KEYS` controls
+   ordering. `quality` ranks resolution (4K/2160p > 1440p > 1080p > 720p > SD),
+   then source (REMUX > BluRay > WEB > HDTV/DVD) and HDR/Dolby Vision;
    `seeders` uses the `👤 N` count from source metadata (or observed Comet
    peers after health verification). Unknown Comet counts pass
    `STREAM_MIN_SEEDERS` and skip seeder floors, while sorting as `0`.
@@ -318,9 +335,9 @@ Stream selection is deterministic and ranks playback feasibility before language
    eligible candidate backfills the slot. Swarms with repeated metadata
    timeouts despite connected peers are marked slow and demoted below streams
    with confirmed metadata. Streams below `STREAM_MIN_SEEDERS` are dropped,
-   then the list is capped to `STREAM_MAX_RESULTS` (default `10`) across all
-   language ranks so English/other candidates fill leftover slots instead of
-   forcing low-quality preferred-language dumps.
+   then the list is capped to `STREAM_MAX_RESULTS` (default `10`) across
+   language ranks so English/other candidates fill leftover slots only after
+   the preferred-language candidates are exhausted.
 
 Language markers come from Torrentio/Comet flags and release-title/filename tokens.
 Subtitle clauses (`Sub (...)`, `Subs: ...`, `German.Subs`, `ENG SUB`,
@@ -340,7 +357,7 @@ Multi Audio `MULTi` rows.
 
 ### Behaviour and safety
 
-- `/stream/:type/:id.json` asks Torrentio and Comet for candidates in parallel, merges/dedupes them (Torrentio preferred on exact duplicates), applies Cinemeta year validation to Comet movies and a fail-open title/original/alias filter to all movie rows (logging a warning and returning empty if every row is filtered), and returns stream
+- `/stream/:type/:id.json` asks Torrentio and Comet for candidates in parallel, merges/dedupes them (Torrentio preferred on exact duplicates), applies Cinemeta year validation to Comet movies and a fail-open title/original/alias filter to all movie rows (retaining explicit configured-language localized rows as demoted fallbacks; logging a warning and returning empty if every row is filtered), and returns stream
   entries whose URL points back to Moisa (`/play?...`). The redirect to
   TorrServer happens on playback. After a successful `GET /stream`, Moisa
   starts a background lookup/add (`POST /torrents` `get`/`add`, same resolver)
@@ -547,7 +564,7 @@ validation (including stream filters/ranking, prefetch/poll and codec-probe
 settings), incremental response-size limits and timeouts, keep-alive connection reuse,
 gzip/brotli decoding, redirects and aborted response reads, Torrentio/Comet
 caching/coalescing/concurrency/byte budgets, merge/dedupe (including Unicode/path-vs-basename cases), Cinemeta year validation and title/original/alias
-matching, source grace/cooldown and primary-failure fallback, language detection
+matching (including localized-title fallbacks with explicit configured-language audio and wrong multi-year rejection), source grace/cooldown and primary-failure fallback, language detection
 (including inconsistent provider flag catalogues) and audio-language tag
 normalization, quality/seeder parsing and selection plus selection memoization,
 prefetch deduplication, late metadata watcher and shared-timeout status

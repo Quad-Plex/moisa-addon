@@ -840,6 +840,7 @@ function selectStreamCandidates(
       qualityScore,
       seedFloorFailed,
       slow,
+      titleMismatch: candidate.titleMismatch === true,
       remuxBelowFloor,
       sizeBytes,
       bitrateMbps,
@@ -867,9 +868,16 @@ function selectStreamCandidates(
   }
 
   const demotionRank = (entry) => {
-    // Playback feasibility/reliability comes before quality or language so an
-    // incompatible codec or a swarm/bitrate that cannot stream smoothly never
-    // crowds a playable encode out of the result list.
+    // Within a language group, playback feasibility/reliability separates
+    // well-seeded high-quality streams from lower-quality fallbacks so an
+    // incompatible codec, unknown/low-seed swarm, oversized file or slow
+    // metadata does not crowd a healthy stream out of its language slots.
+    // Language itself is strictly the primary sort key below, so every
+    // German candidate (healthy or fallback) precedes every English candidate.
+    // A release retained by the localized-title fallback (no token overlap
+    // with Cinemeta's English name, but explicit configured-language audio)
+    // sorts after matched rows and other fallbacks within its language.
+    if (entry.titleMismatch) return 9;
     if (entry.bitrateExceeded) return 8;
     if (entry.incompatibleCodec) return 7;
     if (entry.oversize) return 6;
@@ -885,11 +893,16 @@ function selectStreamCandidates(
   }
 
   consideredEntries.sort((a, b) => {
-    if (a.demotionRank !== b.demotionRank) {
-      return a.demotionRank - b.demotionRank;
-    }
+    // Strict language-first fallback order: German preferred streams (healthy,
+    // high-quality/well-seeded first) before lower-quality German fallbacks,
+    // then the same ordering for English, before any later configured
+    // languages. Within a language, demotionRank and STREAM_SORT_KEYS order
+    // the streams.
     if (a.languageRank !== b.languageRank) {
       return a.languageRank - b.languageRank;
+    }
+    if (a.demotionRank !== b.demotionRank) {
+      return a.demotionRank - b.demotionRank;
     }
     for (const key of sortKeys) {
       if (key === 'quality') {
@@ -925,6 +938,9 @@ function selectStreamCandidates(
   const slowMetadataDemotedCount = selected.filter(
     (entry) => entry.slow
   ).length;
+  const titleMismatchDemotedCount = selected.filter(
+    (entry) => entry.titleMismatch
+  ).length;
   const summary = {
     ...context,
     total: candidates.length,
@@ -945,7 +961,8 @@ function selectStreamCandidates(
     bitrateDemotedCount,
     codecDemotedCount,
     unknownSeederDemotedCount,
-    slowMetadataDemotedCount
+    slowMetadataDemotedCount,
+    titleMismatchDemotedCount
   };
   if (selected.length === 0) {
     logger?.warn?.('Stream selection returned no candidates', summary);

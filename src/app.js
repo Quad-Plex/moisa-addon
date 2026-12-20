@@ -78,6 +78,7 @@ function createApp({
     logger,
     sourceGraceMs: config.streamSourceGraceMs,
     titleFilterEnabled: config.streamTitleFilterEnabled,
+    allowedAudioLanguages: config.streamLanguages,
     now
   });
 

@@ -255,6 +255,30 @@ test('filterCometByYear rejects mismatched Comet movies, ignores title years and
   );
   assert.equal(filterCometByYear(candidates, null).yearFilteredCount, 0);
 
+  // Multiple conflicting years cannot use the ±1 tolerance to slip through as
+  // a neighbouring film; an explicit range covering the expected year is kept.
+  const conflicting = candidate({
+    source: 'comet',
+    name: 'conflicting-years',
+    title: 'Wrong Film Part 2.2011.1080p',
+    behaviorHints: { filename: 'Wrong.Film.Part.1.2010.1080p.mkv' }
+  });
+  const rangeCollection = candidate({
+    source: 'comet',
+    name: 'range-collection',
+    title: 'Film Collection (2001-2011) 1080p',
+    behaviorHints: { filename: 'Film.Collection.2001-2011.1080p.mkv' }
+  });
+  const conflictingFiltered = filterCometByYear(
+    [conflicting, rangeCollection],
+    2009
+  );
+  assert.equal(conflictingFiltered.yearFilteredCount, 1);
+  assert.deepEqual(
+    conflictingFiltered.streams.map((item) => item.name),
+    ['range-collection']
+  );
+
   const titleYear = candidate({
     source: 'comet',
     name: '1917',
@@ -1103,4 +1127,83 @@ test('extracts Latin fallback tokens from bilingual localized release titles', (
     behaviorHints: {}
   });
   assert.equal(filterCandidatesByTitle([wrong], ['5']).titleFilteredCount, 1);
+});
+
+test('filterCandidatesByTitle keeps fully localized configured-language releases as demoted fallback', async () => {
+  const localized = candidate({
+    infoHash: HASH('e'),
+    name: 'Torrentio\n1080p',
+    title:
+      'Die Verurteilten (1994) [1080p] [2.0 5.1] [ger eng] [Vio]\n👤 20 💾 3 GB',
+    behaviorHints: { filename: 'Die.Verurteilten.1994.1080p.mkv' }
+  });
+  const french = candidate({
+    infoHash: HASH('f'),
+    name: 'Torrentio\n1080p',
+    title: 'Le Bon Film (1994) [1080p] [FRENCH]\n👤 20 💾 3 GB',
+    behaviorHints: { filename: 'Le.Bon.Film.1994.1080p.mkv' }
+  });
+
+  const result = filterCandidatesByTitle(
+    [localized, french],
+    ['The Shawshank Redemption'],
+    { allowedAudioLanguages: ['ger', 'eng'] }
+  );
+  assert.equal(result.titleFallbackCount, 1);
+  assert.equal(result.titleFilteredCount, 1);
+  assert.equal(result.streams.length, 1);
+  assert.equal(result.streams[0].titleMismatch, true);
+  assert.equal(result.streams[0].infoHash, HASH('e'));
+  assert.notEqual(result.streams[0], localized);
+  assert.equal(localized.titleMismatch, undefined);
+
+  // Without configured allowed languages the existing strict drop remains.
+  const strict = filterCandidatesByTitle(
+    [localized],
+    ['The Shawshank Redemption']
+  );
+  assert.equal(strict.titleFilteredCount, 1);
+  assert.equal(strict.titleFallbackCount, 0);
+  assert.equal(strict.streams.length, 0);
+
+  // Explicit audio outside the allowed configuration is still dropped.
+  const wrongLanguage = filterCandidatesByTitle(
+    [localized],
+    ['The Shawshank Redemption'],
+    { allowedAudioLanguages: ['eng'] }
+  );
+  assert.equal(wrongLanguage.titleFilteredCount, 0);
+  assert.equal(wrongLanguage.streams.length, 1);
+  const frenchOnly = filterCandidatesByTitle(
+    [french],
+    ['The Shawshank Redemption'],
+    { allowedAudioLanguages: ['ger'] }
+  );
+  assert.equal(frenchOnly.titleFilteredCount, 1);
+  assert.equal(frenchOnly.titleFallbackCount, 0);
+
+  // createStreamSources forwards the configured languages and logs the count.
+  const logger = silentLogger();
+  const service = createStreamSources({
+    sources: [
+      { name: 'torrentio', service: { getStreams: async () => [localized] } }
+    ],
+    metadata: {
+      getTitleInfo: async () => ({
+        name: 'The Shawshank Redemption',
+        year: 1994,
+        titles: ['The Shawshank Redemption']
+      })
+    },
+    allowedAudioLanguages: ['ger', 'eng'],
+    logger
+  });
+  const merged = await service.getStreams({ type: 'movie', id: 'tt0111161' });
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].titleMismatch, true);
+  const summary = logger.entries.find(
+    (entry) => entry[1] === 'Stream sources merged'
+  );
+  assert.equal(summary[2].titleFallbackCount, 1);
+  assert.equal(summary[2].titleFilteredCount, 0);
 });
