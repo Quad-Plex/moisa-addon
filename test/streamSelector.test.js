@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   detectAudioLanguages,
+  isHeavyRemuxCandidate,
   normalizeVideoCodec,
   parseQualityScore,
   parseSeederInfo,
@@ -1673,4 +1674,43 @@ test('localized-title fallback is demoted within its language but still precedes
     result.map((item) => item.infoHash),
     [HASH('b'), HASH('a'), HASH('c')]
   );
+});
+
+test('isHeavyRemuxCandidate flags remuxes and oversized/high-bitrate files but not normal 4K encodes', () => {
+  assert.equal(
+    isHeavyRemuxCandidate(
+      candidate({
+        title: 'Movie.2009.2160p.UHD.BluRay.REMUX.HEVC.GERMAN\n👤 20 💾 60 GB'
+      })
+    ),
+    true
+  );
+  assert.equal(
+    isHeavyRemuxCandidate(
+      candidate({ title: 'Movie.2009.1080p.BluRay.BDRemux.GERMAN\n💾 20 GB' })
+    ),
+    true
+  );
+  assert.equal(
+    isHeavyRemuxCandidate(
+      candidate({ title: 'Movie.2009.2160p.WEB-DL.HEVC.GERMAN\n💾 40 GB' }),
+      { runtimeMinutes: 240 }
+    ),
+    true
+  );
+  assert.equal(
+    isHeavyRemuxCandidate(
+      candidate({ title: 'Movie.2009.2160p.WEB-DL.HEVC.GERMAN\n💾 32 GB' }),
+      { runtimeMinutes: 120, heavySizeGb: 100, heavyBitrateMbps: 35 }
+    ),
+    true
+  );
+  assert.equal(
+    isHeavyRemuxCandidate(
+      candidate({ title: 'Movie.2009.2160p.WEB-DL.HEVC.GERMAN\n💾 20 GB' }),
+      { runtimeMinutes: 153, heavySizeGb: 30, heavyBitrateMbps: 35 }
+    ),
+    false
+  );
+  assert.equal(isHeavyRemuxCandidate(null), false);
 });

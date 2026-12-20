@@ -77,7 +77,14 @@ function createStreamWarmup({
    * pieces are already in its cache when the player clicks the stream.
    * This only runs server-to-server inside the private TorrServer network.
    */
-  async function warm({ infoHash, filename, index, bytes }) {
+  async function warm({
+    infoHash,
+    filename,
+    index,
+    bytes,
+    onFirstByte,
+    signal
+  }) {
     const limit = Number(bytes);
     if (
       !base ||
@@ -101,6 +108,23 @@ function createStreamWarmup({
       `?link=${encodeURIComponent(infoHash)}&index=${index}&play`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
+    const abortFromExternal = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener('abort', abortFromExternal, { once: true });
+    }
+    let firstByteNotified = false;
+    const notifyFirstByte = (length) => {
+      if (firstByteNotified || !(length > 0)) return;
+      firstByteNotified = true;
+      if (typeof onFirstByte === 'function') {
+        try {
+          onFirstByte();
+        } catch {
+          // readiness hooks must never break warmup
+        }
+      }
+    };
 
     try {
       const response = await fetchImpl(url, {
@@ -120,7 +144,11 @@ function createStreamWarmup({
       if (!body || typeof body.getReader !== 'function') {
         if (typeof response.arrayBuffer === 'function') {
           const buffer = await response.arrayBuffer();
-          return Boolean(buffer && buffer.byteLength > 0);
+          if (buffer && buffer.byteLength > 0) {
+            notifyFirstByte(buffer.byteLength);
+            return true;
+          }
+          return false;
         }
         return false;
       }
@@ -132,6 +160,14 @@ function createStreamWarmup({
       try {
         while (true) {
           const { done, value } = await reader.read();
+          if (controller.signal.aborted) {
+            try {
+              await reader.cancel();
+            } catch {
+              // already closed
+            }
+            return false;
+          }
           if (done) break;
           const length =
             value && typeof value.byteLength === 'number'
@@ -140,6 +176,7 @@ function createStreamWarmup({
                 ? value.length
                 : 0;
           received += length;
+          if (received > 0) notifyFirstByte(received);
           if (received > cappedBytes) {
             try {
               await reader.cancel();
@@ -171,6 +208,9 @@ function createStreamWarmup({
       return false;
     } finally {
       clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener('abort', abortFromExternal);
+      }
     }
   }
 

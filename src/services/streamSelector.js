@@ -587,6 +587,36 @@ function parseQualityScore(candidate) {
   return parseQualityBreakdown(candidate).qualityScore;
 }
 
+function isHeavyRemuxCandidate(
+  candidate,
+  { runtimeMinutes = null, heavySizeGb = 30, heavyBitrateMbps = 35 } = {}
+) {
+  if (!candidate || typeof candidate !== 'object') return false;
+  if (parseQualityBreakdown(candidate).sourceRank >= 4) return true;
+  const sizeBytes = parseSizeBytes(candidate);
+  if (sizeBytes === null) return false;
+  const sizeLimitGb = Number(heavySizeGb);
+  if (
+    Number.isFinite(sizeLimitGb) &&
+    sizeLimitGb > 0 &&
+    sizeBytes >= sizeLimitGb * 1024 ** 3
+  ) {
+    return true;
+  }
+  const bitrateLimitMbps = Number(heavyBitrateMbps);
+  const runtime = Number(runtimeMinutes);
+  if (
+    Number.isFinite(bitrateLimitMbps) &&
+    bitrateLimitMbps > 0 &&
+    Number.isFinite(runtime) &&
+    runtime > 0
+  ) {
+    const bitrateMbps = (sizeBytes * 8) / (runtime * 60) / 1e6;
+    if (bitrateMbps > bitrateLimitMbps) return true;
+  }
+  return false;
+}
+
 function normalizeVideoCodec(value) {
   if (typeof value !== 'string') return null;
   const raw = value.trim().toLowerCase();
@@ -975,6 +1005,7 @@ function selectStreamCandidates(
 
 module.exports = {
   detectAudioLanguages,
+  isHeavyRemuxCandidate,
   normalizeVideoCodec,
   parseQualityScore,
   parseSeederInfo,

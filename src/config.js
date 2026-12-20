@@ -456,6 +456,39 @@ function loadConfig(env = process.env) {
       120000,
       { min: 0, max: 600000 }
     ),
+    streamReadinessGateEnabled: parseBoolean(
+      env,
+      'STREAM_READINESS_GATE_ENABLED',
+      false
+    ),
+    streamReadinessWaitMs: parseInteger(env, 'STREAM_READINESS_WAIT_MS', 20000, {
+      min: 100,
+      max: 60000
+    }),
+    streamReadinessProbeCount: parseInteger(
+      env,
+      'STREAM_READINESS_PROBE_COUNT',
+      4,
+      { min: 1, max: 8 }
+    ),
+    streamReadinessReadyBytes: parseInteger(
+      env,
+      'STREAM_READINESS_READY_BYTES',
+      4194304,
+      { min: 1048576, max: 16777216 }
+    ),
+    streamReadinessHeavySizeGb: parseInteger(
+      env,
+      'STREAM_READINESS_HEAVY_SIZE_GB',
+      30,
+      { min: 0, max: 1000 }
+    ),
+    streamReadinessHeavyBitrateMbps: parseInteger(
+      env,
+      'STREAM_READINESS_HEAVY_BITRATE_MBPS',
+      35,
+      { min: 0, max: 1000 }
+    ),
     streamTitleFilterEnabled: parseBoolean(
       env,
       'STREAM_TITLE_FILTER_ENABLED',

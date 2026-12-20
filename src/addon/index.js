@@ -9,6 +9,7 @@ const {
 } = require('../utils/validation');
 const {
   detectAudioLanguages,
+  isHeavyRemuxCandidate,
   normalizeVideoCodec,
   parseQualityScore,
   parseSeederInfo,
@@ -370,6 +371,7 @@ function createAddon({
   const warmupKeysInFlight = new Set();
   const processedHealthResults = new WeakSet();
   const swarmHealth = new Map();
+  const readinessHealth = new Map();
   let activePrefetches = 0;
   let activeLate = 0;
   let activeWarmups = 0;
@@ -507,6 +509,50 @@ function createAddon({
         deleteHealthEntry(key, entry);
       }
     }
+    for (const [key, entry] of readinessHealth) {
+      if (timestamp - entry.checkedAt >= SWARM_HEALTH_TTL_MS) {
+        readinessHealth.delete(key);
+        healthVersion += 1;
+      }
+    }
+  }
+
+  function getReadinessEntry(key) {
+    const entry = readinessHealth.get(key);
+    if (!entry) return null;
+    if (now() - entry.checkedAt >= SWARM_HEALTH_TTL_MS) {
+      readinessHealth.delete(key);
+      healthVersion += 1;
+      return null;
+    }
+    return entry;
+  }
+
+  function recordReadinessStatus(key, status, startupMs) {
+    const previous = getReadinessEntry(key);
+    if (previous && previous.status === status) {
+      readinessHealth.set(key, {
+        ...previous,
+        checkedAt: now(),
+        startupMs:
+          Number.isFinite(startupMs) && startupMs >= 0
+            ? startupMs
+            : previous.startupMs
+      });
+      return;
+    }
+    readinessHealth.set(key, {
+      status,
+      checkedAt: now(),
+      startupMs:
+        Number.isFinite(startupMs) && startupMs >= 0 ? startupMs : null
+    });
+    healthVersion += 1;
+  }
+
+  function isReadinessSlow(infoHash, filename) {
+    const entry = getReadinessEntry(healthKey(infoHash, filename));
+    return entry ? entry.status === 'slow' : false;
   }
 
   function getHealthEntry(key) {
@@ -1151,6 +1197,311 @@ function createAddon({
     });
   }
 
+  function candidateReadinessLanguageRank(
+    candidate,
+    ignoreTitles,
+    originalLanguage
+  ) {
+    const detected = detectAudioLanguages(candidate, { ignoreTitles });
+    let rank = config.streamLanguages.findIndex((language) =>
+      detected.languages.has(language)
+    );
+    if (
+      rank === -1 &&
+      detected.languages.size === 0 &&
+      config.streamInferOriginalLanguage &&
+      typeof originalLanguage === 'string'
+    ) {
+      rank = config.streamLanguages.indexOf(originalLanguage);
+    }
+    return rank === -1 ? config.streamLanguages.length : rank;
+  }
+
+  function candidateReadinessPriority(entry, runtimeMinutes) {
+    const candidate = entry.candidate;
+    const seedInfo = parseSeederInfo(candidate);
+    const seeds = seedInfo.known ? Math.max(0, seedInfo.count) : 0;
+    const seedWeight = seeds + (seedInfo.known ? 1 : 0.25);
+    const quality = Math.max(1, parseQualityScore(candidate));
+    const sizeBytes = parseSizeBytes(candidate);
+    const runtime = Number(runtimeMinutes);
+    const bitrateMbps =
+      sizeBytes !== null && Number.isFinite(runtime) && runtime > 0
+        ? (sizeBytes * 8) / (runtime * 60) / 1e6
+        : 10;
+    const readiness = getReadinessEntry(entry.key);
+    const readinessWeight =
+      readiness?.status === 'ready'
+        ? 4
+        : readiness?.status === 'slow'
+          ? 0.25
+          : 1;
+    return (
+      (readinessWeight * seedWeight * quality) /
+      (1 + Math.max(0, bitrateMbps))
+    );
+  }
+
+  function buildReadinessProbeList(
+    candidates,
+    { ignoreTitles, originalLanguage, runtimeMinutes }
+  ) {
+    const heavySizeGb = Number(config.streamReadinessHeavySizeGb);
+    const heavyBitrateMbps = Number(config.streamReadinessHeavyBitrateMbps);
+    const classified = [];
+    for (const candidate of candidates) {
+      if (!candidate || typeof candidate !== 'object') continue;
+      const infoHash =
+        typeof candidate.infoHash === 'string'
+          ? candidate.infoHash.trim().toLowerCase()
+          : '';
+      if (!validInfoHash(infoHash)) continue;
+      const filename = candidateFilename(candidate);
+      const key = healthKey(infoHash, filename);
+      const heavy = isHeavyRemuxCandidate(candidate, {
+        runtimeMinutes,
+        heavySizeGb: Number.isFinite(heavySizeGb) ? heavySizeGb : undefined,
+        heavyBitrateMbps: Number.isFinite(heavyBitrateMbps)
+          ? heavyBitrateMbps
+          : undefined
+      });
+      classified.push({ candidate, infoHash, filename, key, heavy });
+    }
+    const normal = classified.filter((entry) => !entry.heavy);
+    const pool = normal.length > 0 ? normal : classified;
+    if (pool.length === 0) return [];
+    const groupCount = config.streamLanguages.length;
+    const groups = Array.from({ length: groupCount }, () => []);
+    const fallbackGroup = [];
+    for (const entry of pool) {
+      const rank = candidateReadinessLanguageRank(
+        entry.candidate,
+        ignoreTitles,
+        originalLanguage
+      );
+      if (rank >= 0 && rank < groupCount) {
+        groups[rank].push(entry);
+      } else {
+        fallbackGroup.push(entry);
+      }
+    }
+    for (const group of groups) {
+      group.sort(
+        (left, right) =>
+          candidateReadinessPriority(right, runtimeMinutes) -
+          candidateReadinessPriority(left, runtimeMinutes)
+      );
+    }
+    fallbackGroup.sort(
+      (left, right) =>
+        candidateReadinessPriority(right, runtimeMinutes) -
+        candidateReadinessPriority(left, runtimeMinutes)
+    );
+    const maxProbes = Math.max(
+      1,
+      Math.min(8, Number(config.streamReadinessProbeCount) || 4)
+    );
+    const probeList = [];
+    let cursor = 0;
+    const maxCursor = maxProbes * Math.max(1, groupCount);
+    while (probeList.length < maxProbes && cursor < maxCursor) {
+      const group = groups[cursor % Math.max(1, groupCount)];
+      if (group.length > 0) probeList.push(group.shift());
+      cursor += 1;
+      if (groups.every((entries) => entries.length === 0)) break;
+    }
+    while (probeList.length < maxProbes && fallbackGroup.length > 0) {
+      probeList.push(fallbackGroup.shift());
+    }
+    return probeList;
+  }
+
+  async function runReadinessGate(
+    selectedCandidates,
+    { type, id, ignoreTitles, originalLanguage, runtimeMinutes }
+  ) {
+    const probeList = buildReadinessProbeList(selectedCandidates, {
+      ignoreTitles,
+      originalLanguage,
+      runtimeMinutes
+    });
+    if (probeList.length === 0) {
+      return { readyCandidates: [], elapsedMs: 0, probeCount: 0 };
+    }
+    const configuredWaitMs = Number(config.streamReadinessWaitMs);
+    const waitMs = Number.isFinite(configuredWaitMs)
+      ? Math.max(0, configuredWaitMs)
+      : 20000;
+    const configuredReadyBytes = Number(config.streamReadinessReadyBytes);
+    const readyBytes =
+      Number.isSafeInteger(configuredReadyBytes) && configuredReadyBytes > 0
+        ? Math.min(configuredReadyBytes, 16 * 1024 * 1024)
+        : 4194304;
+    const gateStarted = now();
+    let gateClosed = false;
+    let timer = null;
+    let resolveGate;
+    const gatePromise = new Promise((resolve) => {
+      resolveGate = resolve;
+    });
+    const tasks = [];
+    let pending = probeList.length;
+
+    const closeGate = (winner) => {
+      if (gateClosed) return;
+      gateClosed = true;
+      if (timer) clearTimeout(timer);
+      for (const task of tasks) {
+        if (task.ready) continue;
+        try {
+          task.controller.abort();
+        } catch {
+          // best effort cancellation
+        }
+      }
+      const elapsedMs = Math.max(0, now() - gateStarted);
+      const readyKeys = new Set(winner ? [winner.key] : []);
+      const readyCandidates = [];
+      for (const candidate of selectedCandidates) {
+        const infoHash =
+          typeof candidate?.infoHash === 'string'
+            ? candidate.infoHash.trim().toLowerCase()
+            : '';
+        const key = healthKey(infoHash, candidateFilename(candidate));
+        if (readyKeys.has(key)) {
+          readyCandidates.push(candidate);
+          break;
+        }
+      }
+      for (const task of tasks) {
+        recordReadinessStatus(
+          task.key,
+          readyKeys.has(task.key) ? 'ready' : 'slow',
+          readyKeys.has(task.key) ? task.startupMs : null
+        );
+      }
+      resolveGate({
+        readyCandidates,
+        winner: winner || null,
+        elapsedMs,
+        probeCount: tasks.length
+      });
+    };
+
+    timer = setTimeout(() => closeGate(null), waitMs);
+    for (const entry of probeList) {
+      const controller = new AbortController();
+      const task = {
+        ...entry,
+        controller,
+        ready: false,
+        startupMs: null,
+        firstByteMs: null,
+        warmStarted: false,
+        warmStartedAt: null
+      };
+      tasks.push(task);
+      let settled = false;
+      const resolveProbe = (ready) => {
+        if (settled) return;
+        settled = true;
+        pending -= 1;
+        if (gateClosed) return;
+        if (ready) {
+          closeGate(ready);
+        } else if (pending <= 0) {
+          closeGate(null);
+        }
+      };
+      Promise.resolve()
+        .then(() => resolveFileWithHealth(entry.infoHash, entry.filename))
+        .then((result) => {
+          if (gateClosed) {
+            resolveProbe(false);
+            return null;
+          }
+          const index = result && result.id;
+          if (!Number.isSafeInteger(index) || index <= 0) {
+            resolveProbe(false);
+            return null;
+          }
+          task.warmStarted = true;
+          task.warmStartedAt = now();
+          return Promise.resolve()
+            .then(() =>
+              streamWarmup.warm({
+                infoHash: entry.infoHash,
+                filename: entry.filename,
+                index,
+                bytes: readyBytes,
+                signal: controller.signal,
+                onFirstByte: () => {
+                  if (gateClosed || task.firstByteMs !== null) return;
+                  task.firstByteMs = Math.max(0, now() - gateStarted);
+                }
+              })
+            )
+            .then(
+              (warmedValue) => warmedValue === true,
+              () => false
+            )
+            .then((warmed) => {
+              if (task.ready) return;
+              if (!warmed || gateClosed) {
+                resolveProbe(false);
+                return;
+              }
+              const warmElapsedMs = Math.max(
+                1,
+                now() - (task.warmStartedAt ?? gateStarted)
+              );
+              const measuredMbps =
+                ((readyBytes * 8) / (warmElapsedMs / 1000)) / 1e6;
+              const sizeBytes = parseSizeBytes(entry.candidate);
+              const runtime = Number(runtimeMinutes);
+              const requiredMbps =
+                sizeBytes !== null &&
+                Number.isFinite(runtime) &&
+                runtime > 0
+                  ? (sizeBytes * 8) / (runtime * 60) / 1e6
+                  : null;
+              if (
+                requiredMbps !== null &&
+                measuredMbps < requiredMbps * 0.85
+              ) {
+                logger?.debug?.('Readiness probe too slow for stream bitrate', {
+                  type,
+                  id,
+                  filename: entry.filename,
+                  readyBytes,
+                  warmElapsedMs,
+                  measuredMbps: Number(measuredMbps.toFixed(2)),
+                  requiredMbps: Number(requiredMbps.toFixed(2)),
+                  firstByteMs: task.firstByteMs
+                });
+                resolveProbe(false);
+                return;
+              }
+              task.ready = true;
+              task.startupMs = Math.max(0, now() - gateStarted);
+              resolveProbe({ key: task.key, startupMs: task.startupMs });
+            });
+        })
+        .catch(() => {
+          resolveProbe(false);
+        });
+    }
+
+    logger?.debug?.('Readiness gate probing candidates', {
+      type,
+      id,
+      probes: probeList.map((entry) => entry.filename),
+      readyBytes,
+      waitMs
+    });
+    return gatePromise;
+  }
+
   function awaitWithDeadline(promise, deadline) {
     if (deadline === null) return Promise.resolve(promise);
     const remaining = deadline - now();
@@ -1259,8 +1610,16 @@ function createAddon({
       const baseSelectionVersion = `${healthVersion}:${codecVersionAtStart}:${selectionMetadataKey}`;
       let cachedSelection = selectedCandidatesCache.get(candidates);
       let selectedCandidates;
-      const selectCandidates = (codecsMap) =>
-        selectStreamCandidates(
+      const selectCandidates = (codecsMap, selectionOptions = {}) => {
+        const requestedMaxResults = Number(selectionOptions.maxResults);
+        const maxResults =
+          Number.isSafeInteger(requestedMaxResults) && requestedMaxResults > 0
+            ? requestedMaxResults
+            : config.maxStreams;
+        const selectionLogger = Object.hasOwn(selectionOptions, 'logger')
+          ? selectionOptions.logger
+          : logger;
+        return selectStreamCandidates(
           candidates,
           {
             languages: config.streamLanguages,
@@ -1280,7 +1639,8 @@ function createAddon({
             isUnhealthy: (candidate, infoHash, filename) =>
               isUnhealthySwarm(infoHash, filename),
             isSlow: (candidate, infoHash, filename) =>
-              isSlowSwarm(infoHash, filename),
+              isSlowSwarm(infoHash, filename) ||
+              isReadinessSlow(infoHash, filename),
             getProbedLanguageInfo: (candidate, infoHash, filename) =>
               lookupProbedLanguageInfo(infoHash, filename, codecsMap),
             getProbedVideoCodec: (candidate, infoHash, filename) =>
@@ -1291,11 +1651,12 @@ function createAddon({
             originalLanguage,
             inferOriginalLanguage: Boolean(config.streamInferOriginalLanguage),
             sortKeys: config.streamSortKeys,
-            maxResults: config.maxStreams,
+            maxResults,
             context: { type, id }
           },
-          logger
+          selectionLogger
         );
+      };
       const applySelection = (codecsMap) => {
         selectedCandidates = selectCandidates(codecsMap);
         cachedSelection = {
@@ -1316,9 +1677,64 @@ function createAddon({
         return { streams: [] };
       }
 
+      let readinessGateApplied = false;
+      if (
+        config.streamReadinessGateEnabled &&
+        prefetchEnabled &&
+        streamWarmup &&
+        typeof streamWarmup.warm === 'function'
+      ) {
+        let rankedCandidates = selectedCandidates;
+        try {
+          const fullRanking = selectCandidates(null, {
+            maxResults: candidates.length,
+            logger: null
+          });
+          if (Array.isArray(fullRanking) && fullRanking.length > 0) {
+            rankedCandidates = fullRanking;
+          }
+        } catch (err) {
+          logger?.warn?.('Readiness gate full candidate ranking failed', {
+            type,
+            id,
+            message: err?.message || String(err)
+          });
+        }
+        const readiness = await runReadinessGate(rankedCandidates, {
+          type,
+          id,
+          ignoreTitles,
+          originalLanguage,
+          runtimeMinutes
+        });
+        selectedCandidates = readiness.readyCandidates;
+        readinessGateApplied = true;
+        if (!selectedCandidates.length) {
+          logger?.warn?.('Readiness gate found no playable stream', {
+            type,
+            id,
+            elapsedMs: readiness.elapsedMs,
+            probed: readiness.probeCount
+          });
+          return { streams: [] };
+        }
+        logger?.info?.('Readiness gate selected ready stream', {
+          type,
+          id,
+          elapsedMs: readiness.elapsedMs,
+          probed: readiness.probeCount
+        });
+      } else if (config.streamReadinessGateEnabled && prefetchEnabled) {
+        logger?.warn?.('Readiness gate skipped: stream warmup unavailable', {
+          type,
+          id
+        });
+      }
+
       let codecs;
       let prefetchStarted = false;
       if (
+        !readinessGateApplied &&
         codecProbe &&
         typeof codecProbe.probeCandidates === 'function' &&
         prefetchEnabled
@@ -1703,6 +2119,7 @@ function createAddon({
       // metadata resolve records observed connected seeders in swarm health,
       // letting a verified Comet release enter the selected list next time.
       if (
+        !readinessGateApplied &&
         prefetchEnabled &&
         codecProbe &&
         typeof codecProbe.probeCandidates === 'function'
@@ -1804,7 +2221,7 @@ function createAddon({
         return { streams };
       }
 
-      if (!prefetchStarted) {
+      if (!prefetchStarted && !readinessGateApplied) {
         prefetchSelected(selectedCandidates, { type, id }, prefetchEnabled);
       }
 

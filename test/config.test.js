@@ -56,6 +56,12 @@ test('loadConfig returns validated defaults', () => {
     streamPrefetchBytes: 0,
     streamPrefetchWarmupTimeoutMs: 5000,
     streamPrefetchMetadataTimeoutMs: 120000,
+    streamReadinessGateEnabled: false,
+    streamReadinessWaitMs: 20000,
+    streamReadinessProbeCount: 4,
+    streamReadinessReadyBytes: 4194304,
+    streamReadinessHeavySizeGb: 30,
+    streamReadinessHeavyBitrateMbps: 35,
     streamTitleFilterEnabled: true,
     maxStreams: 10,
     logLevel: 'info'
@@ -114,6 +120,12 @@ test('loadConfig parses and normalizes environment overrides', () => {
     STREAM_PREFETCH_BYTES: '262144',
     STREAM_PREFETCH_WARMUP_TIMEOUT_MS: '30000',
     STREAM_PREFETCH_METADATA_TIMEOUT_MS: '90000',
+    STREAM_READINESS_GATE_ENABLED: 'true',
+    STREAM_READINESS_WAIT_MS: '12000',
+    STREAM_READINESS_PROBE_COUNT: '3',
+    STREAM_READINESS_READY_BYTES: '8388608',
+    STREAM_READINESS_HEAVY_SIZE_GB: '40',
+    STREAM_READINESS_HEAVY_BITRATE_MBPS: '50',
     STREAM_TITLE_FILTER_ENABLED: 'false',
     STREAM_MAX_RESULTS: '10',
     LOG_LEVEL: ' DEBUG '
@@ -172,6 +184,12 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.equal(config.streamPrefetchBytes, 262144);
   assert.equal(config.streamPrefetchWarmupTimeoutMs, 30000);
   assert.equal(config.streamPrefetchMetadataTimeoutMs, 90000);
+  assert.equal(config.streamReadinessGateEnabled, true);
+  assert.equal(config.streamReadinessWaitMs, 12000);
+  assert.equal(config.streamReadinessProbeCount, 3);
+  assert.equal(config.streamReadinessReadyBytes, 8388608);
+  assert.equal(config.streamReadinessHeavySizeGb, 40);
+  assert.equal(config.streamReadinessHeavyBitrateMbps, 50);
   assert.equal(config.streamTitleFilterEnabled, false);
   assert.equal(config.maxStreams, 10);
   assert.equal(config.logLevel, 'debug');

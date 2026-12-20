@@ -304,3 +304,60 @@ test('stream warmup reuses a keep-alive socket for exact range responses', async
     await closed;
   }
 });
+
+test('stream warmup reports first bytes once and supports external cancellation', async () => {
+  let firstByteCalls = 0;
+  const warmup = createStreamWarmup({
+    baseUrl: 'http://127.0.0.1:8090',
+    fetchImpl: async () =>
+      streamResponse([Buffer.alloc(1024), Buffer.alloc(1024)], {
+        status: 206,
+        headers: {
+          'content-length': '2048',
+          'content-range': 'bytes 0-2047/10000'
+        }
+      })
+  });
+  assert.equal(
+    await warmup.warm({
+      infoHash: HASH,
+      filename: 'Movie.mkv',
+      index: 1,
+      bytes: 2048,
+      onFirstByte: () => {
+        firstByteCalls += 1;
+      }
+    }),
+    true
+  );
+  assert.equal(firstByteCalls, 1);
+
+  const controller = new AbortController();
+  let aborted = false;
+  const cancellable = createStreamWarmup({
+    baseUrl: 'http://127.0.0.1:8090',
+    timeoutMs: 1000,
+    fetchImpl: async (url, init) =>
+      new Promise((resolve, reject) => {
+        const fail = () => {
+          aborted = true;
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        };
+        if (init.signal.aborted) {
+          fail();
+          return;
+        }
+        init.signal.addEventListener('abort', fail, { once: true });
+      })
+  });
+  const pending = cancellable.warm({
+    infoHash: HASH,
+    filename: 'Movie.mkv',
+    index: 1,
+    bytes: 2048,
+    signal: controller.signal
+  });
+  controller.abort();
+  assert.equal(await pending, false);
+  assert.equal(aborted, true);
+});
