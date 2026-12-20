@@ -95,7 +95,8 @@ function createApp({
 
   const streamWarmup = createStreamWarmup({
     baseUrl: config.torrServerInternalUrl,
-    fetchImpl: requestFetch
+    fetchImpl: requestFetch,
+    timeoutMs: config.streamPrefetchWarmupTimeoutMs
   });
 
   const codecProbe = config.codecProbeEnabled

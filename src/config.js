@@ -444,6 +444,12 @@ function loadConfig(env = process.env) {
       min: 0,
       max: 16777216
     }),
+    streamPrefetchWarmupTimeoutMs: parseInteger(
+      env,
+      'STREAM_PREFETCH_WARMUP_TIMEOUT_MS',
+      5000,
+      { min: 100, max: 120000 }
+    ),
     streamPrefetchMetadataTimeoutMs: parseInteger(
       env,
       'STREAM_PREFETCH_METADATA_TIMEOUT_MS',

@@ -54,6 +54,7 @@ test('loadConfig returns validated defaults', () => {
     streamSortKeys: ['quality', 'seeders'],
     streamPrefetchCount: 1,
     streamPrefetchBytes: 0,
+    streamPrefetchWarmupTimeoutMs: 5000,
     streamPrefetchMetadataTimeoutMs: 120000,
     streamTitleFilterEnabled: true,
     maxStreams: 10,
@@ -111,6 +112,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
     STREAM_SORT_KEYS: ' seeders , quality ',
     STREAM_PREFETCH_COUNT: '3',
     STREAM_PREFETCH_BYTES: '262144',
+    STREAM_PREFETCH_WARMUP_TIMEOUT_MS: '30000',
     STREAM_PREFETCH_METADATA_TIMEOUT_MS: '90000',
     STREAM_TITLE_FILTER_ENABLED: 'false',
     STREAM_MAX_RESULTS: '10',
@@ -168,6 +170,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.equal(config.torrServerPlayMetadataWaitMs, 15000);
   assert.equal(config.streamPrefetchCount, 3);
   assert.equal(config.streamPrefetchBytes, 262144);
+  assert.equal(config.streamPrefetchWarmupTimeoutMs, 30000);
   assert.equal(config.streamPrefetchMetadataTimeoutMs, 90000);
   assert.equal(config.streamTitleFilterEnabled, false);
   assert.equal(config.maxStreams, 10);
@@ -286,6 +289,8 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ STREAM_PREFETCH_COUNT: '11' }, /STREAM_PREFETCH_COUNT must be between/],
     [{ STREAM_PREFETCH_BYTES: '-1' }, /STREAM_PREFETCH_BYTES must be (an integer|between)/],
     [{ STREAM_PREFETCH_BYTES: '16777217' }, /STREAM_PREFETCH_BYTES must be between/],
+    [{ STREAM_PREFETCH_WARMUP_TIMEOUT_MS: '99' }, /STREAM_PREFETCH_WARMUP_TIMEOUT_MS must be between/],
+    [{ STREAM_PREFETCH_WARMUP_TIMEOUT_MS: '120001' }, /STREAM_PREFETCH_WARMUP_TIMEOUT_MS must be between/],
     [{ STREAM_PREFETCH_METADATA_TIMEOUT_MS: '600001' }, /STREAM_PREFETCH_METADATA_TIMEOUT_MS must be between/],
     [{ STREAM_TITLE_FILTER_ENABLED: 'maybe' }, /STREAM_TITLE_FILTER_ENABLED must be a boolean/],
     [{ STREAM_PREFETCH_BYTES: 'abc' }, /STREAM_PREFETCH_BYTES must be an integer/],

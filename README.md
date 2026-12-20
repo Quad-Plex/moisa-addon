@@ -92,10 +92,13 @@ This is the `Quad-Plex/moisa-addon` fork of
   `/play` can resolve from a warm torrent instead of waiting for DHT/tracker
   metadata after the click. With `STREAM_PREFETCH_BYTES` set, it also fetches
   the first bytes of the top prefetched stream into TorrServer's cache after
-  metadata arrives (a small bounded Range request), so the player's first
-  Range request is served from cache instead of waiting for the first pieces
-  from the swarm; byte warmup runs on its own bounded queue and never holds a
-  metadata-prefetch slot. Prefetch/play checks also record whether metadata arrived
+  metadata arrives (a bounded Range request), so the player's first Range
+  request is served from cache instead of waiting for the first pieces from
+  the swarm; byte warmup runs on its own bounded queue, never holds a
+  metadata-prefetch slot, and is bounded by
+  `STREAM_PREFETCH_WARMUP_TIMEOUT_MS` (default 5 s; raise it with larger
+  `STREAM_PREFETCH_BYTES` when slow swarms need time to finish a verified
+  piece). Prefetch/play checks also record whether metadata arrived
   and how many peers connected; confirmed dead no-peer swarms are removed from
   subsequent stream results, slow-metadata swarms with connected peers are
   demoted after two timeouts, and a late background watcher keeps waiting for
@@ -161,8 +164,9 @@ This is the `Quad-Plex/moisa-addon` fork of
   `STREAM_PREFETCH_BYTES` is non-zero, the same background task sends a bounded
   server-to-server Range request for the first bytes of the top selected stream
   to internal TorrServer after metadata resolves, warming the initial pieces
-  for the player's click; warmups have their own bounded queue/concurrency and
-  do not occupy metadata prefetch slots. Live metadata/peer results are retained
+  for the player's click; warmups have their own bounded queue/concurrency,
+  do not occupy metadata prefetch slots, and abort after
+  `STREAM_PREFETCH_WARMUP_TIMEOUT_MS`. Live metadata/peer results are retained
   for 5 minutes (confirmed dead swarms stay dead for 6 hours): a single
   metadata timeout is inconclusive and never overrides a healthy result; two
   consecutive metadata timeouts with no connected peers mark a swarm unhealthy
@@ -249,7 +253,8 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_SORT_KEYS` | `quality,seeders` | Ordered sort keys within each language group and feasibility tier; supported keys are `quality` and `seeders` (e.g. `seeders,quality` to prioritize reliable swarms first) |
 | `STREAM_MAX_RESULTS` | `10` | Maximum streams returned per request (`1-100`); legacy `MAX_STREAMS` is accepted as an alias when `STREAM_MAX_RESULTS` is empty/unset (the bundled Compose file forwards both) |
 | `STREAM_PREFETCH_COUNT` | `1` | Number of top selected streams whose torrent metadata is warmed in TorrServer after `/stream` returns (`0-10`; `0` disables; never runs for `HEAD`) |
-| `STREAM_PREFETCH_BYTES` | `0` | After metadata resolves for the top prefetched stream, fetch up to this many initial bytes from TorrServer into its cache in the background (`0` disables, max `16777216`; warmup is capped at 5 s after metadata resolves; byte warmup applies only to the top selected stream) |
+| `STREAM_PREFETCH_BYTES` | `0` | After metadata resolves for the top prefetched stream, fetch up to this many initial bytes from TorrServer into its cache in the background (`0` disables, max `16777216`; byte warmup applies only to the top selected stream) |
+| `STREAM_PREFETCH_WARMUP_TIMEOUT_MS` | `5000` | Maximum time for the background top-stream byte warmup before aborting (`100-120000`); raise together with `STREAM_PREFETCH_BYTES` for slow swarms with large (4-16 MiB) pieces |
 | `STREAM_PREFETCH_METADATA_TIMEOUT_MS` | `120000` | If the initial top prefetch times out with connected peers, keep watching for metadata in the background up to this long and warm once it resolves (`0-600000`; `0` disables the late watcher) |
 | `STREAM_TITLE_FILTER_ENABLED` | `true` | Drop movie rows whose parsed release title shares no meaningful token with the Cinemeta name/originalName/aliases, except rows advertising explicit configured-language audio which are kept as demoted localized-title fallbacks (`titleMismatch`, tier 9; fail-open when metadata or title is missing; disable to skip title filtering entirely) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`, or `silent` |
@@ -531,7 +536,8 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `STREAM_SOURCE_GRACE_MS`, `STREAM_RESULT_WAIT_MS`,
 `STREAM_SORT_KEYS`, `STREAM_MAX_RESULTS` (plus legacy `MAX_STREAMS` when
 `STREAM_MAX_RESULTS` is empty), `STREAM_PREFETCH_COUNT`, `STREAM_PREFETCH_BYTES`,
-`STREAM_PREFETCH_METADATA_TIMEOUT_MS`, `STREAM_TITLE_FILTER_ENABLED`,
+`STREAM_PREFETCH_WARMUP_TIMEOUT_MS`, `STREAM_PREFETCH_METADATA_TIMEOUT_MS`,
+`STREAM_TITLE_FILTER_ENABLED`,
 `COMET_ENABLED`, `COMET_BASE`, `COMET_PATH_PREFIX`, `COMET_TIMEOUT_MS`,
 `COMET_CACHE_TTL_MS`, `COMET_CACHE_MAX_ENTRIES`, `COMET_CACHE_MAX_BYTES`,
 `CINEMETA_ENABLED`, `CINEMETA_BASE`, `CINEMETA_TIMEOUT_MS`, and `LOG_LEVEL`. The 30-minute stale window

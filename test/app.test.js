@@ -12,6 +12,7 @@ test('createApp wires streamWarmup to the internal TorrServer URL', async () => 
       TORRSERVER_URL: '/ts',
       TORRSERVER_INTERNAL_URL: 'http://127.0.0.1:9999',
       STREAM_PREFETCH_BYTES: '1024',
+      STREAM_PREFETCH_WARMUP_TIMEOUT_MS: '15000',
       LOG_LEVEL: 'silent'
     },
     fetchImpl: async (url, init) => {
@@ -24,6 +25,7 @@ test('createApp wires streamWarmup to the internal TorrServer URL', async () => 
   });
 
   assert.equal(app.config.streamPrefetchBytes, 1024);
+  assert.equal(app.config.streamPrefetchWarmupTimeoutMs, 15000);
   assert.equal(typeof app.streamWarmup.warm, 'function');
   const warmed = await app.streamWarmup.warm({
     infoHash: 'a'.repeat(40),
