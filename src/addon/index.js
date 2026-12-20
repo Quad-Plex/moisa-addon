@@ -14,6 +14,7 @@ const {
   parseQualityScore,
   parseSeederInfo,
   parseSizeBytes,
+  parseVideoCodec,
   selectStreamCandidates
 } = require('../services/streamSelector');
 const { codecCacheKey } = require('../services/codecProbe');
@@ -1265,10 +1266,29 @@ function createAddon({
           ? heavyBitrateMbps
           : undefined
       });
-      classified.push({ candidate, infoHash, filename, key, heavy });
+      const codec = parseVideoCodec(candidate);
+      const demotedCodec = Boolean(
+        codec &&
+          Array.isArray(config.streamDemoteVideoCodecs) &&
+          config.streamDemoteVideoCodecs.includes(codec)
+      );
+      classified.push({
+        candidate,
+        infoHash,
+        filename,
+        key,
+        heavy,
+        demotedCodec
+      });
     }
     const normal = classified.filter((entry) => !entry.heavy);
-    const pool = normal.length > 0 ? normal : classified;
+    const compatibleNormal = normal.filter((entry) => !entry.demotedCodec);
+    const pool =
+      compatibleNormal.length > 0
+        ? compatibleNormal
+        : normal.length > 0
+          ? normal
+          : classified;
     if (pool.length === 0) return [];
     const groupCount = config.streamLanguages.length;
     const groups = Array.from({ length: groupCount }, () => []);

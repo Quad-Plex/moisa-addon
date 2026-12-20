@@ -4132,3 +4132,73 @@ test('readiness gate considers normal candidates outside the top maxStreams sele
   assert.equal(result.streams.length, 1);
   assert.ok(result.streams[0].url.includes(readyHash));
 });
+
+test('readiness gate prefers compatible normal encodes over demoted TV codecs', async () => {
+  const av1Hash = '4'.repeat(40);
+  const h264Hash = '5'.repeat(40);
+  const fileIds = new Map([
+    [av1Hash, 1],
+    [h264Hash, 2]
+  ]);
+  const warmCalls = [];
+  const addon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 200,
+      streamReadinessProbeCount: 4,
+      streamReadinessReadyBytes: 1024,
+      streamDemoteVideoCodecs: ['av1', 'vc1'],
+      maxStreams: 15
+    }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: av1Hash,
+          name: 'Comet\n2160p',
+          title: 'Movie.2009.2160p.AV1.GERMAN\n👤 200 💾 3 GB\n🇩🇪',
+          behaviorHints: { filename: 'Movie.2009.2160p.AV1.GERMAN.mkv' }
+        },
+        {
+          infoHash: h264Hash,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2009.1080p.H264.ENGLISH\n👤 50 💾 6 GB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.2009.1080p.H264.ENGLISH.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash, filename) {
+        return {
+          id: fileIds.get(infoHash),
+          status: {
+            file_stats: [{ id: fileIds.get(infoHash), path: filename }],
+            active_peers: 3,
+            total_peers: 5,
+            connected_seeders: 2
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ infoHash }) {
+        warmCalls.push(infoHash);
+        return Promise.resolve(true);
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.ok(result.streams[0].url.includes(h264Hash));
+  assert.equal(
+    warmCalls.includes(av1Hash),
+    false,
+    'AV1 must not be probed while a compatible normal encode exists'
+  );
+  assert.ok(warmCalls.includes(h264Hash));
+});
