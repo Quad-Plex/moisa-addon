@@ -131,6 +131,17 @@ function parseFfprobePath(env) {
   return raw;
 }
 
+function parseOptionalPath(env, name) {
+  const raw = env[name];
+  if (raw === undefined) return undefined;
+  const value = String(raw).trim();
+  if (!value) return undefined;
+  if (/[\u0000-\u001f\u007f]/.test(value)) {
+    throw new ConfigError(`${name} must not contain control characters`);
+  }
+  return value;
+}
+
 function parseLogLevel(env) {
   const raw =
     env.LOG_LEVEL === undefined ? 'info' : String(env.LOG_LEVEL).trim().toLowerCase();
@@ -506,6 +517,16 @@ function loadConfig(env = process.env) {
       'STREAM_READINESS_MIN_BITRATE_MBPS',
       2,
       { min: 0, max: 1000 }
+    ),
+    streamReadinessCodecProbeWaitMs: parseInteger(
+      env,
+      'STREAM_READINESS_CODEC_PROBE_WAIT_MS',
+      3000,
+      { min: 0, max: 15000 }
+    ),
+    streamReadinessStatePath: parseOptionalPath(
+      env,
+      'STREAM_READINESS_STATE_PATH'
     ),
     streamTitleFilterEnabled: parseBoolean(
       env,

@@ -108,7 +108,8 @@ async function fetchJson(
     timeoutMs = 10000,
     fetchImpl = globalThis.fetch,
     maxBytes = DEFAULT_MAX_BYTES,
-    tolerateInvalidJson = false
+    tolerateInvalidJson = false,
+    signal
   } = {}
 ) {
   if (typeof fetchImpl !== 'function') {
@@ -118,6 +119,19 @@ async function fetchJson(
   }
 
   const controller = new AbortController();
+  let abortedByCaller = false;
+  const abortFromCaller = () => {
+    abortedByCaller = true;
+    controller.abort();
+  };
+  if (signal) {
+    if (signal.aborted) {
+      abortedByCaller = true;
+      controller.abort();
+    } else {
+      signal.addEventListener('abort', abortFromCaller, { once: true });
+    }
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   const requestHeaders = { Accept: 'application/json', ...headers };
@@ -134,10 +148,16 @@ async function fetchJson(
   }
 
   try {
+    if (abortedByCaller) {
+      throw new HttpError('Request aborted', { url });
+    }
     let response;
     try {
       response = await fetchImpl(url, init);
     } catch (err) {
+      if (abortedByCaller) {
+        throw new HttpError('Request aborted', { url, cause: err });
+      }
       if (err && (err.name === 'AbortError' || err.code === 'ABORT_ERR')) {
         throw new HttpError(`Request timed out after ${timeoutMs}ms`, { url });
       }
@@ -166,9 +186,13 @@ async function fetchJson(
         throw err;
       }
       if (
+        abortedByCaller ||
         controller.signal.aborted ||
         (err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'))
       ) {
+        if (abortedByCaller) {
+          throw new HttpError('Request aborted', { url, cause: err });
+        }
         throw new HttpError(`Request timed out after ${timeoutMs}ms`, { url });
       }
       throw new HttpError(`Failed to read response: ${err?.message || String(err)}`, {
@@ -193,6 +217,9 @@ async function fetchJson(
     }
   } finally {
     clearTimeout(timer);
+    if (signal) {
+      signal.removeEventListener('abort', abortFromCaller);
+    }
   }
 }
 

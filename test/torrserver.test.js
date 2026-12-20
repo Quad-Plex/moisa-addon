@@ -758,3 +758,88 @@ test('resolveFileId propagates early poll timeouts as transport failures', async
     /Request timed out/
   );
 });
+
+test('rememberTrackers turns subsequent missing-torrent adds into a tracker magnet', async () => {
+  const hash = 'd2f01619075ae960729b61c0445c97f62630fcd4';
+  const calls = [];
+  let getCount = 0;
+  const resolver = makeResolver(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    if (body.action === 'get') {
+      getCount += 1;
+      if (getCount === 1) {
+        return jsonResponse({ error: 'missing' }, { status: 404 });
+      }
+      return jsonResponse({ file_stats: FILES });
+    }
+    return jsonResponse({ status: 'ok' });
+  });
+  assert.equal(
+    resolver.rememberTrackers(hash, [
+      'udp://tracker.opentrackr.org:1337/announce',
+      'https://bt.example/ann?x=1&y=2'
+    ]),
+    2
+  );
+  const result = await resolver.resolveFileIdWithStatus(
+    hash,
+    'Harry.Potter.und.der.Halbblutprinz.2009.2160p.HDR.mkv'
+  );
+  assert.equal(result.id, 2);
+  const add = calls.find((call) => call.action === 'add');
+  assert.ok(add.link.startsWith(`magnet:?xt=urn:btih:${hash}&tr=`));
+  assert.ok(
+    add.link.includes(
+      encodeURIComponent('udp://tracker.opentrackr.org:1337/announce')
+    )
+  );
+});
+
+test('dropTorrent posts action drop and swallows failures', async () => {
+  const calls = [];
+  const resolver = makeResolver(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    return jsonResponse({ status: 'ok' });
+  });
+  const hash = 'a'.repeat(40);
+  assert.equal(await resolver.dropTorrent(hash), true);
+  assert.deepEqual(calls[0], { action: 'drop', hash });
+  assert.equal(await resolver.dropTorrent('not-a-hash'), false);
+
+  const failing = makeResolver(async () => {
+    throw new Error('network down');
+  });
+  assert.equal(await failing.dropTorrent(hash), false);
+});
+
+test('resolveFileIdWithStatus abort signal stops metadata polling and returns aborted', async () => {
+  const hash = 'b'.repeat(40);
+  let calls = 0;
+  const resolver = makeResolver(
+    async () => {
+      calls += 1;
+      return jsonResponse({
+        file_stats: [],
+        active_peers: 0,
+        total_peers: 1,
+        connected_seeders: 0
+      });
+    },
+    { resolveTimeoutMs: 500, pollIntervalMs: 5, requestTimeoutMs: 100 }
+  );
+  const controller = new AbortController();
+  const pending = resolver.resolveFileIdWithStatus(hash, 'Movie.mkv', {
+    timeoutMs: 500,
+    signal: controller.signal
+  });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  controller.abort();
+  const result = await pending;
+  assert.equal(result.id, null);
+  assert.equal(result.aborted, true);
+  const callsAfterAbort = calls;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(calls, callsAfterAbort);
+});

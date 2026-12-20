@@ -65,6 +65,8 @@ test('loadConfig returns validated defaults', () => {
     streamReadinessPreferredGraceMs: 8000,
     streamReadinessReadyResults: 1,
     streamReadinessMinBitrateMbps: 2,
+    streamReadinessCodecProbeWaitMs: 3000,
+    streamReadinessStatePath: undefined,
     streamTitleFilterEnabled: true,
     maxStreams: 10,
     logLevel: 'info'
@@ -132,6 +134,8 @@ test('loadConfig parses and normalizes environment overrides', () => {
     STREAM_READINESS_PREFERRED_GRACE_MS: '5000',
     STREAM_READINESS_READY_RESULTS: '3',
     STREAM_READINESS_MIN_BITRATE_MBPS: '3',
+    STREAM_READINESS_CODEC_PROBE_WAIT_MS: '2500',
+    STREAM_READINESS_STATE_PATH: '/var/lib/torrent-vpn/readiness.json',
     STREAM_TITLE_FILTER_ENABLED: 'false',
     STREAM_MAX_RESULTS: '10',
     LOG_LEVEL: ' DEBUG '
@@ -199,6 +203,11 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.equal(config.streamReadinessPreferredGraceMs, 5000);
   assert.equal(config.streamReadinessReadyResults, 3);
   assert.equal(config.streamReadinessMinBitrateMbps, 3);
+  assert.equal(config.streamReadinessCodecProbeWaitMs, 2500);
+  assert.equal(
+    config.streamReadinessStatePath,
+    '/var/lib/torrent-vpn/readiness.json'
+  );
   assert.equal(config.streamTitleFilterEnabled, false);
   assert.equal(config.maxStreams, 10);
   assert.equal(config.logLevel, 'debug');
@@ -321,6 +330,8 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ STREAM_PREFETCH_METADATA_TIMEOUT_MS: '600001' }, /STREAM_PREFETCH_METADATA_TIMEOUT_MS must be between/],
     [{ STREAM_TITLE_FILTER_ENABLED: 'maybe' }, /STREAM_TITLE_FILTER_ENABLED must be a boolean/],
     [{ STREAM_PREFETCH_BYTES: 'abc' }, /STREAM_PREFETCH_BYTES must be an integer/],
+    [{ STREAM_READINESS_CODEC_PROBE_WAIT_MS: '15001' }, /STREAM_READINESS_CODEC_PROBE_WAIT_MS must be between/],
+    [{ STREAM_READINESS_STATE_PATH: '/tmp/bad\u0000path' }, /STREAM_READINESS_STATE_PATH must not contain control characters/],
     [{ MAX_STREAMS: '101' }, /MAX_STREAMS must be between/],
     [{ STREAM_MAX_RESULTS: '0' }, /STREAM_MAX_RESULTS must be between/],
     [{ STREAM_LANGUAGES: '' }, /at least one language/],

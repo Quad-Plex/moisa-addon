@@ -2,6 +2,7 @@
 
 const { createStreamSourceService } = require('./streamSource');
 const { validInfoHash } = require('../utils/validation');
+const { extractTrackerUrls } = require('../utils/trackers');
 
 const MAX_COMET_RESPONSE_BYTES = 4 * 1024 * 1024;
 
@@ -65,6 +66,10 @@ function normalizeCometStreams(streams) {
       behaviorHints,
       source: 'comet'
     };
+    const trackers = extractTrackerUrls(stream.sources);
+    if (trackers.length > 0) {
+      candidate.trackers = trackers;
+    }
     if (stream.fileIdx !== undefined && stream.fileIdx !== null) {
       candidate.fileIdx = stream.fileIdx;
     }

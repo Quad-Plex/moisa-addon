@@ -8,6 +8,7 @@ const { createMetadataService } = require('./services/metadata');
 const { createStreamSources } = require('./services/streamSources');
 const { createTorrServerResolver } = require('./services/torrserver');
 const { createStreamWarmup } = require('./services/streamWarmup');
+const { createReadinessStore } = require('./services/readinessStore');
 const { createCodecProbe } = require('./services/codecProbe');
 const { createAddon } = require('./addon');
 const { createMoisaHandler } = require('./http/handler');
@@ -99,6 +100,14 @@ function createApp({
     timeoutMs: config.streamPrefetchWarmupTimeoutMs
   });
 
+  const readinessStore = createReadinessStore({
+    filePath: config.streamReadinessStatePath,
+    ttlMs: 5 * 60_000,
+    maxEntries: 300,
+    logger,
+    now
+  });
+
   const codecProbe = config.codecProbeEnabled
     ? createCodecProbe({
         internalUrl: config.torrServerInternalUrl,
@@ -119,6 +128,7 @@ function createApp({
     torrentio: streamSources,
     torrServer,
     streamWarmup,
+    readinessStore,
     codecProbe,
     metadata,
     logger,
@@ -135,6 +145,7 @@ function createApp({
     streamSources,
     torrServer,
     streamWarmup,
+    readinessStore,
     codecProbe,
     addon,
     handler

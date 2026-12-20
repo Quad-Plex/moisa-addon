@@ -318,3 +318,19 @@ test('createApp creates Cinemeta metadata for original-language inference and pa
   });
   assert.equal(disabled.metadata, null);
 });
+
+test('createApp wires persistent readiness state path into the readiness store', () => {
+  const statePath = '/var/lib/torrent-vpn/moisa-readiness.json';
+  const app = createApp({
+    env: {
+      LOG_LEVEL: 'silent',
+      STREAM_READINESS_STATE_PATH: statePath,
+      STREAM_READINESS_CODEC_PROBE_WAIT_MS: '2500'
+    },
+    fetchImpl: async () => jsonResponse({ streams: [] })
+  });
+  assert.equal(app.config.streamReadinessStatePath, statePath);
+  assert.equal(app.config.streamReadinessCodecProbeWaitMs, 2500);
+  assert.equal(app.readinessStore.filePath, statePath);
+  assert.equal(typeof app.readinessStore.get, 'function');
+});

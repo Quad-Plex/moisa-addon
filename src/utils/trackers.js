@@ -1,0 +1,80 @@
+'use strict';
+
+const MAX_TRACKERS = 30;
+const TRACKER_PROTOCOLS = new Set(['udp:', 'http:', 'https:', 'ws:', 'wss:']);
+const TRACKER_PATTERN = /^(?:udp|https?|wss?):\/\/[^\s\u0000-\u001f\u007f]+$/i;
+
+function normalizeTrackerUrl(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const withoutPrefix = /^tracker:/i.test(trimmed)
+    ? trimmed.replace(/^tracker:/i, '').trim()
+    : trimmed;
+  if (!TRACKER_PATTERN.test(withoutPrefix)) return null;
+  try {
+    const parsed = new URL(withoutPrefix);
+    if (!TRACKER_PROTOCOLS.has(parsed.protocol)) return null;
+  } catch {
+    return null;
+  }
+  return withoutPrefix;
+}
+
+function normalizeTrackerList(values) {
+  if (!Array.isArray(values) && typeof values !== 'string') return [];
+  const list = Array.isArray(values) ? values : [values];
+  const result = [];
+  const seen = new Set();
+  for (const value of list) {
+    const normalized = normalizeTrackerUrl(value);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    result.push(normalized);
+    if (result.length >= MAX_TRACKERS) break;
+  }
+  return result;
+}
+
+/**
+ * Extract tracker URLs from Stremio source hints such as
+ * `['tracker:udp://...', 'dht:<hash>']`. DHT entries and malformed URLs are
+ * ignored; order is preserved and duplicates are removed.
+ */
+function extractTrackerUrls(sources) {
+  if (!Array.isArray(sources)) return [];
+  const result = [];
+  const seen = new Set();
+  for (const source of sources) {
+    if (typeof source !== 'string') continue;
+    const trimmed = source.trim();
+    if (!trimmed) continue;
+    if (!/^tracker:/i.test(trimmed) && !/^(?:udp|https?|wss?):\/\//i.test(trimmed)) {
+      continue;
+    }
+    const normalized = normalizeTrackerUrl(trimmed);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    result.push(normalized);
+    if (result.length >= MAX_TRACKERS) break;
+  }
+  return result;
+}
+
+function buildMagnetLink(infoHash, trackers) {
+  const hash = String(infoHash || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(hash)) return infoHash;
+  const list = normalizeTrackerList(trackers);
+  if (list.length === 0) return hash;
+  return `magnet:?xt=urn:btih:${hash}${list
+    .map((tracker) => `&tr=${encodeURIComponent(tracker)}`)
+    .join('')}`;
+}
+
+module.exports = {
+  MAX_TRACKERS,
+  buildMagnetLink,
+  extractTrackerUrls,
+  normalizeTrackerList,
+  normalizeTrackerUrl
+};

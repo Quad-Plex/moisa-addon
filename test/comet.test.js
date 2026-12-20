@@ -138,3 +138,24 @@ test('normalizeCometStreams trims whitespace-only fields to safe fallbacks', () 
   assert.equal(streams[0].name, 'Comet');
   assert.equal(streams[0].title, 'Comet');
 });
+
+test('normalizeCometStreams preserves tracker lists for TorrServer magnet adds', () => {
+  const streams = normalizeCometStreams([
+    {
+      name: '[TORRENT🧲] Comet 1080p',
+      description: 'Movie.2002.1080p.GERMAN',
+      infoHash: HASH,
+      behaviorHints: { filename: 'Movie.mkv' },
+      sources: [
+        'dht:' + HASH,
+        'tracker:udp://tracker.opentrackr.org:1337/announce',
+        'tracker:https://bt.example/ann?x=1'
+      ]
+    }
+  ]);
+  assert.equal(streams.length, 1);
+  assert.deepEqual(streams[0].trackers, [
+    'udp://tracker.opentrackr.org:1337/announce',
+    'https://bt.example/ann?x=1'
+  ]);
+});
