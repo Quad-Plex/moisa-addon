@@ -3,7 +3,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  createCachedTitleService
+  createCachedTitleService,
+  orderTitlesForQueries,
+  uniqueTitles
 } = require('../src/services/titleSearchSource');
 const { silentLogger } = require('./helpers');
 
@@ -35,6 +37,25 @@ test('createCachedTitleService caps concurrent distinct loads', async () => {
   release();
   const result = await first;
   assert.equal(result.length, 1);
+});
+
+test('uniqueTitles keeps the primary title first and moves German aliases ahead', () => {
+  assert.deepEqual(
+    uniqueTitles(
+      {
+        titles: [
+          'The English Title',
+          'Unrelated Alias',
+          'Der deutsche Titel',
+          'Ein anderer Titel'
+        ]
+      },
+      3
+    ),
+    ['The English Title', 'Der deutsche Titel', 'Ein anderer Titel']
+  );
+  assert.deepEqual(orderTitlesForQueries(['Only Title'], 3), ['Only Title']);
+  assert.deepEqual(orderTitlesForQueries(['A', 'A', 'B'], 3), ['A', 'B']);
 });
 
 test('createCachedTitleService enforces its byte budget and skips uncacheable results', async () => {

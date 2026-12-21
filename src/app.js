@@ -152,6 +152,7 @@ function createApp({
     metadata,
     logger,
     sourceGraceMs: config.streamSourceGraceMs,
+    primaryWaitMs: config.streamPrimaryWaitMs,
     titleFilterEnabled: config.streamTitleFilterEnabled,
     allowedAudioLanguages: config.streamLanguages,
     now
@@ -162,6 +163,7 @@ function createApp({
     requestTimeoutMs: config.torrServerRequestTimeoutMs,
     pollIntervalMs: config.torrServerPollIntervalMs,
     resolveTimeoutMs: config.torrServerResolveTimeoutMs,
+    noPeerTimeoutMs: config.torrServerNoPeerTimeoutMs,
     trackerStatePath: config.torrServerTrackerStatePath,
     fetchImpl: requestFetch,
     logger,
@@ -177,7 +179,8 @@ function createApp({
 
   const readinessStore = createReadinessStore({
     filePath: config.streamReadinessStatePath,
-    ttlMs: 5 * 60_000,
+    ttlMs: config.streamReadinessSlowTtlMs,
+    readyTtlMs: config.streamReadinessReadyTtlMs,
     maxEntries: 300,
     logger,
     now
@@ -187,6 +190,8 @@ function createApp({
     ? createCodecProbe({
         internalUrl: config.torrServerInternalUrl,
         ffprobePath: config.ffprobePath,
+        probeSize: config.codecProbeProbeSize,
+        analyzeDuration: config.codecProbeAnalyzeDuration,
         waitMs: config.codecProbeWaitMs,
         timeoutMs: config.codecProbeTimeoutMs,
         metadataTimeoutMs: config.codecProbeMetadataTimeoutMs,

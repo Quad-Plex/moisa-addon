@@ -62,6 +62,50 @@ test('readiness store persists entries atomically and reloads them', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('readiness store keeps ready entries longer than slow entries', () => {
+  const dir = tempDir();
+  const filePath = path.join(dir, 'readiness.json');
+  let time = 1000;
+  const store = createReadinessStore({
+    filePath,
+    ttlMs: 1000,
+    readyTtlMs: 5000,
+    now: () => time,
+    logger: silentLogger()
+  });
+  store.set('ready:Movie.mkv', { status: 'ready', checkedAt: time });
+  store.set('slow:Movie.mkv', { status: 'slow', checkedAt: time });
+
+  time = 3000;
+  assert.equal(store.get('ready:Movie.mkv').status, 'ready');
+  assert.equal(store.get('slow:Movie.mkv'), null);
+
+  time = 7000;
+  assert.equal(store.get('ready:Movie.mkv'), null);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('readiness store deletes an invalidated entry and persists the change', () => {
+  const dir = tempDir();
+  const filePath = path.join(dir, 'readiness.json');
+  const time = 1000;
+  const store = createReadinessStore({
+    filePath,
+    ttlMs: 5000,
+    now: () => time,
+    logger: silentLogger()
+  });
+  store.set('hash:Movie.mkv', { status: 'ready', checkedAt: time });
+  assert.equal(store.delete('hash:Movie.mkv'), true);
+  assert.equal(store.get('hash:Movie.mkv'), null);
+  assert.equal(store.delete('hash:Movie.mkv'), false);
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(filePath, 'utf8')).entries,
+    []
+  );
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('readiness store tolerates a missing or corrupt state file', () => {
   const dir = tempDir();
   const filePath = path.join(dir, 'readiness.json');
@@ -96,6 +140,36 @@ test('readiness store rewrites the state file when load prunes expired entries',
   assert.ok(store.get('fresh'));
   const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
   assert.deepEqual(raw.entries.map((entry) => entry.key), ['fresh']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('readiness store applies per-status TTL when loading and pruning', () => {
+  const dir = tempDir();
+  const filePath = path.join(dir, 'readiness.json');
+  fs.writeFileSync(
+    filePath,
+    JSON.stringify({
+      version: 1,
+      entries: [
+        { key: 'ready-old', status: 'ready', checkedAt: 1000 },
+        { key: 'slow-old', status: 'slow', checkedAt: 1000 }
+      ]
+    })
+  );
+  const store = createReadinessStore({
+    filePath,
+    ttlMs: 1000,
+    readyTtlMs: 5000,
+    now: () => 3000,
+    logger: silentLogger()
+  });
+  assert.ok(store.get('ready-old'));
+  assert.equal(store.get('slow-old'), null);
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(filePath, 'utf8')).entries.map((entry) => entry.key),
+    ['ready-old']
+  );
+  assert.equal(store.prune(6000), 1);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

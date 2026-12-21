@@ -24,6 +24,34 @@ function padTwo(value) {
   return String(value).padStart(2, '0');
 }
 
+// German-looking aliases are the ones most likely to match a German-dubbed
+// release, but Cinemeta orders aliases arbitrarily. Keep the primary title
+// first (it drives general results) and move localized aliases ahead of the
+// remaining ones so a small query window does not miss them.
+const LOCALIZED_TITLE_HINT_REGEX =
+  /[äöüß]|\b(?:der|die|das|den|dem|des|und|ein|eine|einen|einem|einer|nicht|kein|keine|im|am|zum|zur|von|mit|für|über|unter|hinter|vor|nach|bei|aus|auf|ist|sind|wird|werden)\b/i;
+
+function localizedTitleScore(title) {
+  return LOCALIZED_TITLE_HINT_REGEX.test(String(title || '')) ? 1 : 0;
+}
+
+function orderTitlesForQueries(titles, limit = 3) {
+  const list = [];
+  for (const value of Array.isArray(titles) ? titles : []) {
+    if (typeof value !== 'string') continue;
+    const trimmed = value.trim();
+    if (!trimmed || list.includes(trimmed)) continue;
+    list.push(trimmed);
+  }
+  if (list.length <= 1) return list.slice(0, limit);
+  const [primary, ...rest] = list;
+  const ordered = rest
+    .map((title, index) => ({ title, index, score: localizedTitleScore(title) }))
+    .sort((left, right) => right.score - left.score || left.index - right.index)
+    .map((entry) => entry.title);
+  return [primary, ...ordered].slice(0, limit);
+}
+
 function uniqueTitles(info, limit = 3) {
   const titles = [];
   for (const value of Array.isArray(info?.titles) ? info.titles : []) {
@@ -31,9 +59,8 @@ function uniqueTitles(info, limit = 3) {
     const trimmed = value.trim();
     if (!trimmed || titles.includes(trimmed)) continue;
     titles.push(trimmed);
-    if (titles.length >= limit) break;
   }
-  return titles;
+  return orderTitlesForQueries(titles, limit);
 }
 
 function formatBytes(bytes) {
@@ -350,9 +377,11 @@ module.exports = {
   dedupeCandidateList,
   formatBytes,
   hasEpisodeMarker,
+  localizedTitleScore,
   looksLikeEpisodeRelease,
   movieTitleMatchesTitles,
   normalizedTitleTokens,
+  orderTitlesForQueries,
   padTwo,
   parseSeriesId,
   qualityLabel,

@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const {
   FFPROBE_ARGS,
+  buildFfprobeArgs,
   codecCacheKey,
   createCodecProbe,
   inferBitDepth,
@@ -174,6 +175,49 @@ test('inferBitDepth and normalizeLayout handle common ffprobe formats', () => {
   assert.equal(normalizeLayout('7.1.4', 8), '7.1.4');
   assert.equal(normalizeLayout('5.1.2', 8), '5.1.2');
   assert.equal(normalizeLayout('', 6), '6ch');
+});
+
+test('parseFfprobeOutput marks the default audio track and buildFfprobeArgs is configurable', () => {
+  assert.ok(
+    FFPROBE_ARGS.some((arg) => arg.includes('stream_disposition=default')),
+    'ffprobe should request the default disposition'
+  );
+  assert.deepEqual(buildFfprobeArgs({ probeSize: '5M', analyzeDuration: '10M' }), [
+    '-v',
+    'error',
+    '-probesize',
+    '5M',
+    '-analyzeduration',
+    '10M',
+    '-show_entries',
+    'stream=codec_type,codec_name,profile,width,height,pix_fmt,bits_per_raw_sample,channels,channel_layout:stream_tags=language:stream_disposition=default',
+    '-of',
+    'json'
+  ]);
+  const parsed = parseFfprobeOutput(
+    ffprobeJson([
+      {
+        codec_type: 'audio',
+        codec_name: 'dts',
+        channels: 6,
+        channel_layout: '5.1(side)',
+        tags: { language: 'ger' },
+        disposition: { default: 1 }
+      },
+      {
+        codec_type: 'audio',
+        codec_name: 'dts',
+        channels: 8,
+        channel_layout: '7.1',
+        tags: { language: 'eng' },
+        disposition: { default: 0 }
+      }
+    ])
+  );
+  assert.deepEqual(parsed.audio, [
+    { codec: 'dts', profile: '', channels: 6, layout: '5.1', language: 'ger', default: true },
+    { codec: 'dts', profile: '', channels: 8, layout: '7.1', language: 'eng' }
+  ]);
 });
 
 test('probeCandidates resolves metadata, invokes ffprobe with probe endpoint and caches result', async () => {

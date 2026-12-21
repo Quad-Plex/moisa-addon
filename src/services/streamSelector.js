@@ -656,6 +656,26 @@ function parseQualityScore(candidate) {
   return parseQualityBreakdown(candidate).qualityScore;
 }
 
+/**
+ * Rank a probed audio catalogue for surround preference: 0 when any track is
+ * 5.1 or wider, 1 when only stereo/mono tracks are known, 2 when no layout was
+ * probed. Only used as a tie-breaker so it cannot push an unplayable stream
+ * above a healthy one.
+ */
+function audioSurroundRank(info) {
+  const layouts = Array.isArray(info?.layouts) ? info.layouts : [];
+  if (layouts.length === 0) return 2;
+  let widest = 0;
+  for (const layout of layouts) {
+    const match = /^(\d+)(?:\.(\d+))?/.exec(String(layout || '').trim());
+    if (!match) continue;
+    const channels = Number(match[1]) + (match[2] ? Number(match[2]) : 0);
+    if (Number.isFinite(channels) && channels > widest) widest = channels;
+  }
+  if (widest === 0) return 2;
+  return widest >= 6 ? 0 : 1;
+}
+
 function isHeavyRemuxCandidate(
   candidate,
   { runtimeMinutes = null, heavySizeGb = 30, heavyBitrateMbps = 35 } = {}
@@ -731,6 +751,8 @@ function selectStreamCandidates(
     isLanguageMismatched = null,
     getProbedLanguageInfo = null,
     getProbedVideoCodec = null,
+    getProbedAudioInfo = null,
+    preferSurround = false,
     getSwarmHealth = null,
     ignoreTitles = [],
     originalLanguage = null,
@@ -920,6 +942,11 @@ function selectStreamCandidates(
     const incompatibleCodec = Boolean(
       codec && demotedCodecs.has(codec)
     );
+    const probedAudio =
+      typeof getProbedAudioInfo === 'function'
+        ? getProbedAudioInfo(candidate, infoHash, filename)
+        : null;
+    const surroundRank = audioSurroundRank(probedAudio);
     const sizeBytes = parseSizeBytes(candidate);
     const bitrateMbps =
       sizeBytes !== null && runtime !== null
@@ -952,6 +979,7 @@ function selectStreamCandidates(
       oversize,
       codec,
       incompatibleCodec,
+      surroundRank,
       originalIndex: index
     });
   }
@@ -1017,6 +1045,9 @@ function selectStreamCandidates(
         if (diff !== 0) return diff;
       }
     }
+    if (preferSurround && a.surroundRank !== b.surroundRank) {
+      return a.surroundRank - b.surroundRank;
+    }
     return a.originalIndex - b.originalIndex;
   });
 
@@ -1079,6 +1110,7 @@ function selectStreamCandidates(
 }
 
 module.exports = {
+  audioSurroundRank,
   detectAudioLanguages,
   isCamReleaseCandidate,
   isHeavyRemuxCandidate,

@@ -1155,6 +1155,34 @@ test('createStreamSources caps hanging Cinemeta metadata at the caller deadline'
   assert.ok(elapsed < 300, `metadata deadline blocked too long: ${elapsed}ms`);
 });
 
+test('createStreamSources caps the primary phase when no caller deadline is given', async () => {
+  const never = new Promise(() => {});
+  const service = createStreamSources({
+    sources: [
+      { name: 'torrentio', service: { getStreams: () => never } },
+      {
+        name: 'comet',
+        optional: true,
+        service: {
+          getStreams: async () => [
+            candidate({ infoHash: HASH('e'), name: 'Comet-fast', source: 'comet' })
+          ]
+        }
+      }
+    ],
+    metadata: null,
+    sourceGraceMs: 10,
+    primaryWaitMs: 40,
+    logger: silentLogger()
+  });
+  const started = Date.now();
+  const streams = await service.getStreams({ type: 'movie', id: 'tt1' });
+  const elapsed = Date.now() - started;
+  assert.deepEqual(streams.map((item) => item.name), ['Comet-fast']);
+  assert.ok(elapsed >= 30, `expected primary wait, got ${elapsed}ms`);
+  assert.ok(elapsed < 500, `primary wait blocked too long: ${elapsed}ms`);
+});
+
 test('extracts Latin fallback tokens from bilingual localized release titles', () => {
   const bilingual = candidate({
     infoHash: HASH('e'),
@@ -1518,4 +1546,36 @@ test('dedupeStreamCandidates propagates IMDb-verified title identity from a late
   });
   assert.equal(filtered.streams.length, 1);
   assert.equal(filtered.streams[0].trustedTitleMatch, true);
+});
+
+test('createStreamSources caps the primary phase inside a longer caller deadline', async () => {
+  const never = new Promise(() => {});
+  const service = createStreamSources({
+    sources: [
+      { name: 'torrentio', service: { getStreams: () => never } },
+      {
+        name: 'comet',
+        optional: true,
+        service: {
+          getStreams: async () => [
+            candidate({ infoHash: HASH('e'), name: 'Comet-fast', source: 'comet' })
+          ]
+        }
+      }
+    ],
+    metadata: null,
+    sourceGraceMs: 10,
+    primaryWaitMs: 40,
+    logger: silentLogger()
+  });
+  const started = Date.now();
+  const streams = await service.getStreams({
+    type: 'movie',
+    id: 'tt1',
+    deadline: started + 5000
+  });
+  const elapsed = Date.now() - started;
+  assert.deepEqual(streams.map((item) => item.name), ['Comet-fast']);
+  assert.ok(elapsed >= 30, `expected primary wait, got ${elapsed}ms`);
+  assert.ok(elapsed < 500, `primary wait blocked too long: ${elapsed}ms`);
 });

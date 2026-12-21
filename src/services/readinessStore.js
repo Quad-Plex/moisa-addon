@@ -14,13 +14,14 @@ function finiteNonNegative(value) {
   return Number.isFinite(number) && number >= 0 ? number : null;
 }
 
-function normalizeEntry(raw, now, ttlMs) {
+function normalizeEntry(raw, now, ttlMs, readyTtlMs = ttlMs) {
   if (!raw || typeof raw !== 'object') return null;
   const status = typeof raw.status === 'string' ? raw.status : '';
   if (!VALID_STATUSES.has(status)) return null;
   const checkedAt = finiteNonNegative(raw.checkedAt);
   if (checkedAt === null) return null;
-  if (now - checkedAt >= ttlMs) return null;
+  const ttl = status === 'ready' ? readyTtlMs : ttlMs;
+  if (now - checkedAt >= ttl) return null;
   const entry = {
     status,
     checkedAt
@@ -51,6 +52,7 @@ function normalizeEntry(raw, now, ttlMs) {
 function createReadinessStore({
   filePath,
   ttlMs = DEFAULT_TTL_MS,
+  readyTtlMs = ttlMs,
   maxEntries = DEFAULT_MAX_ENTRIES,
   now = Date.now,
   logger,
@@ -59,6 +61,15 @@ function createReadinessStore({
   const entries = new Map();
   const effectiveTtlMs =
     Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : DEFAULT_TTL_MS;
+  // Verified-ready entries are worth keeping much longer than slow ones: a
+  // ready stream can be offered immediately on a later listing, while a slow
+  // entry should stop demoting a recovered swarm soon.
+  const effectiveReadyTtlMs =
+    Number.isFinite(readyTtlMs) && readyTtlMs > 0
+      ? readyTtlMs
+      : effectiveTtlMs;
+  const ttlForEntry = (entry) =>
+    entry && entry.status === 'ready' ? effectiveReadyTtlMs : effectiveTtlMs;
   const effectiveMaxEntries =
     Number.isSafeInteger(maxEntries) && maxEntries > 0
       ? maxEntries
@@ -119,7 +130,7 @@ function createReadinessStore({
   function prune(timestamp = now()) {
     let removed = 0;
     for (const [key, entry] of entries) {
-      if (timestamp - entry.checkedAt >= effectiveTtlMs) {
+      if (timestamp - entry.checkedAt >= ttlForEntry(entry)) {
         entries.delete(key);
         removed += 1;
       }
@@ -180,7 +191,12 @@ function createReadinessStore({
       }
       const key = typeof item.key === 'string' ? item.key : '';
       const entry = key
-        ? normalizeEntry(item, timestamp, effectiveTtlMs)
+        ? normalizeEntry(
+            item,
+            timestamp,
+            effectiveTtlMs,
+            effectiveReadyTtlMs
+          )
         : null;
       if (!key || !entry) {
         changed = true;
@@ -207,7 +223,7 @@ function createReadinessStore({
     if (typeof key !== 'string' || !key) return null;
     const entry = entries.get(key);
     if (!entry) return null;
-    if (timestamp - entry.checkedAt >= effectiveTtlMs) {
+    if (timestamp - entry.checkedAt >= ttlForEntry(entry)) {
       entries.delete(key);
       persist();
       return null;
@@ -233,7 +249,12 @@ function createReadinessStore({
             : item.value
           : null;
       if (typeof key !== 'string' || !key) continue;
-      const entry = normalizeEntry(value, timestamp, effectiveTtlMs);
+      const entry = normalizeEntry(
+        value,
+        timestamp,
+        effectiveTtlMs,
+        effectiveReadyTtlMs
+      );
       if (!entry) continue;
       entries.delete(key);
       entries.set(key, entry);
@@ -252,6 +273,14 @@ function createReadinessStore({
     return setMany([[key, value]]) > 0;
   }
 
+  function deleteEntry(key) {
+    load();
+    if (typeof key !== 'string' || !key) return false;
+    if (!entries.delete(key)) return false;
+    persist();
+    return true;
+  }
+
   function snapshot() {
     load();
     prune(now());
@@ -260,6 +289,7 @@ function createReadinessStore({
 
   return {
     filePath,
+    delete: deleteEntry,
     get,
     prune,
     set,

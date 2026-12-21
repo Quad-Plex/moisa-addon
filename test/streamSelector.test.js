@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  audioSurroundRank,
   detectAudioLanguages,
   isCamReleaseCandidate,
   isHeavyRemuxCandidate,
@@ -1891,5 +1892,40 @@ test('parseQualityBreakdown returns hdrRank 0 for CAM releases', () => {
       })
     ),
     { qualityScore: 0, resolutionTier: 0, sourceRank: 0, hdrRank: 0 }
+  );
+});
+
+test('audioSurroundRank classifies probed layouts and only breaks full ties', () => {
+  assert.equal(audioSurroundRank({ layouts: ['7.1', '2.0'] }), 0);
+  assert.equal(audioSurroundRank({ layouts: ['5.1(side)'] }), 0);
+  assert.equal(audioSurroundRank({ layouts: ['2.0'] }), 1);
+  assert.equal(audioSurroundRank(null), 2);
+
+  const stereo = candidate({
+    infoHash: HASH('a'),
+    name: 'GER-stereo',
+    title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 20 💾 4 GB'
+  });
+  const surround = candidate({
+    infoHash: HASH('b'),
+    name: 'GER-5.1',
+    title: 'Movie.2024.1080p.WEB-DL.GERMAN\n👤 20 💾 4 GB'
+  });
+  const layouts = new Map([
+    [HASH('a'), { layouts: ['2.0'] }],
+    [HASH('b'), { layouts: ['5.1'] }]
+  ]);
+  const select = (options = {}) =>
+    selectStreamCandidates([stereo, surround], {
+      languages: ['ger', 'eng'],
+      sortKeys: ['quality', 'seeders'],
+      maxResults: 10,
+      getProbedAudioInfo: (_candidate, infoHash) => layouts.get(infoHash),
+      ...options
+    });
+  assert.deepEqual(select().map((item) => item.name), ['GER-stereo', 'GER-5.1']);
+  assert.deepEqual(
+    select({ preferSurround: true }).map((item) => item.name),
+    ['GER-5.1', 'GER-stereo']
   );
 });

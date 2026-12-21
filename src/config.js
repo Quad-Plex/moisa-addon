@@ -142,6 +142,15 @@ function parseOptionalPath(env, name) {
   return value;
 }
 
+function parseProbeWindow(env, name, defaultValue) {
+  const raw =
+    env[name] === undefined ? defaultValue : String(env[name]).trim();
+  if (!/^\d+[KMGT]?$/i.test(raw)) {
+    throw new ConfigError(`${name} must be a size such as 2M or 500K`);
+  }
+  return raw.toUpperCase();
+}
+
 function parseLogLevel(env) {
   const raw =
     env.LOG_LEVEL === undefined ? 'info' : String(env.LOG_LEVEL).trim().toLowerCase();
@@ -446,6 +455,12 @@ function loadConfig(env = process.env) {
       { min: 25, max: 5000 }
     ),
     torrServerResolveTimeoutMs: 8000,
+    torrServerNoPeerTimeoutMs: parseInteger(
+      env,
+      'TORRSERVER_NO_PEER_TIMEOUT_MS',
+      0,
+      { min: 0, max: 120000 }
+    ),
     torrServerPlayMetadataWaitMs: parseInteger(
       env,
       'TORRSERVER_PLAY_METADATA_WAIT_MS',
@@ -471,6 +486,12 @@ function loadConfig(env = process.env) {
       'CODEC_PROBE_METADATA_TIMEOUT_MS',
       15000,
       { min: 100, max: 30000 }
+    ),
+    codecProbeProbeSize: parseProbeWindow(env, 'CODEC_PROBE_PROBESIZE', '2M'),
+    codecProbeAnalyzeDuration: parseProbeWindow(
+      env,
+      'CODEC_PROBE_ANALYZEDURATION',
+      '2M'
     ),
     codecProbeConcurrency: parseInteger(env, 'CODEC_PROBE_CONCURRENCY', 4, {
       min: 1,
@@ -514,9 +535,14 @@ function loadConfig(env = process.env) {
       max: 1000
     }),
     streamDemoteVideoCodecs: parseStreamDemoteVideoCodecs(env),
+    streamPreferSurround: parseBoolean(env, 'STREAM_PREFER_SURROUND', false),
     streamSourceGraceMs: parseInteger(env, 'STREAM_SOURCE_GRACE_MS', 2000, {
       min: 100,
       max: 30000
+    }),
+    streamPrimaryWaitMs: parseInteger(env, 'STREAM_PRIMARY_WAIT_MS', 10000, {
+      min: 0,
+      max: 60000
     }),
     streamResultWaitMs: parseInteger(env, 'STREAM_RESULT_WAIT_MS', 10000, {
       min: 0,
@@ -617,6 +643,68 @@ function loadConfig(env = process.env) {
       'STREAM_READINESS_CODEC_PROBE_WAIT_MS',
       3000,
       { min: 0, max: 15000 }
+    ),
+    streamReadinessReadySeconds: parseInteger(
+      env,
+      'STREAM_READINESS_READY_SECONDS',
+      0,
+      { min: 0, max: 15 }
+    ),
+    streamReadinessMaxProbes: parseInteger(
+      env,
+      'STREAM_READINESS_MAX_PROBES',
+      0,
+      { min: 0, max: 50 }
+    ),
+    streamReadinessReuseReady: parseBoolean(
+      env,
+      'STREAM_READINESS_REUSE_READY',
+      true
+    ),
+    streamReadinessReuseMaxAgeMs: parseInteger(
+      env,
+      'STREAM_READINESS_REUSE_MAX_AGE_MS',
+      10 * 60_000,
+      { min: 0, max: 86_400_000 }
+    ),
+    streamReadinessReadyTtlMs: parseInteger(
+      env,
+      'STREAM_READINESS_READY_TTL_MS',
+      30 * 60_000,
+      { min: 60_000, max: 86_400_000 }
+    ),
+    streamReadinessSlowTtlMs: parseInteger(
+      env,
+      'STREAM_READINESS_SLOW_TTL_MS',
+      5 * 60_000,
+      { min: 60_000, max: 86_400_000 }
+    ),
+    streamReadinessHeaderProbe: parseBoolean(
+      env,
+      'STREAM_READINESS_HEADER_PROBE',
+      false
+    ),
+    streamReadinessHeaderProbeWaitMs: parseInteger(
+      env,
+      'STREAM_READINESS_HEADER_PROBE_WAIT_MS',
+      3000,
+      { min: 100, max: 15000 }
+    ),
+    streamReadinessShareBandwidth: parseBoolean(
+      env,
+      'STREAM_READINESS_SHARE_BANDWIDTH',
+      false
+    ),
+    streamProbeUnknownLanguages: parseBoolean(
+      env,
+      'STREAM_PROBE_UNKNOWN_LANGUAGES',
+      false
+    ),
+    streamUnknownProbeCount: parseInteger(
+      env,
+      'STREAM_UNKNOWN_PROBE_COUNT',
+      2,
+      { min: 0, max: 5 }
     ),
     streamReadinessStatePath: parseOptionalPath(
       env,

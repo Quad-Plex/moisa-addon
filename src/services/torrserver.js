@@ -87,6 +87,7 @@ function createTorrServerResolver({
   requestTimeoutMs = 3000,
   pollIntervalMs = 350,
   resolveTimeoutMs = 8000,
+  noPeerTimeoutMs = 0,
   fileCacheTtlMs = DEFAULT_FILE_CACHE_TTL_MS,
   trackerCacheTtlMs = TRACKER_CACHE_TTL_MS,
   trackerCacheMaxEntries = TRACKER_CACHE_MAX_ENTRIES,
@@ -97,6 +98,10 @@ function createTorrServerResolver({
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 }) {
   const base = String(internalUrl).replace(/\/+$/, '');
+  const noPeerTimeout =
+    Number.isFinite(noPeerTimeoutMs) && noPeerTimeoutMs > 0
+      ? Math.min(noPeerTimeoutMs, MAX_REQUESTED_TIMEOUT_MS)
+      : 0;
   const inflight = new Map();
   const idleWaiters = new Map();
   const fileCache = new Map();
@@ -592,6 +597,30 @@ function createTorrServerResolver({
         rememberStatus(status);
         id = fileIdFromStatus(status, filename);
         if (id) return { id, status };
+
+        // TorrServer gives up on an add after its own internal timeout when no
+        // peer answers. Keeping the probe slot for the full metadata budget
+        // wastes it on a swarm that has shown nothing. Only stop early when the
+        // torrent exists and reports no peers at all; connected peers or a
+        // missing status document keep the normal retry path.
+        if (
+          noPeerTimeout > 0 &&
+          status &&
+          (!Array.isArray(status.file_stats) ||
+            status.file_stats.length === 0) &&
+          now() - pollStartedAt >= noPeerTimeout
+        ) {
+          const activePeers = Number(status.active_peers) || 0;
+          const connectedSeeders = Number(status.connected_seeders) || 0;
+          const totalPeers = Number(status.total_peers) || 0;
+          if (
+            activePeers === 0 &&
+            connectedSeeders === 0 &&
+            totalPeers === 0
+          ) {
+            return { id: null, status, timedOut: true, noPeers: true };
+          }
+        }
 
         // The pending torrent may have been dropped by TorrServer while we
         // were polling (for example between metadata timeout cycles); re-add it

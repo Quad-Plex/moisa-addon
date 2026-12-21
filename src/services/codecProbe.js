@@ -20,18 +20,25 @@ const MAX_FFPROBE_STDERR_BYTES = 16 * 1024;
 // high cap so German/English tracks late in the list are still identified.
 const MAX_AUDIO_STREAMS = 64;
 
-const FFPROBE_ARGS = Object.freeze([
-  '-v',
-  'error',
-  '-probesize',
-  '2M',
-  '-analyzeduration',
-  '2M',
-  '-show_entries',
-  'stream=codec_type,codec_name,profile,width,height,pix_fmt,bits_per_raw_sample,channels,channel_layout:stream_tags=language',
-  '-of',
-  'json'
-]);
+const FFPROBE_SHOW_ENTRIES =
+  'stream=codec_type,codec_name,profile,width,height,pix_fmt,bits_per_raw_sample,channels,channel_layout:stream_tags=language:stream_disposition=default';
+
+function buildFfprobeArgs({ probeSize = '2M', analyzeDuration = '2M' } = {}) {
+  return [
+    '-v',
+    'error',
+    '-probesize',
+    probeSize,
+    '-analyzeduration',
+    analyzeDuration,
+    '-show_entries',
+    FFPROBE_SHOW_ENTRIES,
+    '-of',
+    'json'
+  ];
+}
+
+const FFPROBE_ARGS = Object.freeze(buildFfprobeArgs());
 
 function codecCacheKey(infoHash, filename) {
   return `${infoHash}:${filename || ''}`;
@@ -107,13 +114,20 @@ function parseFfprobeOutput(output) {
       const audioKey = `${codec}|${layout}|${language}`;
       if (seenAudio.has(audioKey) || audio.length >= MAX_AUDIO_STREAMS) continue;
       seenAudio.add(audioKey);
-      audio.push({
+      const track = {
         codec,
         profile: typeof stream.profile === 'string' ? stream.profile.trim() : '',
         channels: Number.isSafeInteger(channels) && channels > 0 ? channels : null,
         layout,
         language
-      });
+      };
+      // Keep the field absent for non-default tracks so existing consumers and
+      // cached entries stay compact; a truthy `default` marks the track the
+      // player will pick when it has no language preference of its own.
+      if (stream.disposition && Number(stream.disposition.default) === 1) {
+        track.default = true;
+      }
+      audio.push(track);
     }
   }
   if (!video && audio.length === 0) return null;
@@ -124,7 +138,8 @@ function runFfprobe({
   ffprobePath,
   url,
   timeoutMs,
-  spawnImpl = defaultSpawn
+  spawnImpl = defaultSpawn,
+  args = FFPROBE_ARGS
 }) {
   return new Promise((resolve) => {
     let child;
@@ -142,7 +157,7 @@ function runFfprobe({
     };
 
     try {
-      child = spawnImpl(ffprobePath, [...FFPROBE_ARGS, '-i', url], {
+      child = spawnImpl(ffprobePath, [...args, '-i', url], {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { PATH: process.env.PATH || '/usr/bin:/bin' }
       });
@@ -217,6 +232,8 @@ function runFfprobe({
 function createCodecProbe({
   internalUrl,
   ffprobePath = '/usr/bin/ffprobe',
+  probeSize = '2M',
+  analyzeDuration = '2M',
   waitMs = DEFAULT_WAIT_MS,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   metadataTimeoutMs = DEFAULT_METADATA_TIMEOUT_MS,
@@ -233,6 +250,7 @@ function createCodecProbe({
 } = {}) {
   const base = String(internalUrl || '').replace(/\/+$/, '');
   const maxConcurrency = Math.max(1, Number(concurrency) || 1);
+  const ffprobeArgs = buildFfprobeArgs({ probeSize, analyzeDuration });
   const cache = new Map();
   const inflight = new Map();
   const foregroundQueue = [];
@@ -330,7 +348,8 @@ function createCodecProbe({
       ffprobePath,
       url: buildProbeUrl(entry.infoHash, fileId),
       timeoutMs,
-      spawnImpl
+      spawnImpl,
+      args: ffprobeArgs
     });
     if (!result.ok) {
       logger?.debug?.('Codec probe ffprobe failed', {
@@ -513,6 +532,7 @@ function createCodecProbe({
 
 module.exports = {
   FFPROBE_ARGS,
+  buildFfprobeArgs,
   codecCacheKey,
   createCodecProbe,
   inferBitDepth,

@@ -797,6 +797,7 @@ function createStreamSources({
   logger,
   now = Date.now,
   sourceGraceMs = DEFAULT_SOURCE_GRACE_MS,
+  primaryWaitMs = 0,
   failureCooldownMs = DEFAULT_FAILURE_COOLDOWN_MS,
   titleFilterEnabled = true,
   allowedAudioLanguages = []
@@ -825,6 +826,11 @@ function createStreamSources({
     Number.isFinite(sourceGraceMs) && sourceGraceMs >= 0
       ? sourceGraceMs
       : DEFAULT_SOURCE_GRACE_MS;
+  // Without a caller deadline a single hung primary source used to block the
+  // whole listing until its own timeout (Torrentio defaults to 25 s). A
+  // positive primaryWaitMs bounds that phase; late results still fill caches.
+  const primaryWait =
+    Number.isFinite(primaryWaitMs) && primaryWaitMs > 0 ? primaryWaitMs : 0;
   const cooldownMs =
     Number.isFinite(failureCooldownMs) && failureCooldownMs >= 0
       ? failureCooldownMs
@@ -975,8 +981,26 @@ function createStreamSources({
 
     const primary = entries.filter((entry) => !entry.source.optional);
     const optional = entries.filter((entry) => entry.source.optional);
-    if (hardDeadline !== null) {
-      await waitUntil(primary, hardDeadline);
+    const primaryDeadline =
+      hardDeadline !== null
+        ? primaryWait > 0
+          ? Math.min(hardDeadline, current + primaryWait)
+          : hardDeadline
+        : primaryWait > 0
+          ? current + primaryWait
+          : null;
+    if (primaryDeadline !== null) {
+      await waitUntil(primary, primaryDeadline);
+      const pendingPrimary = primary.filter(
+        (entry) => entry.result === undefined
+      ).length;
+      if (pendingPrimary > 0) {
+        logger?.debug?.('Primary stream sources still pending after wait', {
+          type,
+          id,
+          pendingPrimary
+        });
+      }
     } else {
       await Promise.all(
         primary.map((entry) => entry.promise || Promise.resolve())

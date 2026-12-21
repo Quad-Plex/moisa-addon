@@ -81,6 +81,7 @@ function makeResolver(fetchImpl, overrides = {}) {
       overrides.fileCacheTtlMs === undefined
         ? 60_000
         : overrides.fileCacheTtlMs,
+    noPeerTimeoutMs: overrides.noPeerTimeoutMs,
     fetchImpl,
     logger: overrides.logger || silentLogger(),
     now: overrides.now,
@@ -323,6 +324,97 @@ test('resolveFileIdWithStatus returns the resolved id plus live peer status', as
   assert.equal(result.status.active_peers, 7);
   assert.equal(result.status.total_peers, 40);
   assert.equal(result.status.connected_seeders, 5);
+});
+
+test('resolveFileId stops early when a pending torrent has no peers', async () => {
+  let time = 0;
+  const resolver = makeResolver(
+    async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      if (payload.action === 'add') return jsonResponse({ status: 'ok' });
+      return jsonResponse({
+        file_stats: [],
+        active_peers: 0,
+        total_peers: 0,
+        connected_seeders: 0
+      });
+    },
+    {
+      resolveTimeoutMs: 100000,
+      noPeerTimeoutMs: 30,
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      }
+    }
+  );
+  const result = await resolver.resolveFileIdWithStatus('a'.repeat(40), '');
+  assert.equal(result.id, null);
+  assert.equal(result.timedOut, true);
+  assert.equal(result.noPeers, true);
+  assert.ok(time < 100000, `should stop before the full timeout, used ${time}ms`);
+});
+
+test('resolveFileId keeps waiting when a pending torrent has connected peers', async () => {
+  let time = 0;
+  let getCount = 0;
+  const resolver = makeResolver(
+    async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      if (payload.action === 'add') return jsonResponse({ status: 'ok' });
+      getCount += 1;
+      if (getCount < 4) {
+        return jsonResponse({
+          file_stats: [],
+          active_peers: 2,
+          total_peers: 4,
+          connected_seeders: 1
+        });
+      }
+      return jsonResponse({ file_stats: FILES });
+    },
+    {
+      resolveTimeoutMs: 100000,
+      noPeerTimeoutMs: 30,
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      }
+    }
+  );
+  const result = await resolver.resolveFileIdWithStatus('a'.repeat(40), '');
+  assert.equal(result.id, 2);
+});
+
+test('resolveFileId keeps waiting when a pending torrent reports only total peers', async () => {
+  let time = 0;
+  let getCount = 0;
+  const resolver = makeResolver(
+    async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      if (payload.action === 'add') return jsonResponse({ status: 'ok' });
+      getCount += 1;
+      if (getCount < 4) {
+        return jsonResponse({
+          file_stats: [],
+          active_peers: 0,
+          connected_seeders: 0,
+          total_peers: 7
+        });
+      }
+      return jsonResponse({ file_stats: FILES });
+    },
+    {
+      resolveTimeoutMs: 100000,
+      noPeerTimeoutMs: 30,
+      now: () => time,
+      sleep: async (ms) => {
+        time += ms;
+      }
+    }
+  );
+  const result = await resolver.resolveFileIdWithStatus('a'.repeat(40), '');
+  assert.equal(result.id, 2);
 });
 
 test('resolveFileIdWithStatus returns null id and last status when metadata times out', async () => {

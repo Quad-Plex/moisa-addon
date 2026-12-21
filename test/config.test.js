@@ -48,6 +48,7 @@ test('loadConfig returns validated defaults', () => {
     torrServerRequestTimeoutMs: 3000,
     torrServerPollIntervalMs: 100,
     torrServerResolveTimeoutMs: 8000,
+    torrServerNoPeerTimeoutMs: 0,
     torrServerPlayMetadataWaitMs: 22000,
     torrServerTrackerStatePath: undefined,
     ffprobePath: '/usr/bin/ffprobe',
@@ -55,6 +56,8 @@ test('loadConfig returns validated defaults', () => {
     codecProbeWaitMs: 3000,
     codecProbeTimeoutMs: 30000,
     codecProbeMetadataTimeoutMs: 15000,
+    codecProbeProbeSize: '2M',
+    codecProbeAnalyzeDuration: '2M',
     codecProbeConcurrency: 4,
     selfBaseUrl: undefined,
     streamLanguages: ['ger', 'eng'],
@@ -67,7 +70,9 @@ test('loadConfig returns validated defaults', () => {
     streamSizeDemotionGb: 0,
     streamMaxBitrateMbps: 0,
     streamDemoteVideoCodecs: [],
+    streamPreferSurround: false,
     streamSourceGraceMs: 2000,
+    streamPrimaryWaitMs: 10000,
     streamResultWaitMs: 10000,
     streamSortKeys: ['quality', 'seeders'],
     streamPrefetchCount: 1,
@@ -87,6 +92,17 @@ test('loadConfig returns validated defaults', () => {
     streamReadinessReadyResults: 1,
     streamReadinessMinBitrateMbps: 2,
     streamReadinessCodecProbeWaitMs: 3000,
+    streamReadinessReadySeconds: 0,
+    streamReadinessMaxProbes: 0,
+    streamReadinessReuseReady: true,
+    streamReadinessReuseMaxAgeMs: 600000,
+    streamReadinessReadyTtlMs: 1800000,
+    streamReadinessSlowTtlMs: 300000,
+    streamReadinessHeaderProbe: false,
+    streamReadinessHeaderProbeWaitMs: 3000,
+    streamReadinessShareBandwidth: false,
+    streamProbeUnknownLanguages: false,
+    streamUnknownProbeCount: 2,
     streamReadinessStatePath: undefined,
     streamTitleFilterEnabled: true,
     maxStreams: 10,
@@ -419,6 +435,45 @@ test('loadConfig rejects invalid values with ConfigError', () => {
       return true;
     });
   }
+});
+
+test('loadConfig parses probe window, readiness reuse and source wait overrides', () => {
+  const config = loadConfig({
+    CODEC_PROBE_PROBESIZE: '5m',
+    CODEC_PROBE_ANALYZEDURATION: '500K',
+    STREAM_PRIMARY_WAIT_MS: '4000',
+    TORRSERVER_NO_PEER_TIMEOUT_MS: '9000',
+    STREAM_READINESS_READY_SECONDS: '3',
+    STREAM_READINESS_MAX_PROBES: '6',
+    STREAM_READINESS_REUSE_READY: 'false',
+    STREAM_READINESS_READY_TTL_MS: '900000',
+    STREAM_READINESS_SLOW_TTL_MS: '120000',
+    STREAM_READINESS_HEADER_PROBE: 'true',
+    STREAM_READINESS_HEADER_PROBE_WAIT_MS: '2500',
+    STREAM_READINESS_SHARE_BANDWIDTH: 'true',
+    STREAM_PROBE_UNKNOWN_LANGUAGES: 'true',
+    STREAM_UNKNOWN_PROBE_COUNT: '1',
+    STREAM_PREFER_SURROUND: 'true'
+  });
+  assert.equal(config.codecProbeProbeSize, '5M');
+  assert.equal(config.codecProbeAnalyzeDuration, '500K');
+  assert.equal(config.streamPrimaryWaitMs, 4000);
+  assert.equal(config.torrServerNoPeerTimeoutMs, 9000);
+  assert.equal(config.streamReadinessReadySeconds, 3);
+  assert.equal(config.streamReadinessMaxProbes, 6);
+  assert.equal(config.streamReadinessReuseReady, false);
+  assert.equal(config.streamReadinessReadyTtlMs, 900000);
+  assert.equal(config.streamReadinessSlowTtlMs, 120000);
+  assert.equal(config.streamReadinessHeaderProbe, true);
+  assert.equal(config.streamReadinessHeaderProbeWaitMs, 2500);
+  assert.equal(config.streamReadinessShareBandwidth, true);
+  assert.equal(config.streamProbeUnknownLanguages, true);
+  assert.equal(config.streamUnknownProbeCount, 1);
+  assert.equal(config.streamPreferSurround, true);
+  assert.throws(
+    () => loadConfig({ CODEC_PROBE_PROBESIZE: 'lots' }),
+    ConfigError
+  );
 });
 
 test('loadConfig can disable Comet and Cinemeta and clear prefixes', () => {
