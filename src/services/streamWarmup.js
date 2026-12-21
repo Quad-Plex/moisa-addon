@@ -111,7 +111,7 @@ function createStreamWarmup({
     const requestedTimeoutMs = Number(callTimeoutMs);
     const effectiveCallTimeoutMs =
       Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs > 0
-        ? Math.min(requestedTimeoutMs, effectiveTimeoutMs)
+        ? requestedTimeoutMs
         : effectiveTimeoutMs;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), effectiveCallTimeoutMs);

@@ -1055,3 +1055,79 @@ test('tracker cache with zero TTL is not persisted or inserted', async () => {
   assert.equal(add.link, hash);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('whenResolvingIdle fires after an in-flight resolve job finishes', async () => {
+  let release;
+  const hash = 'c'.repeat(40);
+  const resolver = createTorrServerResolver({
+    internalUrl: 'http://127.0.0.1:8090',
+    requestTimeoutMs: 500,
+    pollIntervalMs: 10,
+    resolveTimeoutMs: 200,
+    fetchImpl: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      if (payload.action === 'get') {
+        return new Promise((resolve) => {
+          release = () =>
+            resolve(
+              jsonResponse({
+                file_stats: [{ id: 1, path: 'Movie.mkv' }],
+                active_peers: 2,
+                total_peers: 5,
+                connected_seeders: 1
+              })
+            );
+        });
+      }
+      return jsonResponse({ status: 'ok' });
+    },
+    logger: silentLogger()
+  });
+  const long = resolver.resolveFileIdWithStatus(hash, 'Movie.mkv', {
+    timeoutMs: 400
+  });
+  const short = await resolver.resolveFileIdWithStatus(hash, 'Movie.mkv', {
+    timeoutMs: 20
+  });
+  assert.equal(short.timedOut, true);
+  assert.equal(resolver.isResolvingHash(hash), true);
+  let idle = false;
+  const wait = new Promise((resolve) => {
+    const deferred = resolver.whenResolvingIdle(hash, () => {
+      idle = true;
+      resolve();
+    });
+    assert.equal(deferred, true);
+  });
+  release();
+  await long;
+  await wait;
+  assert.equal(idle, true);
+  assert.equal(resolver.isResolvingHash(hash), false);
+});
+
+test('a last waiter timing out cancels its shared resolve job', async () => {
+  const hash = 'd'.repeat(40);
+  const resolver = createTorrServerResolver({
+    internalUrl: 'http://127.0.0.1:8090',
+    requestTimeoutMs: 500,
+    pollIntervalMs: 10,
+    resolveTimeoutMs: 500,
+    fetchImpl: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      if (payload.action === 'get') {
+        return new Promise((resolve) => {
+          // Never resolves metadata; the job should be cancelled on timeout.
+          void resolve;
+        });
+      }
+      return jsonResponse({ status: 'ok' });
+    },
+    logger: silentLogger()
+  });
+  const result = await resolver.resolveFileIdWithStatus(hash, 'Movie.mkv', {
+    timeoutMs: 25
+  });
+  assert.equal(result.timedOut, true);
+  assert.equal(resolver.isResolvingHash(hash), false);
+});

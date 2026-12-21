@@ -20,15 +20,13 @@ const COMET_LANGUAGE_LINE_TEXT_REGEX = /[\p{L}\p{N}]/u;
  */
 function stripCometLanguageLine(description) {
   const lines = String(description || '').split(/\r?\n/);
-  if (lines.length <= 1) return description;
   const filtered = lines.filter((line) => {
     const trimmed = line.trim();
     if (!trimmed) return false;
     if (!COMET_LANGUAGE_LINE_EMOJI_REGEX.test(trimmed)) return true;
     return COMET_LANGUAGE_LINE_TEXT_REGEX.test(trimmed);
   });
-  const result = filtered.join('\n').trim();
-  return result || description;
+  return filtered.join('\n').trim();
 }
 
 function normalizeCometName(value) {

@@ -418,3 +418,33 @@ test('stream warmup reports actual received bytes and total size through onCompl
   assert.equal(ok, true);
   assert.deepEqual(completion, { received: 1024, totalBytes: 10000 });
 });
+
+test('stream warmup honors a longer per-call timeout than the legacy constructor timeout', async () => {
+  let abortedAt = null;
+  const started = Date.now();
+  const warmup = createStreamWarmup({
+    baseUrl: 'http://127.0.0.1:8090',
+    timeoutMs: 20,
+    fetchImpl: async (url, init) =>
+      new Promise((resolve, reject) => {
+        const fail = () => {
+          abortedAt = Date.now() - started;
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        };
+        if (init.signal.aborted) {
+          fail();
+          return;
+        }
+        init.signal.addEventListener('abort', fail, { once: true });
+      })
+  });
+  const ok = await warmup.warm({
+    infoHash: HASH,
+    filename: 'Movie.mkv',
+    index: 1,
+    bytes: 2048,
+    timeoutMs: 120
+  });
+  assert.equal(ok, false);
+  assert.ok(abortedAt !== null && abortedAt >= 90, `aborted at ${abortedAt}ms`);
+});

@@ -78,6 +78,9 @@ function normalizeMediaFusionStreams(streams) {
       behaviorHints,
       source: 'mediafusion'
     };
+    if (stream.fileIdx !== undefined && stream.fileIdx !== null) {
+      candidate.fileIdx = stream.fileIdx;
+    }
     const trackers = extractTrackerUrls(stream.sources);
     if (trackers.length > 0) {
       candidate.trackers = trackers;

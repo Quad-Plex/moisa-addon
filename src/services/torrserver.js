@@ -98,6 +98,7 @@ function createTorrServerResolver({
 }) {
   const base = String(internalUrl).replace(/\/+$/, '');
   const inflight = new Map();
+  const idleWaiters = new Map();
   const fileCache = new Map();
   const trackerCache = new Map();
 
@@ -628,6 +629,47 @@ function createTorrServerResolver({
     return result;
   }
 
+  function hasInflightHash(hash) {
+    const prefix = `${hash}:`;
+    for (const key of inflight.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  function notifyResolveIdle(infoHash) {
+    const hash = String(infoHash || '').trim().toLowerCase();
+    if (!hash || hasInflightHash(hash)) return;
+    const waiters = idleWaiters.get(hash);
+    if (!waiters) return;
+    idleWaiters.delete(hash);
+    for (const callback of waiters) {
+      try {
+        callback();
+      } catch {
+        // best-effort cleanup hook
+      }
+    }
+  }
+
+  function whenResolvingIdle(infoHash, callback) {
+    const hash = String(infoHash || '').trim().toLowerCase();
+    if (!hash || typeof callback !== 'function') return false;
+    if (!hasInflightHash(hash)) {
+      Promise.resolve()
+        .then(() => callback())
+        .catch(() => {});
+      return false;
+    }
+    let waiters = idleWaiters.get(hash);
+    if (!waiters) {
+      waiters = new Set();
+      idleWaiters.set(hash, waiters);
+    }
+    waiters.add(callback);
+    return true;
+  }
+
   function startResolveJob(key, infoHash, filename, timeoutMs) {
     const entry = {
       promise: null,
@@ -656,6 +698,7 @@ function createTorrServerResolver({
     const cleanup = () => {
       entry.finished = true;
       if (inflight.get(key) === entry) inflight.delete(key);
+      notifyResolveIdle(infoHash);
     };
     job.then(cleanup, cleanup);
     return entry;
@@ -805,12 +848,14 @@ function createTorrServerResolver({
       const cleanupExtended = () => {
         extended.finished = true;
         if (inflight.get(key) === extended) inflight.delete(key);
+        notifyResolveIdle(infoHash);
       };
       extendedPromise.then(cleanupExtended, cleanupExtended);
       entry = extended;
     }
 
     entry.waiters = (entry.waiters || 0) + 1;
+    let timedOut = false;
     try {
       if (signal && signal.aborted) {
         const aborted = {
@@ -822,10 +867,21 @@ function createTorrServerResolver({
         return attachSharedToken(aborted, entry?.statusBox);
       }
       if (!signal && waitTimeout >= entry.timeoutMs) return await entry.promise;
-      return await waitWithTimeout(entry.promise, waitTimeout, entry, signal);
+      const result = await waitWithTimeout(
+        entry.promise,
+        waitTimeout,
+        entry,
+        signal
+      );
+      if (result && result.timedOut === true) timedOut = true;
+      return result;
     } finally {
       entry.waiters = Math.max(0, (entry.waiters || 1) - 1);
-      if (signal && signal.aborted && entry.waiters === 0 && !entry.finished) {
+      if (
+        ((signal && signal.aborted) || timedOut) &&
+        entry.waiters === 0 &&
+        !entry.finished
+      ) {
         try {
           entry.controller?.abort();
         } catch {
@@ -835,6 +891,7 @@ function createTorrServerResolver({
           entry.releasePrior();
         }
         if (inflight.get(key) === entry) inflight.delete(key);
+        notifyResolveIdle(infoHash);
       }
     }
   }
@@ -864,11 +921,7 @@ function createTorrServerResolver({
   function isResolvingHash(infoHash) {
     const hash = String(infoHash || '').trim().toLowerCase();
     if (!hash) return false;
-    const prefix = `${hash}:`;
-    for (const key of inflight.keys()) {
-      if (key.startsWith(prefix)) return true;
-    }
-    return false;
+    return hasInflightHash(hash);
   }
 
   function hasCachedFileStats(infoHash) {
@@ -888,7 +941,8 @@ function createTorrServerResolver({
     rememberTrackers,
     rememberTrackersMany,
     resolveFileId,
-    resolveFileIdWithStatus
+    resolveFileIdWithStatus,
+    whenResolvingIdle
   };
 }
 

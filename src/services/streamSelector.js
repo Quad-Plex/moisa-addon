@@ -578,7 +578,7 @@ function parseQualityBreakdown(candidate) {
   const haystack = [name, title, filename, bingeGroup].join('\n');
 
   if (CAM_RELEASE_REGEX.test(haystack)) {
-    return { qualityScore: 0, resolutionTier: 0, sourceRank: 0 };
+    return { qualityScore: 0, resolutionTier: 0, sourceRank: 0, hdrRank: 0 };
   }
 
   let maxResolution = 0;

@@ -418,3 +418,47 @@ test('createApp enables MediaFusion as an optional third source and keeps its ne
     )
   );
 });
+
+test('createApp stays fail-open when the optional MediaFusion source fails', async () => {
+  const app = createApp({
+    env: {
+      LOG_LEVEL: 'silent',
+      COMET_ENABLED: 'false',
+      MEDIAFUSION_ENABLED: 'true',
+      MEDIAFUSION_BASE: 'https://mediafusion.example',
+      MEDIAFUSION_PATH_PREFIX: 'token123',
+      STREAM_PREFETCH_COUNT: '0',
+      STREAM_MAX_RESULTS: '10'
+    },
+    fetchImpl: async (url) => {
+      const requestUrl = String(url);
+      if (requestUrl.startsWith('https://torrentio.strem.fun/')) {
+        return jsonResponse({
+          streams: [
+            {
+              infoHash: 'a'.repeat(40),
+              name: 'Torrentio\n1080p',
+              title: 'Movie.2009.1080p.German\n👤 5 💾 4 GB\n🇩🇪',
+              behaviorHints: { filename: 'Movie.2009.1080p.German.mkv' }
+            }
+          ]
+        });
+      }
+      if (requestUrl.startsWith('https://mediafusion.example/')) {
+        throw new Error('MediaFusion unavailable');
+      }
+      if (requestUrl.startsWith('https://v3-cinemeta.strem.io/')) {
+        return jsonResponse({ meta: { name: 'Movie', year: '2009' } });
+      }
+      throw new Error(`unexpected fetch: ${requestUrl}`);
+    }
+  });
+
+  const result = await app.addon.handleStream({
+    type: 'movie',
+    id: 'tt1234567',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.ok(result.streams[0].url.includes('a'.repeat(40)));
+});

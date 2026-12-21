@@ -1378,6 +1378,95 @@ test('dedupeStreamCandidates collapses MediaFusion duplicates onto earlier sourc
   assert.equal(streams[1].source, 'mediafusion');
 });
 
+test('dedupeStreamCandidates keeps MediaFusion-only multi-file rows and fills missing hints', () => {
+  const hash = 'c'.repeat(40);
+  const multiFile = dedupeStreamCandidates([
+    {
+      name: 'MediaFusion\n1080p',
+      title: '📄 Film.Part.1.mkv\n🌐 German',
+      infoHash: hash,
+      source: 'mediafusion',
+      behaviorHints: { filename: 'Film.Part.1.mkv' }
+    },
+    {
+      name: 'MediaFusion\n1080p',
+      title: '📄 Film.Part.2.mkv\n🌐 German',
+      infoHash: hash,
+      source: 'mediafusion',
+      behaviorHints: { filename: 'Film.Part.2.mkv' }
+    }
+  ]);
+  assert.equal(multiFile.streams.length, 2);
+  assert.deepEqual(
+    multiFile.streams.map((stream) => stream.behaviorHints.filename),
+    ['Film.Part.1.mkv', 'Film.Part.2.mkv']
+  );
+
+  const emptyHintHash = 'd'.repeat(40);
+  const filled = dedupeStreamCandidates([
+    {
+      name: 'Torrentio',
+      title: 'Movie.2009.German',
+      infoHash: emptyHintHash,
+      behaviorHints: {},
+      sources: ['dht:' + emptyHintHash]
+    },
+    {
+      name: 'MediaFusion\n1080p',
+      title: '📄 Movie.2009.German.mkv\n📦 4 GB\n🌐 German',
+      infoHash: emptyHintHash,
+      source: 'mediafusion',
+      behaviorHints: {
+        filename: 'Movie.2009.German.mkv',
+        videoSize: 4 * 1024 ** 3
+      },
+      fileIdx: 1,
+      trackers: ['udp://tracker.opentrackr.org:1337/announce']
+    }
+  ]);
+  assert.equal(filled.streams.length, 1);
+  assert.equal(filled.streams[0].name, 'Torrentio');
+  assert.equal(filled.streams[0].behaviorHints.filename, 'Movie.2009.German.mkv');
+  assert.equal(filled.streams[0].behaviorHints.videoSize, 4 * 1024 ** 3);
+  assert.equal(filled.streams[0].fileIdx, 1);
+  assert.deepEqual(filled.streams[0].trackers, [
+    'udp://tracker.opentrackr.org:1337/announce'
+  ]);
+});
+
+test('dedupeStreamCandidates merges duplicate trackers onto the matching multi-file candidate', () => {
+  const hash = 'e'.repeat(40);
+  const trackerA = 'udp://tracker.a.example:6969/announce';
+  const trackerB = 'udp://tracker.b.example:6969/announce';
+  const { streams } = dedupeStreamCandidates([
+    {
+      name: 'Torrentio',
+      title: 'Movie CD1',
+      infoHash: hash,
+      behaviorHints: { filename: 'Movie.CD1.mkv' }
+    },
+    {
+      name: 'Torrentio',
+      title: 'Movie CD2',
+      infoHash: hash,
+      behaviorHints: { filename: 'Movie.CD2.mkv' }
+    },
+    {
+      name: 'Comet',
+      title: 'Movie CD2 duplicate',
+      infoHash: hash,
+      behaviorHints: { filename: 'Movie.CD2.mkv' },
+      trackers: [trackerB]
+    }
+  ]);
+  assert.equal(streams.length, 2);
+  assert.equal(streams[0].behaviorHints.filename, 'Movie.CD1.mkv');
+  assert.equal(streams[1].behaviorHints.filename, 'Movie.CD2.mkv');
+  assert.equal(streams[0].trackers, undefined);
+  assert.deepEqual(streams[1].trackers, [trackerB]);
+  assert.notEqual(trackerA, trackerB);
+});
+
 test('dedupeStreamCandidates preserves trackers supplied by a later duplicate source', () => {
   const hash = 'a'.repeat(40);
   const primary = {

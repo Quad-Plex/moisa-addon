@@ -6,6 +6,7 @@ const {
   detectAudioLanguages,
   isHeavyRemuxCandidate,
   normalizeVideoCodec,
+  parseQualityBreakdown,
   parseQualityScore,
   parseSeederInfo,
   parseVideoCodec,
@@ -1798,4 +1799,17 @@ test('detectAudioLanguages handles many-audio-track releases and ignores DEU Tra
   );
   // The explicit GER audio tag still counts; only the transfer tag is ignored.
   assert.equal(germanTransferTag.languages.has('ger'), true);
+});
+
+test('parseQualityBreakdown returns hdrRank 0 for CAM releases', () => {
+  assert.deepEqual(
+    parseQualityBreakdown(
+      candidate({
+        name: 'Torrentio\n4k HDCAM',
+        title: 'Movie.2024.2160p.HDCAM\n👤 5',
+        behaviorHints: {}
+      })
+    ),
+    { qualityScore: 0, resolutionTier: 0, sourceRank: 0, hdrRank: 0 }
+  );
 });

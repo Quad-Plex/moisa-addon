@@ -5,8 +5,8 @@
 ## Moisa – Stremio addon for TorrServer
 
 Moisa is a small self-hosted Stremio addon that takes torrent stream
-candidates from Torrentio and Comet and points playback at a TorrServer
-instance you control. Playback uses your own TorrServer for buffering, metadata, and 4K
+candidates from Torrentio, Comet and optional MediaFusion and points playback
+at a TorrServer instance you control. Playback uses your own TorrServer for buffering, metadata, and 4K
 streaming.
 
 This is the `Quad-Plex/moisa-addon` fork of
@@ -53,12 +53,14 @@ This is the `Quad-Plex/moisa-addon` fork of
   collapses all remaining metadata lines (Comet's emoji `📹`/`⭐`/`🏷️`/`💾`
   rows) into one long ` | `-separated line, and appends the Audio/Codec line
   last, so every stream uses at most three lines.
-- **Second source and dedupe union:** Torrentio and Comet are queried in
-  parallel (failures of one do not block the other), merged in source order,
-  and deduplicated by infoHash + normalized filename before selection. Movie
-  rows are cross-checked against cached Cinemeta year/title metadata (Comet
-  year validation plus title/original/alias matching for both sources) to drop
-  cross-mapped wrong films. Bilingual/localized titles keep Latin title tokens
+- **Source union and dedupe:** Torrentio, Comet and optional MediaFusion are
+  queried in parallel (failures of one do not block the others), merged in
+  source order, and deduplicated by infoHash + normalized filename before
+  selection (MediaFusion duplicates collapse onto Torrentio/Comet candidates
+  with more reliable filenames, while MediaFusion-only multi-file torrents keep
+  their distinct files). Movie rows are cross-checked against cached Cinemeta
+  year/title metadata (year validation plus title/original/alias matching for
+  all sources) to drop cross-mapped wrong films. Bilingual/localized titles keep Latin title tokens
   after a non-Latin prefix so e.g. Chinese+CJK titles with an embedded English
   release name are not falsely filtered. Comet rows whose title/filename carry
   conflicting wrong years are rejected by the year check instead of slipping
@@ -173,14 +175,14 @@ This is the `Quad-Plex/moisa-addon` fork of
 
 ### Features
 
-- Fetches Torrentio and Comet stream candidates in parallel, deduplicates them by infoHash + normalized filename (Torrentio wins exact duplicates), validates movie year/title against cached Cinemeta metadata for both sources (year/identity filter rejects wrong-model IMDb IDs and conflicting Part/Partie sequel markers, disables ±1 tolerance when the expected title has a part marker, and applies to Torrentio rows as well as Comet; title/original/alias matching remains fail-open), and returns Stremio `/play` proxy URLs. Uppercase `DE`/`EN` prose inside all-caps titles and lone flags on French `MULTi VFF/VFQ/VOSTFR` releases no longer count as German/English audio; French markers classify the row as other-language when no explicit audio text exists. Comet rows without a seeder count are treated as unknown rather than zero; explicit zero-seeder rows still honor `STREAM_MIN_SEEDERS`.
+- Fetches Torrentio, Comet and optional MediaFusion stream candidates in parallel, deduplicates them by infoHash + normalized filename (Torrentio wins exact duplicates; MediaFusion duplicates collapse onto earlier Torrentio/Comet candidates with more reliable filenames), validates movie year/title against cached Cinemeta metadata for all sources (year/identity filter rejects wrong-model IMDb IDs and conflicting Part/Partie sequel markers, disables ±1 tolerance when the expected title has a part marker, and applies to Torrentio rows as well as Comet; title/original/alias matching remains fail-open), and returns Stremio `/play` proxy URLs. Uppercase `DE`/`EN` prose inside all-caps titles and lone flags on French `MULTi VFF/VFQ/VOSTFR` releases no longer count as German/English audio; French markers classify the row as other-language when no explicit audio text exists. Comet rows without a seeder count are treated as unknown rather than zero; explicit zero-seeder rows still honor `STREAM_MIN_SEEDERS`.
 - Resolves the exact video file in TorrServer via its `file_stats` metadata,
   avoiding subtitle/readme mix-ups in multi-file torrents. Resolved
   `file_stats` are cached per torrent hash for up to 60 seconds (bounded to
   200 entries) and reused across `/play`/prefetch lookups, including multiple
   filenames of a multi-episode pack; TorrServer errors/missing lookups
   invalidate the entry.
-- Caches valid Torrentio and Comet responses in memory for 5 minutes by default,
+- Caches valid Torrentio, Comet and optional MediaFusion responses in memory for 5 minutes by default,
   each bounded by entry count, byte budget (32 MiB), and concurrent upstream
   requests (32 per process; Comet has its own cache/concurrency budget). Expired
   entries are served stale for up to 30 minutes while one background refresh
@@ -323,7 +325,7 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_SIZE_DEMOTION_GB` | `0` (disabled) | Optional size threshold in GB. Parsed-size streams above it (Torrentio/Comet `💾 … GB` or `behaviorHints.videoSize`) are demoted below smaller candidates, not dropped (`0-100000`). Used when `STREAM_MAX_BITRATE_MBPS` cannot estimate a movie bitrate (no Cinemeta runtime) and for series. |
 | `STREAM_MAX_BITRATE_MBPS` | `0` (disabled) | Optional estimated-bitrate budget in Mbps for movies (`0-1000`). Computed from parsed file size and Cinemeta runtime; streams above it are demoted (never dropped) below playable candidates, e.g. `30` demotes 60 Mbps 4K remuxes on a ~60 Mbps link. |
 | `STREAM_DEMOTE_VIDEO_CODECS` | empty (disabled) | Comma-separated video codecs to demote below compatible encodes (`av1`, `vc1`, `hevc`, `h264`, `vp9`, `mpeg2`, `mpeg4`; aliases like `vc-1`, `x265`, `x264` accepted). Title/filename heuristics are used before probing; probed codec results override them and trigger reselection. |
-| `STREAM_SOURCE_GRACE_MS` | `2000` | Maximum wait for optional Comet/Cinemeta after primary Torrentio settles when `STREAM_RESULT_WAIT_MS=0` (`100-30000`). Slow optional results continue in the background and cache for the next request; failed sources skip for a 30 s cooldown. With a result wait budget the caller's absolute deadline caps primary, optional and metadata waits; a hanging optional source may consume the remaining budget, leaving less time for probing. |
+| `STREAM_SOURCE_GRACE_MS` | `2000` | Maximum wait for optional Comet/MediaFusion/Cinemeta after primary Torrentio settles when `STREAM_RESULT_WAIT_MS=0` (`100-30000`). Slow optional results continue in the background and cache for the next request; failed sources skip for a 30 s cooldown. With a result wait budget the caller's absolute deadline caps primary, optional and metadata waits; a hanging optional source may consume the remaining budget, leaving less time for probing. |
 | `STREAM_RESULT_WAIT_MS` | `10000` | Total `/stream` wait budget from request start (`0-30000`; `0` disables and uses legacy `CODEC_PROBE_WAIT_MS` top-only wait + background rest). When non-zero, primary/optional source and metadata waits are capped at the deadline, all selected streams are probed within the remaining budget (top foreground, rest background queue), probed promotions/foreign filtering trigger reselection and backfilled candidates are probed within the same budget; returns early when probes settle. |
 | `STREAM_SORT_KEYS` | `quality,seeders` | Ordered sort keys within each language group and feasibility tier; supported keys are `quality` and `seeders` (e.g. `seeders,quality` to prioritize reliable swarms first) |
 | `STREAM_MAX_RESULTS` | `10` | Maximum streams returned per request (`1-100`); legacy `MAX_STREAMS` is accepted as an alias when `STREAM_MAX_RESULTS` is empty/unset (the bundled Compose file forwards both) |
@@ -451,7 +453,7 @@ Multi Audio `MULTi` rows.
 
 ### Behaviour and safety
 
-- `/stream/:type/:id.json` asks Torrentio and Comet for candidates in parallel, merges/dedupes them (Torrentio preferred on exact duplicates), applies Cinemeta year validation to Comet movies and a fail-open title/original/alias filter to all movie rows (retaining explicit configured-language localized rows as demoted fallbacks; logging a warning and returning empty if every row is filtered), and returns stream
+- `/stream/:type/:id.json` asks Torrentio, Comet and optional MediaFusion for candidates in parallel, merges/dedupes them (Torrentio preferred on exact duplicates; MediaFusion duplicates keep Torrentio/Comet filenames), applies Cinemeta year validation to movie rows and a fail-open title/original/alias filter to all movie rows (retaining explicit configured-language localized rows as demoted fallbacks; logging a warning and returning empty if every row is filtered), and returns stream
   entries whose URL points back to Moisa (`/play?...`). The redirect to
   TorrServer happens on playback. After a successful `GET /stream`, Moisa
   starts a background lookup/add (`POST /torrents` `get`/`add`, same resolver)
@@ -487,7 +489,7 @@ Multi Audio `MULTi` rows.
   background and render `Codec: probing` until cached for the next listing
   (queue-full entries also render probing, not unavailable). ffprobe requests
   audio `language` tags alongside codecs: parsed audio rows are deduplicated by
-  codec/layout/language and capped at 16 unique entries. Successful codecs and
+  codec/layout/language and capped at 64 unique entries. Successful codecs and
   actual track languages are cached per `infoHash:filename` for 7 days (max
   500 entries); metadata that times out is cached as `pending` for 5 seconds
   and retried, while real ffprobe/spawn failures are cached for 60 seconds and
@@ -511,7 +513,7 @@ Multi Audio `MULTi` rows.
   response, with the next eligible candidate backfilling the result list (the
   selection cache is invalidated when a candidate's unhealthy/slow state or
   cached codec/probed language changes), rather than trusting a stale seeder
-  count forever. Torrentio and Comet each have their own cache/cooldown; a failed source is skipped for a 30s cooldown and never blocks the other. Transport errors are not
+  count forever. Torrentio, Comet and optional MediaFusion each have their own cache/cooldown; a failed source is skipped for a 30s cooldown and never blocks the others. Transport errors are not
   treated as dead swarms. Ordinary health entries expire after 5 minutes;
   confirmed dead entries stay filtered for 6 hours (the original dead timestamp
   is kept on repeated no-peer retries instead of sliding forward) so an
@@ -738,7 +740,7 @@ sequenceDiagram
     participant U as User
     participant S as Stremio
     participant M as Moisa Addon
-    participant T as Torrentio + Comet APIs
+    participant T as Torrentio + Comet + MediaFusion APIs
     participant C as Cinemeta (year/title)
     participant R as TorrServer
 

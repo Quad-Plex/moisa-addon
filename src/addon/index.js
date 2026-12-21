@@ -50,7 +50,7 @@ const MANIFEST = Object.freeze({
   version: pkg.version,
   name: 'Moisa',
   description:
-    'Stremio addon that resolves Torrentio and Comet streams through TorrServer with filename-based file selection and caching.',
+    'Stremio addon that resolves Torrentio, Comet and optional MediaFusion streams through TorrServer with filename-based file selection and caching.',
   resources: ['stream'],
   types: ['movie', 'series'],
   idPrefixes: ['tt'],
@@ -184,8 +184,23 @@ function orderProbedAudioLanguages(languages, configuredLanguages) {
   return ordered;
 }
 
+function probedAudioUntagged(codec) {
+  if (
+    !codec ||
+    codec.status !== 'ok' ||
+    !Array.isArray(codec.audio) ||
+    codec.audio.length === 0
+  ) {
+    return false;
+  }
+  return codec.audio.some(
+    (stream) => !normalizeAudioLanguageTag(stream && stream.language)
+  );
+}
+
 function formatAudioLine(candidate, codec, options = {}) {
   const probed = probedAudioLanguageInfo(codec);
+  const hasUntaggedProbedAudio = probedAudioUntagged(codec);
   if (probed) {
     const labels = [];
     const ordered = orderProbedAudioLanguages(
@@ -197,10 +212,11 @@ function formatAudioLine(candidate, codec, options = {}) {
       if (label && !labels.includes(label)) labels.push(label);
     }
     if (labels.length > 0) {
-      const shown =
+      let shown =
         labels.length > MAX_AUDIO_LANGUAGE_LABELS
           ? `${labels.slice(0, MAX_AUDIO_LANGUAGE_LABELS).join(' / ')} (+${labels.length - MAX_AUDIO_LANGUAGE_LABELS})`
           : labels.join(' / ');
+      if (hasUntaggedProbedAudio) shown += ' (untagged tracks)';
       return `Audio: ${shown}${formatCodecSummary(codec)}`;
     }
   }
@@ -229,11 +245,11 @@ function formatAudioLine(candidate, codec, options = {}) {
   }
   const base =
     labels.length > 0
-      ? `Audio: ${labels.join(' / ')}`
+      ? `Audio: ${labels.join(' / ')}${hasUntaggedProbedAudio ? ' (probe untagged)' : ''}`
       : inferredLabel
-        ? `Audio: ${inferredLabel} (inferred)`
+        ? `Audio: ${inferredLabel} (inferred${hasUntaggedProbedAudio ? '; probe untagged' : ''})`
         : detected.hasSignal
-          ? 'Audio: 🌐 Other'
+          ? `Audio: 🌐 Other${hasUntaggedProbedAudio ? ' (probe untagged)' : ''}`
           : 'Audio: ❓ Unknown';
   return `${base}${formatCodecSummary(codec)}`;
 }
@@ -1398,8 +1414,13 @@ function createAddon({
         ? lookupProbedLanguageInfo(infoHash, filename, null)
         : null;
     if (probed && Array.isArray(probed.languages) && probed.languages.length > 0) {
+      const canonical = new Set(
+        probed.languages
+          .map((language) => canonicalAudioLanguageTag(language))
+          .filter(Boolean)
+      );
       const probedRank = config.streamLanguages.findIndex((language) =>
-        probed.languages.includes(language)
+        canonical.has(language)
       );
       if (probedRank !== -1) return probedRank;
       if (probed.complete) return config.streamLanguages.length;
@@ -1425,18 +1446,28 @@ function createAddon({
     const seeds = seedInfo.known ? Math.max(0, seedInfo.count) : 0;
     // Raw seed counts are noisy and linear weighting lets tiny, heavily seeded
     // encodes permanently crowd out 4K/5.1 releases. Compress the seeder term
-    // and strongly prefer higher resolution/source quality (matching the
-    // selector's quality-first order) so a dead 480p DVDRip with inflated
-    // seeder counts cannot crowd out a healthy 1080p/4K German stream; bitrate
-    // remains a feasibility preference rather than a hard quality veto.
+    // and use a resolution-first probe priority (resolution tier dominates,
+    // HDR boosts, source rank is weighted lightly) so a dead 480p DVDRip with
+    // inflated seeder counts cannot crowd out a healthy 1080p/4K German
+    // stream and a no-source-token 1080p stream with more seeds/bitrate is not
+    // buried behind a 1-seed BluRay row; bitrate remains a feasibility
+    // preference rather than a hard quality veto. This intentionally differs
+    // slightly from the selector's final qualityScore weights.
     const seedWeight = Math.log2(2 + seeds);
     const unknownSeedWeight = seedInfo.known ? 1 : 0.35;
     const breakdown = parseQualityBreakdown(candidate);
+    const resolutionTier = Number.isFinite(breakdown?.resolutionTier)
+      ? breakdown.resolutionTier
+      : 0;
+    const sourceRank = Number.isFinite(breakdown?.sourceRank)
+      ? breakdown.sourceRank
+      : 0;
+    const hdrRank = Number.isFinite(breakdown?.hdrRank)
+      ? breakdown.hdrRank
+      : 0;
     const quality = Math.max(
       1,
-      breakdown.resolutionTier * 100 +
-        breakdown.sourceRank * 2 +
-        breakdown.hdrRank * 10
+      resolutionTier * 100 + sourceRank * 2 + hdrRank * 10
     );
     const qualityWeight = Math.pow(quality, 3);
     const sizeBytes = parseSizeBytes(candidate);
@@ -1689,19 +1720,30 @@ function createAddon({
       ) {
         return;
       }
-      task.cleanupAttempted = true;
       const hash = task.infoHash;
-      if (!hash || isHashRecentlyServed(hash)) return;
-      if ((activeProbeLookups.get(hash) || 0) > 0) return;
-      if (
-        typeof torrServer.isResolvingHash === 'function' &&
-        torrServer.isResolvingHash(hash)
-      ) {
-        return;
-      }
-      Promise.resolve()
-        .then(() => torrServer.dropTorrent(hash))
-        .catch(() => {});
+      const tryDrop = () => {
+        if (!hash || task.ready || task.cleanupAttempted) return;
+        if (isHashRecentlyServed(hash)) return;
+        if ((activeProbeLookups.get(hash) || 0) > 0) return;
+        if (
+          typeof torrServer.isResolvingHash === 'function' &&
+          torrServer.isResolvingHash(hash)
+        ) {
+          // A shared metadata job can outlive this probe's shorter metadata
+          // timeout. Defer the drop until the hash stops resolving instead of
+          // permanently skipping cleanup; mocks without the hook keep the
+          // legacy skip behavior.
+          if (typeof torrServer.whenResolvingIdle === 'function') {
+            torrServer.whenResolvingIdle(hash, tryDrop);
+          }
+          return;
+        }
+        task.cleanupAttempted = true;
+        Promise.resolve()
+          .then(() => torrServer.dropTorrent(hash))
+          .catch(() => {});
+      };
+      tryDrop();
     };
 
     const requestProbeCleanup = (task) => {
@@ -1771,7 +1813,7 @@ function createAddon({
           task.failureReason === 'short_response' ||
           task.failureReason === 'warm_failed' ||
           task.failureReason === 'metadata_failed';
-        if (reason === 'deadline' || reason === 'exhausted' || failed) {
+        if (failed) {
           readinessUpdates.push({
             key: task.key,
             status: 'slow',
@@ -1872,7 +1914,7 @@ function createAddon({
         closeGate('deadline');
         return;
       }
-      if (readyTasks.size < maxReadyResults) refillDuringGrace();
+      refillDuringGrace();
       let target = now();
       if (pendingPreferredExists()) {
         target = Math.max(target, preferredGraceDeadline);
@@ -1902,13 +1944,8 @@ function createAddon({
     };
 
     const refillDuringGrace = () => {
-      if (
-        gateClosed ||
-        readyTasks.size === 0 ||
-        readyTasks.size >= maxReadyResults
-      ) {
-        return;
-      }
+      if (gateClosed || readyTasks.size === 0) return;
+      const atCapacity = readyTasks.size >= maxReadyResults;
       let readyTier = Infinity;
       for (const task of readyTasks.values()) {
         if (task.tier < readyTier) readyTier = task.tier;
@@ -1924,6 +1961,7 @@ function createAddon({
         const preferredIndex = queue.findIndex(
           (entry) => entry.languageRank < bestRank
         );
+        if (atCapacity && preferredIndex < 0) break;
         const entry =
           preferredIndex >= 0
             ? queue.splice(preferredIndex, 1)[0]

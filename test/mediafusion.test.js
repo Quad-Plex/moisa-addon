@@ -31,6 +31,7 @@ test('normalizeMediaFusionStreams keeps torrent entries, maps description and pr
       description:
         '📺 BluRay REMUX 🎞️ hevc\n📦 75.20 GB 👤 1\n🌐 English + German + Russian + Ukrainian\n🔗 52BT',
       infoHash: HASH.toUpperCase(),
+      fileIdx: 2,
       behaviorHints: {
         filename:
           'Гарри Поттер и узник Азкабана --Harry Potter and the Prisoner of Azkaban.2004.HEVC.Remux.mkv',
@@ -63,6 +64,7 @@ test('normalizeMediaFusionStreams keeps torrent entries, maps description and pr
   assert.equal(candidate.infoHash, HASH);
   assert.equal(candidate.name, 'MediaFusion\n2160p');
   assert.equal(candidate.source, 'mediafusion');
+  assert.equal(candidate.fileIdx, 2);
   assert.match(candidate.title, /^📄 Гарри Поттер/);
   assert.match(candidate.title, /🌐 English \+ German \+ Russian \+ Ukrainian/);
   assert.equal(

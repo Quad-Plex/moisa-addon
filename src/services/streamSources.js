@@ -159,8 +159,46 @@ function mergeTrackerFields(primary, donor) {
  */
 function dedupeStreamCandidates(candidates) {
   const streams = [];
+  // Map infoHash -> array of entries (one per distinct file of a multi-file
+  // torrent) so duplicate trackers are merged onto the matching file instead
+  // of the first file of that hash.
   const seen = new Map();
   let dedupedCount = 0;
+
+  const sourceOf = (candidate) =>
+    typeof candidate?.source === 'string'
+      ? candidate.source.toLowerCase()
+      : '';
+
+  const addEntry = (hash, candidate, fileKey) => {
+    const index = streams.length;
+    const entry = {
+      index,
+      candidate,
+      keys: new Set(fileKey === null ? [] : [fileKey]),
+      hadEmpty: fileKey === null,
+      source: sourceOf(candidate)
+    };
+    streams.push(candidate);
+    const entries = seen.get(hash);
+    if (entries) entries.push(entry);
+    else seen.set(hash, [entry]);
+    return entry;
+  };
+
+  const mergeIntoCandidate = (
+    entry,
+    candidate,
+    { includeHints = false } = {}
+  ) => {
+    let merged = entry.candidate;
+    if (includeHints) merged = mergeFilenameHints(merged, candidate);
+    if (Array.isArray(candidate.trackers) || Array.isArray(candidate.sources)) {
+      merged = mergeTrackerFields(merged, candidate);
+    }
+    streams[entry.index] = merged;
+    entry.candidate = merged;
+  };
 
   for (const candidate of candidates) {
     if (!candidate || typeof candidate !== 'object') continue;
@@ -170,69 +208,73 @@ function dedupeStreamCandidates(candidates) {
       continue;
     }
     const fileKey = normalizeFileKey(candidate);
-    const existing = seen.get(hash);
-    if (!existing) {
-      const index = streams.length;
-      seen.set(hash, {
-        index,
-        candidate,
-        keys: new Set(fileKey === null ? [] : [fileKey]),
-        hadEmpty: fileKey === null
-      });
-      streams.push(candidate);
+    const source = sourceOf(candidate);
+    const entries = seen.get(hash);
+    if (!entries || entries.length === 0) {
+      addEntry(hash, candidate, fileKey);
       continue;
     }
 
-    if (
-      typeof candidate.source === 'string' &&
-      candidate.source.toLowerCase() === 'mediafusion'
-    ) {
+    if (source === 'mediafusion') {
       // MediaFusion's behaviorHints.filename is often the torrent display
       // name/truncated title rather than the exact video filename, and most of
-      // its rows duplicate Torrentio/Comet. Keep the earlier source's more
-      // reliable filename for an existing hash and only merge its trackers;
-      // MediaFusion contributes torrents that Torrentio/Comet do not have.
-      if (Array.isArray(candidate.trackers) || Array.isArray(candidate.sources)) {
-        const merged = mergeTrackerFields(existing.candidate, candidate);
-        streams[existing.index] = merged;
-        existing.candidate = merged;
+      // its rows duplicate Torrentio/Comet. Collapse MediaFusion duplicates
+      // onto an earlier non-MediaFusion candidate (preferring a matching file
+      // key, then an entry that still lacks filename hints), preserving the
+      // earlier source's filename while filling missing hints and merging
+      // trackers. A MediaFusion-only hash keeps distinct files (multi-file
+      // torrents) via the normal matching path below.
+      const earlier = entries.filter((entry) => entry.source !== 'mediafusion');
+      if (earlier.length > 0) {
+        let target = null;
+        if (fileKey !== null) {
+          target =
+            earlier.find((entry) =>
+              [...entry.keys].some((key) => fileKeysMatch(key, fileKey))
+            ) || null;
+        }
+        if (!target) {
+          target = earlier.find((entry) => entry.hadEmpty) || earlier[0];
+        }
+        mergeIntoCandidate(target, candidate, { includeHints: true });
+        if (target.hadEmpty && fileKey !== null) {
+          target.hadEmpty = false;
+          target.keys.add(fileKey);
+        }
+        dedupedCount += 1;
+        continue;
       }
-      dedupedCount += 1;
-      continue;
     }
 
     if (fileKey === null) {
-      if (Array.isArray(candidate.trackers) || Array.isArray(candidate.sources)) {
-        const merged = mergeTrackerFields(existing.candidate, candidate);
-        streams[existing.index] = merged;
-        existing.candidate = merged;
-      }
+      const target = entries.find((entry) => entry.hadEmpty) || entries[0];
+      mergeIntoCandidate(target, candidate);
       dedupedCount += 1;
       continue;
     }
-    if (existing.hadEmpty) {
+
+    const emptyEntry = entries.find((entry) => entry.hadEmpty);
+    if (emptyEntry) {
       // Keep the first source's preferred metadata/language evidence and only
       // add the more specific filename/size hints from the duplicate.
-      const merged = mergeFilenameHints(existing.candidate, candidate);
-      streams[existing.index] = merged;
-      existing.candidate = merged;
-      existing.hadEmpty = false;
-      existing.keys.add(fileKey);
+      mergeIntoCandidate(emptyEntry, candidate, { includeHints: true });
+      emptyEntry.hadEmpty = false;
+      emptyEntry.keys.add(fileKey);
       dedupedCount += 1;
       continue;
     }
-    if ([...existing.keys].some((key) => fileKeysMatch(key, fileKey))) {
-      if (Array.isArray(candidate.trackers) || Array.isArray(candidate.sources)) {
-        const merged = mergeTrackerFields(existing.candidate, candidate);
-        streams[existing.index] = merged;
-        existing.candidate = merged;
-      }
+
+    const match = entries.find((entry) =>
+      [...entry.keys].some((key) => fileKeysMatch(key, fileKey))
+    );
+    if (match) {
+      mergeIntoCandidate(match, candidate);
       dedupedCount += 1;
       continue;
     }
+
     // Same torrent, different file (e.g. multi-episode/CD1-CD2 pack) -> keep.
-    existing.keys.add(fileKey);
-    streams.push(candidate);
+    addEntry(hash, candidate, fileKey);
   }
 
   return { streams, dedupedCount };

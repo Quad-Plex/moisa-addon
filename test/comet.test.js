@@ -201,6 +201,35 @@ test('normalizeCometStreams strips Comet emoji language lines that mislabel fore
   assert.equal(explicit.languages.has('eng'), true);
 });
 
+test('stripCometLanguageLine removes single-line emoji language lines too', () => {
+  const streams = normalizeCometStreams([
+    {
+      name: '[TORRENT🧲] Comet 1080p',
+      description: '🇩🇪',
+      infoHash: HASH,
+      behaviorHints: { filename: 'Movie.mkv' }
+    },
+    {
+      name: '[TORRENT🧲] Comet 1080p',
+      description: '🌎/🇩🇪',
+      infoHash: 'b'.repeat(40),
+      behaviorHints: { filename: 'Movie2.mkv' }
+    },
+    {
+      name: '[TORRENT🧲] Comet 1080p',
+      title: '🇩🇪',
+      infoHash: 'c'.repeat(40),
+      behaviorHints: { filename: 'Movie3.mkv' }
+    }
+  ]);
+  assert.equal(streams.length, 3);
+  for (const stream of streams) {
+    assert.equal(stream.title.includes('🇩🇪'), false);
+    const detected = detectAudioLanguages(stream);
+    assert.equal(detected.languages.has('ger'), false);
+  }
+});
+
 test('normalizeCometStreams preserves tracker lists for TorrServer magnet adds', () => {
   const streams = normalizeCometStreams([
     {
