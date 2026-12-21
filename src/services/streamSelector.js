@@ -40,7 +40,9 @@ const SHORT_CODE_BRACKET_REGEX = /\[\s*[A-Z]{2}(?:\s*[-/,]\s*[A-Z]{2})*\s*\]/g;
 const BRACKET_CODE_REGEX =
   /\[\s*([A-Za-z]{2,3}(?:\s*[-/,]\s*[A-Za-z]{2,3})*)\s*\]/g;
 const CAM_RELEASE_REGEX =
-  /(?:^|[^a-z0-9])(?:cam|hdcam|ts|telesync|scr|screener|dvdscr|hdts|hdtc)(?:[-. ]?rip)?(?:[^a-z0-9]|$)/i;
+  /(?:^|[^a-z0-9])(?:cam|hdcam|ts|telecine|telesync|scr|screener|dvdscr|hdts|hdtc)(?:[-. ]?rip)?(?:[^a-z0-9]|$)/i;
+const TRAILER_SAMPLE_RELEASE_REGEX =
+  /(?:^|[^a-z0-9])(?:trailer|teaser|sample|featurette|tlr)(?:[\s._-]*\d+)*(?:[^a-z0-9]|$)/i;
 const RESOLUTION_REGEX =
   /(?:^|[^a-z0-9])(\d{3,4})[pi](?:[^a-z0-9]|$)/gi;
 const UHD_REGEX = /(?:^|[^a-z0-9])(?:4k|uhd)(?:[^a-z0-9]|$)/i;
@@ -569,13 +571,42 @@ function parseSizeBytes(candidate) {
   return null;
 }
 
-function parseQualityBreakdown(candidate) {
-  const name = String(candidate.name || '');
-  const title = String(candidate.title || '');
-  const behaviorHints = candidate.behaviorHints || {};
+function candidateReleaseHaystack(candidate) {
+  const name = String(candidate?.name || '');
+  const title = String(candidate?.title || '');
+  const behaviorHints = candidate?.behaviorHints || {};
   const filename = String(behaviorHints.filename || '');
   const bingeGroup = String(behaviorHints.bingeGroup || '');
-  const haystack = [name, title, filename, bingeGroup].join('\n');
+  return [name, title, filename, bingeGroup]
+    .join('\n')
+    // A trailing .ts is a container extension, not a telesync release tag.
+    .replace(/\.ts(?=\s*(?:\r?\n|$))/gi, '');
+}
+
+function isCamReleaseCandidate(candidate) {
+  if (!candidate || typeof candidate !== 'object') return false;
+  return CAM_RELEASE_REGEX.test(candidateReleaseHaystack(candidate));
+}
+
+function isTrailerOrSampleCandidate(candidate) {
+  if (!candidate || typeof candidate !== 'object') return false;
+  const filename =
+    candidate.behaviorHints &&
+    typeof candidate.behaviorHints.filename === 'string'
+      ? candidate.behaviorHints.filename
+      : '';
+  const titleLine =
+    typeof candidate.title === 'string'
+      ? candidate.title.split(/\r?\n/)[0]
+      : '';
+  const haystack = [filename, titleLine]
+    .join('\n')
+    .replace(/\.ts(?=\s*(?:\r?\n|$))/gi, '');
+  return TRAILER_SAMPLE_RELEASE_REGEX.test(haystack);
+}
+
+function parseQualityBreakdown(candidate) {
+  const haystack = candidateReleaseHaystack(candidate);
 
   if (CAM_RELEASE_REGEX.test(haystack)) {
     return { qualityScore: 0, resolutionTier: 0, sourceRank: 0, hdrRank: 0 };
@@ -712,6 +743,7 @@ function selectStreamCandidates(
 ) {
   const entries = [];
   let invalidHashCount = 0;
+  let junkFilteredCount = 0;
   let languageFilteredCount = 0;
   let seederFilteredCount = 0;
   let unhealthyFilteredCount = 0;
@@ -743,6 +775,10 @@ function selectStreamCandidates(
         : '';
     if (!validInfoHash(infoHash)) {
       invalidHashCount += 1;
+      continue;
+    }
+    if (isTrailerOrSampleCandidate(candidate)) {
+      junkFilteredCount += 1;
       continue;
     }
 
@@ -1014,6 +1050,7 @@ function selectStreamCandidates(
     total: candidates.length,
     selected: selected.length,
     invalidHashCount,
+    junkFilteredCount,
     languageFilteredCount,
     seederFilteredCount,
     unhealthyFilteredCount,
@@ -1043,7 +1080,9 @@ function selectStreamCandidates(
 
 module.exports = {
   detectAudioLanguages,
+  isCamReleaseCandidate,
   isHeavyRemuxCandidate,
+  isTrailerOrSampleCandidate,
   normalizeVideoCodec,
   parseQualityBreakdown,
   parseQualityScore,

@@ -127,14 +127,20 @@ This is the `Quad-Plex/moisa-addon` fork of
   priority uses log-compressed advertised seeders, strongly resolution-weighted
   quality, estimated bitrate and recently persisted readiness results, so a
   dead 480p DVDRip with inflated seeder counts cannot crowd out a healthy
-  1080p/4K stream; implausibly low estimated bitrates (e.g. broken Comet rows
-  reporting a sub-MB feature film) are treated as unknown instead of boosting
-  placeholder rows ahead of real encodes. A stream is ready **only**
+  1080p/4K stream. Placeholder media metadata (parsed size under 1 MiB or
+  estimated bitrate below 0.5 Mbps) is probed only in a lowest placeholder tier
+  with unknown-bitrate priority, and a warmed file whose TorrServer-reported
+  total size is still implausible is rejected instead of being marked ready.
+  Trailer/sample/teaser rows and CAM/telecine releases are excluded from
+  readiness probing, duplicate infoHashes share one probe slot, and the
+  unknown-language fallback group is round-robined with the configured
+  languages. A stream is ready **only**
   after TorrServer actually transfers `STREAM_READINESS_READY_BYTES` (default
   4 MiB; Pi 8 MiB) within `STREAM_READINESS_WAIT_MS` (Pi 30 s), short/truncated
   responses are rejected, and the post-first-byte rate is at least 85% of its
-  estimated file bitrate (startup piece fill is excluded; a 2 Mbps fallback
-  floor applies when size/runtime metadata is missing). The gate returns up to
+  estimated file bitrate (startup piece fill is excluded; the
+  `STREAM_READINESS_MIN_BITRATE_MBPS` fallback floor applies when size/runtime
+  metadata is missing or implausible). The gate returns up to
   `STREAM_READINESS_READY_RESULTS` verified streams in ranking order (Pi 3),
   waiting up to `STREAM_READINESS_PREFERRED_GRACE_MS` (default 8 s) while a
   higher-priority language candidate is still pending. With
@@ -369,9 +375,9 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_PREFETCH_BYTES` | `0` | After metadata resolves for the top prefetched stream, fetch up to this many initial bytes from TorrServer into its cache in the background (`0` disables, max `16777216`; byte warmup applies only to the top selected stream) |
 | `STREAM_PREFETCH_WARMUP_TIMEOUT_MS` | `5000` | Maximum time for the background top-stream byte warmup before aborting (`100-120000`); raise together with `STREAM_PREFETCH_BYTES` for slow swarms with large (4-16 MiB) pieces |
 | `STREAM_PREFETCH_METADATA_TIMEOUT_MS` | `120000` | If the initial top prefetch times out with connected peers, keep watching for metadata in the background up to this long and warm once it resolves (`0-600000`; `0` disables the late watcher) |
-| `STREAM_READINESS_GATE_ENABLED` | `false` | Enables the free P2P readiness gate. Probes tiers in order — compatible normal encodes, demoted-codec normal encodes (`STREAM_DEMOTE_VIDEO_CODECS`), heavy compatible remuxes, heavy demoted remuxes — refilling slots as normal probes fail and moving to the next tier only after the current tier fails. Returns up to `STREAM_READINESS_READY_RESULTS` streams that actually deliver `STREAM_READINESS_READY_BYTES` within `STREAM_READINESS_WAIT_MS` at a post-first-byte rate matching their estimated bitrate (empty list if none). Cancelled probe lookups are aborted and non-chosen probe torrents dropped; winner(s) get a brief codec probe. The Pi unit sets `true`, probe count `4`, ready results `3` |
+| `STREAM_READINESS_GATE_ENABLED` | `false` | Enables the free P2P readiness gate. Probes tiers in order — compatible normal encodes, demoted-codec normal encodes (`STREAM_DEMOTE_VIDEO_CODECS`), heavy compatible remuxes, heavy demoted remuxes, then placeholder rows — refilling slots as normal probes fail and moving to the next tier only after the current tier fails. Trailer/sample/teaser and CAM/telecine rows are not probed; shared infoHashes probe once. Returns up to `STREAM_READINESS_READY_RESULTS` streams that actually deliver `STREAM_READINESS_READY_BYTES` within `STREAM_READINESS_WAIT_MS` at a post-first-byte rate matching their estimated bitrate and keep a plausible media size (empty list if none). Cancelled probe lookups are aborted and non-chosen probe torrents dropped; winner(s) get a brief codec probe. The Pi unit sets `true`, probe count `4`, ready results `3` |
 | `STREAM_READINESS_WAIT_MS` | `20000` | Total readiness-gate deadline from after source/selection (`100-60000`); the Pi unit uses `30000`. Includes per-candidate metadata lookup and verified byte transfer; unready probes are aborted at timeout |
-| `STREAM_READINESS_PROBE_COUNT` | `4` | Maximum normal candidates raced concurrently by the readiness gate (`1-8`); picks round-robin across configured language groups by probe priority (log-compressed advertised seeders, quality, estimated bitrate, recent readiness health) |
+| `STREAM_READINESS_PROBE_COUNT` | `4` | Maximum normal candidates raced concurrently by the readiness gate (`1-8`); picks round-robin across configured language groups plus the unknown-language fallback group by probe priority (log-compressed advertised seeders, quality, estimated bitrate, recent readiness health); placeholder rows (<1 MiB or <0.5 Mbps estimated) are confined to the lowest tier and duplicate infoHashes share one slot |
 | `STREAM_READINESS_READY_BYTES` | `4194304` | Verified byte target a candidate must actually deliver before it is considered ready (`1048576-16777216`, default 4 MiB; Pi unit uses `8388608` = 8 MiB). Short/truncated responses are rejected; prevents accepting a single cached 1 MiB chunk from a stalled swarm |
 | `STREAM_READINESS_HEAVY_SIZE_GB` | `30` | Readiness-gate heavy fallback size threshold in GB (`0-1000`); normal encodes are probed before heavy remuxes |
 | `STREAM_READINESS_HEAVY_BITRATE_MBPS` | `35` | Readiness-gate heavy fallback estimated bitrate threshold in Mbps from size and Cinemeta runtime (`0-1000`); REMUX/BDRemux titles are always classified heavy |
@@ -380,7 +386,7 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_READINESS_METADATA_TIMEOUT_MS` | `12000` | Per-probe TorrServer metadata resolution timeout, capped by the gate deadline (`1000-60000`); dead swarms free their probe slot so queued healthy candidates can still be tried |
 | `STREAM_READINESS_WARM_TIMEOUT_MS` | `20000` | Per-probe verified-byte warmup timeout, capped by the gate deadline (`1000-120000`; Pi unit uses `15000`) |
 | `STREAM_READINESS_READY_RESULTS` | `1` | Maximum verified-ready streams returned per request in ranking order (`1-10`; Pi unit uses `3`). With `STREAM_READINESS_COLLECT_MS=0` the gate waits only the legacy short 500 ms batch window for co-ready alternatives |
-| `STREAM_READINESS_MIN_BITRATE_MBPS` | `2` | Fallback sustained-rate floor when candidate size or Cinemeta runtime is unknown (`0-1000`); measured post-first-byte rate must be at least 85% of this floor |
+| `STREAM_READINESS_MIN_BITRATE_MBPS` | `2` | Fallback sustained-rate floor when candidate size or Cinemeta runtime is unknown or implausible (`<1 MiB` or `<0.5 Mbps`; `0-1000`); measured post-first-byte rate must be at least 85% of this floor |
 | `STREAM_READINESS_CODEC_PROBE_WAIT_MS` | `3000` | Brief foreground codec-probe budget for the gate-selected winner(s) so rows show actual `Video:`/`Audio codec: … 5.1` labels (`0-15000`; Pi unit uses `5000`; `0` uses cached codec results only without queuing new probes; unfinished probes show `Codec: probing` and continue in background when budget > 0). Probe-confirmed complete-foreign winners are dropped and probed AV1/VC-1 winners are demoted behind compatible ready candidates |
 | `STREAM_READINESS_STATE_PATH` | unset | Optional JSON path to persist readiness health (`ready`/`slow`, latency, measured Mbps) across restarts with atomic temp+rename writes, TTL pruning, and a 300-entry cap; unset keeps health in memory. The Pi unit uses `/var/lib/torrent-vpn/moisa-readiness.json` (`ReadWritePaths=/var/lib/torrent-vpn`) |
 | `STREAM_TITLE_FILTER_ENABLED` | `true` | Drop movie rows whose parsed release title shares no meaningful token with the Cinemeta name/originalName/aliases, except rows advertising explicit configured-language audio which are kept as demoted localized-title fallbacks (`titleMismatch`, tier 9; fail-open when metadata or title is missing; disable to skip title filtering entirely) |
@@ -419,7 +425,9 @@ Stream selection is deterministic and orders language groups strictly first, the
    fully-localized titles are retained as shallow copies marked
    `titleMismatch` so the selector keeps them as demoted fallbacks within their
    language group rather than silently dropping them (rows without allowed
-   explicit audio are still dropped). Complete probed
+   explicit audio are still dropped). Trailer/sample/teaser rows are also
+   dropped before selection (`junkFilteredCount` in the summary), and
+   CAM/telecine rows are never probed by the readiness gate. Complete probed
    audio tracks with no configured language are filtered out, probed
    configured-language tracks promote the candidate (only candidates admitted
    by metadata/inference/unknown fallback are probed; foreign-tagged rows are

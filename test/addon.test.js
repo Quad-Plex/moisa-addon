@@ -4243,6 +4243,551 @@ test('readiness gate probes a plausible healthy English fallback before a tiny p
   assert.ok(warmCalls.includes(germanHash));
 });
 
+test('readiness gate puts low-quality placeholder 4K rows behind plausible 1080p fallbacks', async () => {
+  const placeholderOne = 'f1'.repeat(20);
+  const placeholderTwo = 'f2'.repeat(20);
+  const healthy = 'f3'.repeat(20);
+  const fileIds = new Map([
+    [placeholderOne, 1],
+    [placeholderTwo, 2],
+    [healthy, 3]
+  ]);
+  const warmCalls = [];
+  const addon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 300,
+      streamReadinessProbeCount: 2,
+      streamReadinessReadyBytes: 1024,
+      streamReadinessPreferredGraceMs: 0,
+      streamReadinessReadyResults: 1,
+      streamReadinessCodecProbeWaitMs: 0,
+      maxStreams: 10
+    }),
+    metadata: {
+      async getTitleInfo() {
+        return {
+          name: 'Movie',
+          year: 2024,
+          titles: ['Movie'],
+          originalLanguage: 'eng',
+          runtimeMinutes: 167
+        };
+      }
+    },
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: placeholderOne,
+          name: 'Torrentio\n2160p',
+          title: 'Movie.2024.2160p.WEB-DL.HEVC.ENGLISH\n👤 500 💾 622 KB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.2024.2160p.PlaceholderOne.mkv' }
+        },
+        {
+          infoHash: placeholderTwo,
+          name: 'Torrentio\n2160p',
+          title: 'Movie.2024.2160p.WEB-DL.HEVC.ENGLISH\n👤 47 💾 622 KB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.2024.2160p.PlaceholderTwo.mkv' }
+        },
+        {
+          infoHash: healthy,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2024.1080p.WEB-DL.H264.ENGLISH\n👤 100 💾 1.4 GB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.2024.1080p.WEB-DL.H264.ENGLISH.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash) {
+        return {
+          id: fileIds.get(infoHash),
+          status: {
+            file_stats: [{ id: fileIds.get(infoHash), path: `${infoHash}.mkv` }],
+            active_peers: 3,
+            total_peers: 5,
+            connected_seeders: 2
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ infoHash, signal, onComplete }) {
+        warmCalls.push(infoHash);
+        if (infoHash === healthy) {
+          if (typeof onComplete === 'function') {
+            onComplete({
+              received: 1024,
+              totalBytes: Math.round(1.4 * 1024 ** 3)
+            });
+          }
+          return Promise.resolve(true);
+        }
+        return new Promise((resolve) => {
+          const fail = () => resolve(false);
+          if (signal && signal.aborted) fail();
+          else if (signal) signal.addEventListener('abort', fail, { once: true });
+        });
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.ok(result.streams[0].url.includes(healthy));
+  assert.ok(warmCalls.includes(healthy));
+  assert.equal(warmCalls.includes(placeholderOne), false);
+  assert.equal(warmCalls.includes(placeholderTwo), false);
+});
+
+test('readiness gate rejects an implausibly small warmed file even when it reports ready', async () => {
+  const hash = 'f4'.repeat(20);
+  let warmCalls = 0;
+  const addon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 200,
+      streamReadinessProbeCount: 1,
+      streamReadinessReadyBytes: 8 * 1024 * 1024,
+      streamReadinessPreferredGraceMs: 0,
+      streamReadinessReadyResults: 1,
+      streamReadinessCodecProbeWaitMs: 0,
+      maxStreams: 10
+    }),
+    metadata: {
+      async getTitleInfo() {
+        return {
+          name: 'Movie',
+          year: 2024,
+          titles: ['Movie'],
+          originalLanguage: 'eng',
+          runtimeMinutes: 167
+        };
+      }
+    },
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: hash,
+          name: 'Torrentio\n2160p',
+          title: 'Movie.2024.2160p.WEB-DL.HEVC.ENGLISH\n👤 47 💾 622 KB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.2024.2160p.Placeholder.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus() {
+        return {
+          id: 1,
+          status: {
+            file_stats: [{ id: 1, path: 'Movie.2024.2160p.Placeholder.mkv' }],
+            active_peers: 3,
+            total_peers: 5,
+            connected_seeders: 2
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ onFirstByte, onComplete }) {
+        warmCalls += 1;
+        if (typeof onFirstByte === 'function') onFirstByte();
+        if (typeof onComplete === 'function') {
+          onComplete({ received: 622 * 1024, totalBytes: 622 * 1024 });
+        }
+        return Promise.resolve(true);
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(warmCalls, 1);
+  assert.deepEqual(result.streams, []);
+});
+
+test('readiness gate treats exactly 0.5 Mbps as plausible and uses unknown-runtime fallback', async () => {
+  const low = 'f5'.repeat(20);
+  const boundary = 'f6'.repeat(20);
+  const warmCalls = [];
+  const addon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 300,
+      streamReadinessProbeCount: 1,
+      streamReadinessReadyBytes: 1024,
+      streamReadinessPreferredGraceMs: 0,
+      streamReadinessReadyResults: 1,
+      streamReadinessCodecProbeWaitMs: 0,
+      maxStreams: 10
+    }),
+    metadata: {
+      async getTitleInfo() {
+        return {
+          name: 'Movie',
+          year: 2024,
+          titles: ['Movie'],
+          originalLanguage: 'eng',
+          runtimeMinutes: 60
+        };
+      }
+    },
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: low,
+          name: 'Torrentio\n2160p',
+          title: 'Movie.2024.2160p.WEB-DL.HEVC.ENGLISH\n👤 200 💾 210 MB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.2024.2160p.Low.mkv' }
+        },
+        {
+          infoHash: boundary,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2024.1080p.WEB-DL.H264.ENGLISH\n👤 2 💾 215 MB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.2024.1080p.Boundary.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash) {
+        const id = infoHash === boundary ? 2 : 1;
+        return {
+          id,
+          status: {
+            file_stats: [{ id, path: `${infoHash}.mkv` }],
+            active_peers: 3,
+            total_peers: 5,
+            connected_seeders: 2
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ infoHash, onFirstByte, onComplete }) {
+        warmCalls.push(infoHash);
+        if (typeof onFirstByte === 'function') onFirstByte();
+        if (typeof onComplete === 'function') {
+          onComplete({ received: 1024, totalBytes: 215 * 1024 * 1024 });
+        }
+        return Promise.resolve(true);
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.ok(result.streams[0].url.includes(boundary));
+  assert.deepEqual(warmCalls, [boundary]);
+
+  const unknownRuntime = 'f7'.repeat(20);
+  const unknownWarmCalls = [];
+  const unknownAddon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 200,
+      streamReadinessProbeCount: 1,
+      streamReadinessReadyBytes: 1024,
+      streamReadinessPreferredGraceMs: 0,
+      streamReadinessReadyResults: 1,
+      streamReadinessCodecProbeWaitMs: 0,
+      maxStreams: 10
+    }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: unknownRuntime,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2024.1080p.WEB-DL.H264.ENGLISH\n👤 10 💾 5 MB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.2024.Short.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus() {
+        return {
+          id: 1,
+          status: {
+            file_stats: [{ id: 1, path: 'Movie.2024.Short.mkv' }],
+            active_peers: 3,
+            total_peers: 5,
+            connected_seeders: 2
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ infoHash, onFirstByte, onComplete }) {
+        unknownWarmCalls.push(infoHash);
+        if (typeof onFirstByte === 'function') onFirstByte();
+        if (typeof onComplete === 'function') {
+          onComplete({ received: 1024, totalBytes: 5 * 1024 * 1024 });
+        }
+        return Promise.resolve(true);
+      }
+    },
+    logger: silentLogger()
+  });
+  const unknownResult = await unknownAddon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(unknownResult.streams.length, 1);
+  assert.ok(unknownResult.streams[0].url.includes(unknownRuntime));
+  assert.deepEqual(unknownWarmCalls, [unknownRuntime]);
+});
+
+test('readiness gate probes a shared infoHash alias only once so healthy candidates keep a slot', async () => {
+  const duplicate = 'f8'.repeat(20);
+  const healthy = 'f9'.repeat(20);
+  const warmCalls = [];
+  const fileIds = new Map([
+    [duplicate, 1],
+    [healthy, 2]
+  ]);
+  const addon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 300,
+      streamReadinessProbeCount: 2,
+      streamReadinessReadyBytes: 1024,
+      streamReadinessPreferredGraceMs: 0,
+      streamReadinessReadyResults: 1,
+      streamReadinessCodecProbeWaitMs: 0,
+      maxStreams: 10
+    }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: duplicate,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2024.1080p.WEB-DL.H264.ENGLISH\n👤 10 💾 2 GB\n🇬🇧',
+          behaviorHints: { filename: 'readme.mkv' }
+        },
+        {
+          infoHash: duplicate,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2024.1080p.WEB-DL.H264.ENGLISH\n👤 10 💾 2 GB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.2024.1080p.WEB-DL.H264.ENGLISH.mkv' }
+        },
+        {
+          infoHash: healthy,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2024.1080p.WEB-DL.H264.ENGLISH\n👤 5 💾 2 GB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.2024.1080p.Healthy.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash) {
+        return {
+          id: fileIds.get(infoHash),
+          status: {
+            file_stats: [{ id: fileIds.get(infoHash), path: `${infoHash}.mkv` }],
+            active_peers: 3,
+            total_peers: 5,
+            connected_seeders: 2
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ infoHash, signal, onComplete }) {
+        warmCalls.push(infoHash);
+        if (infoHash === healthy) {
+          if (typeof onComplete === 'function') {
+            onComplete({
+              received: 1024,
+              totalBytes: Math.round(1.4 * 1024 ** 3)
+            });
+          }
+          return Promise.resolve(true);
+        }
+        return new Promise((resolve) => {
+          const fail = () => resolve(false);
+          if (signal && signal.aborted) fail();
+          else if (signal) signal.addEventListener('abort', fail, { once: true });
+        });
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.ok(result.streams[0].url.includes(healthy));
+  assert.equal(
+    warmCalls.filter((hash) => hash === duplicate).length,
+    1,
+    'shared infoHash alias rows must consume only one probe slot'
+  );
+  assert.ok(warmCalls.includes(healthy));
+});
+
+test('readiness gate ignores trailer and CAM-only rows instead of returning them', async () => {
+  const trailer = 'fa'.repeat(20);
+  const cam = 'fb'.repeat(20);
+  const warmCalls = [];
+  const addon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 200,
+      streamReadinessProbeCount: 2,
+      streamReadinessReadyBytes: 1024,
+      streamReadinessPreferredGraceMs: 0,
+      streamReadinessReadyResults: 1,
+      streamReadinessCodecProbeWaitMs: 0,
+      maxStreams: 10
+    }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: trailer,
+          name: 'Torrentio\n2160p',
+          title: 'Movie.2024.Trailer.2.2160p.ENGLISH\n👤 500 💾 0.7 GB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.2024.Trailer.2.2160p.mkv' }
+        },
+        {
+          infoHash: cam,
+          name: 'Torrentio\n4k HDCAM',
+          title: 'Movie.2024.1080p.HDCAM.GERMAN\n👤 999 💾 2 GB\n🇩🇪',
+          behaviorHints: { filename: 'Movie.2024.HDCAM.GERMAN.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus() {
+        return {
+          id: 1,
+          status: {
+            file_stats: [{ id: 1, path: 'Movie.mkv' }],
+            active_peers: 3,
+            total_peers: 5,
+            connected_seeders: 2
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ onFirstByte, onComplete }) {
+        warmCalls.push(true);
+        if (typeof onFirstByte === 'function') onFirstByte();
+        if (typeof onComplete === 'function') {
+          onComplete({ received: 1024, totalBytes: 8 * 1024 * 1024 });
+        }
+        return Promise.resolve(true);
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.deepEqual(result.streams, []);
+  assert.deepEqual(warmCalls, []);
+});
+
+test('readiness gate round-robins unknown-language fallback groups instead of queuing them last', async () => {
+  const german = 'fc'.repeat(20);
+  const fallback = 'fd'.repeat(20);
+  const warmCalls = [];
+  const fileIds = new Map([
+    [german, 1],
+    [fallback, 2]
+  ]);
+  const addon = createAddon({
+    config: baseConfig({
+      streamAllowUnknownLanguages: true,
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 300,
+      streamReadinessProbeCount: 2,
+      streamReadinessReadyBytes: 1024,
+      streamReadinessPreferredGraceMs: 0,
+      streamReadinessReadyResults: 1,
+      streamReadinessCodecProbeWaitMs: 0,
+      maxStreams: 10
+    }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: german,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2024.1080p.WEB-DL.H264.GERMAN\n👤 10 💾 4 GB\n🇩🇪',
+          behaviorHints: { filename: 'Movie.2024.1080p.GERMAN.mkv' }
+        },
+        {
+          infoHash: fallback,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2024.1080p.WEB-DL.H264\n👤 100 💾 4 GB',
+          behaviorHints: { filename: 'Movie.2024.1080p.Fallback.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash) {
+        return {
+          id: fileIds.get(infoHash),
+          status: {
+            file_stats: [{ id: fileIds.get(infoHash), path: `${infoHash}.mkv` }],
+            active_peers: 3,
+            total_peers: 5,
+            connected_seeders: 2
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ infoHash, signal, onComplete }) {
+        warmCalls.push(infoHash);
+        if (infoHash === fallback) {
+          if (typeof onComplete === 'function') {
+            onComplete({
+              received: 1024,
+              totalBytes: Math.round(1.4 * 1024 ** 3)
+            });
+          }
+          return Promise.resolve(true);
+        }
+        return new Promise((resolve) => {
+          const fail = () => resolve(false);
+          if (signal && signal.aborted) fail();
+          else if (signal) signal.addEventListener('abort', fail, { once: true });
+        });
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.ok(result.streams[0].url.includes(fallback));
+  assert.ok(warmCalls.includes(fallback));
+});
+
 test('readiness gate prefers compatible normal encodes over demoted TV codecs', async () => {
   const av1Hash = '4'.repeat(40);
   const h264Hash = '5'.repeat(40);

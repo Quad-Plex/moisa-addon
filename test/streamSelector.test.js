@@ -4,7 +4,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   detectAudioLanguages,
+  isCamReleaseCandidate,
   isHeavyRemuxCandidate,
+  isTrailerOrSampleCandidate,
   normalizeVideoCodec,
   parseQualityBreakdown,
   parseQualityScore,
@@ -498,6 +500,56 @@ test('parseQualityScore ranks resolution, source, and HDR quality', () => {
   assert.equal(scrRip, 0);
   assert.ok(bdRemux >= 540);
   assert.ok(hd1080i > 300);
+});
+
+test('filters trailer and sample rows while treating .ts containers as normal video', () => {
+  const trailer = candidate({
+    infoHash: HASH('6'),
+    title: 'Movie.2024.2160p.WEB-DL.TRAILER\n👤 500 💾 0.7 GB\n🇬🇧',
+    behaviorHints: { filename: 'Movie.2024.Trailer.mkv' }
+  });
+  const sample = candidate({
+    infoHash: HASH('7'),
+    title: 'Movie.2024.1080p.WEB-DL\n👤 100 💾 0.1 GB\n🇬🇧',
+    behaviorHints: { filename: 'Movie.2024.Sample.mkv' }
+  });
+  const tsContainer = candidate({
+    infoHash: HASH('8'),
+    title: 'Movie.2024.1080p.WEB-DL\n👤 100 💾 4 GB\n🇬🇧',
+    behaviorHints: { filename: 'Movie.2024.1080p.ts' }
+  });
+  const telesync = candidate({
+    infoHash: HASH('9'),
+    title: 'Movie.2024.1080p.TS.x264\n👤 100 💾 2 GB\n🇬🇧',
+    behaviorHints: { filename: 'Movie.2024.TS.x264.mkv' }
+  });
+
+  assert.equal(isTrailerOrSampleCandidate(trailer), true);
+  assert.equal(isTrailerOrSampleCandidate(sample), true);
+  assert.equal(isTrailerOrSampleCandidate(tsContainer), false);
+  assert.equal(isCamReleaseCandidate(tsContainer), false);
+  assert.equal(isCamReleaseCandidate(telesync), true);
+  assert.ok(parseQualityScore(tsContainer) > 0);
+  assert.equal(parseQualityScore(telesync), 0);
+
+  const logger = silentLogger();
+  const selected = selectStreamCandidates(
+    [trailer, sample, tsContainer, telesync],
+    {
+      languages: ['eng'],
+      sortKeys: ['quality', 'seeders'],
+      maxResults: 1
+    },
+    logger
+  );
+  assert.deepEqual(
+    selected.map((item) => item.infoHash),
+    [tsContainer.infoHash]
+  );
+  const summary = logger.entries.find(
+    (entry) => entry[1] === 'Stream candidates selected'
+  );
+  assert.equal(summary[2].junkFilteredCount, 2);
 });
 
 test('selectStreamCandidates filters languages, prefers GER over ENG, sorts and caps results', () => {

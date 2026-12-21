@@ -9,7 +9,9 @@ const {
 } = require('../utils/validation');
 const {
   detectAudioLanguages,
+  isCamReleaseCandidate,
   isHeavyRemuxCandidate,
+  isTrailerOrSampleCandidate,
   normalizeVideoCodec,
   parseQualityBreakdown,
   parseQualityScore,
@@ -45,7 +47,31 @@ const WARMUP_QUEUE_LIMIT = 32;
 const MAX_AUDIO_LANGUAGE_LABELS = 6;
 const DEFAULT_PRIORITY_BITRATE_MBPS = 10;
 const MIN_PLAUSIBLE_BITRATE_MBPS = 0.5;
+const MIN_PLAUSIBLE_MEDIA_SIZE_BYTES = 1024 * 1024;
 const FLAG_CHAR_REGEX = /[\u{1F1E6}-\u{1F1FF}]{2}/u;
+
+function computeMediaBitrateMbps(sizeBytes, runtimeMinutes) {
+  const runtime = Number(runtimeMinutes);
+  if (
+    !Number.isFinite(sizeBytes) ||
+    sizeBytes <= 0 ||
+    !Number.isFinite(runtime) ||
+    runtime <= 0
+  ) {
+    return null;
+  }
+  return (sizeBytes * 8) / (runtime * 60) / 1e6;
+}
+
+function isImplausibleMediaSize(sizeBytes, runtimeMinutes) {
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) return false;
+  if (sizeBytes < MIN_PLAUSIBLE_MEDIA_SIZE_BYTES) return true;
+  const bitrateMbps = computeMediaBitrateMbps(sizeBytes, runtimeMinutes);
+  return (
+    bitrateMbps !== null &&
+    bitrateMbps < MIN_PLAUSIBLE_BITRATE_MBPS
+  );
+}
 
 const MANIFEST = Object.freeze({
   id: 'org.stremio.moisa.addon',
@@ -1474,18 +1500,14 @@ function createAddon({
     const qualityWeight = Math.pow(quality, 3);
     const sizeBytes = parseSizeBytes(candidate);
     const runtime = Number(runtimeMinutes);
-    const computedBitrateMbps =
-      sizeBytes !== null && Number.isFinite(runtime) && runtime > 0
-        ? (sizeBytes * 8) / (runtime * 60) / 1e6
-        : null;
+    const computedBitrateMbps = computeMediaBitrateMbps(sizeBytes, runtime);
     // Broken source rows can report a sub-MB size for a feature film (e.g.
-    // Comet placeholder sizes like "622 KB"). Dividing by that near-zero
-    // bitrate made those rows outrank real, well-seeded encodes and consumed
-    // readiness probe slots before healthy English fallbacks. Treat
-    // implausibly low bitrates like unknown sizes instead of boosting them.
+    // Comet placeholder sizes like "622 KB"). Treat their bitrate as unknown
+    // here; buildReadinessProbeTiers also moves them to the lowest tier so
+    // they cannot claim a 4K quality boost over real encodes.
     const bitrateMbps =
       Number.isFinite(computedBitrateMbps) &&
-      computedBitrateMbps >= MIN_PLAUSIBLE_BITRATE_MBPS
+      !isImplausibleMediaSize(sizeBytes, runtime)
         ? computedBitrateMbps
         : DEFAULT_PRIORITY_BITRATE_MBPS;
     const readiness = getReadinessEntry(entry.key);
@@ -1512,6 +1534,7 @@ function createAddon({
       Math.min(8, Number(config.streamReadinessProbeCount) || 4)
     );
     const classified = [];
+    const seenHashes = new Set();
     for (const candidate of candidates) {
       if (!candidate || typeof candidate !== 'object') continue;
       const infoHash =
@@ -1519,6 +1542,17 @@ function createAddon({
           ? candidate.infoHash.trim().toLowerCase()
           : '';
       if (!validInfoHash(infoHash)) continue;
+      if (
+        isTrailerOrSampleCandidate(candidate) ||
+        isCamReleaseCandidate(candidate)
+      ) {
+        continue;
+      }
+      // Multiple source rows can share one infoHash with different filename
+      // hints (e.g. Comet's readme.mkv alias). Probe the best-ranked row once
+      // instead of burning several probe slots on the same torrent.
+      if (seenHashes.has(infoHash)) continue;
+      seenHashes.add(infoHash);
       const filename = candidateFilename(candidate);
       const key = healthKey(infoHash, filename);
       const heavy = isHeavyRemuxCandidate(candidate, {
@@ -1542,6 +1576,7 @@ function createAddon({
         infoHash,
         filename
       );
+      const sizeBytes = parseSizeBytes(candidate);
       classified.push({
         candidate,
         infoHash,
@@ -1549,22 +1584,23 @@ function createAddon({
         key,
         heavy,
         demotedCodec,
+        implausible: isImplausibleMediaSize(sizeBytes, runtimeMinutes),
         languageRank
       });
     }
-    const normal = classified.filter((entry) => !entry.heavy);
+    const usable = classified.filter((entry) => !entry.implausible);
+    const normal = usable.filter((entry) => !entry.heavy);
     const pools = [
       normal.filter((entry) => !entry.demotedCodec),
       normal.filter((entry) => entry.demotedCodec),
-      classified.filter((entry) => entry.heavy && !entry.demotedCodec),
-      classified.filter((entry) => entry.heavy && entry.demotedCodec)
+      usable.filter((entry) => entry.heavy && !entry.demotedCodec),
+      usable.filter((entry) => entry.heavy && entry.demotedCodec),
+      classified.filter((entry) => entry.implausible)
     ];
     const buildTier = (pool) => {
       if (pool.length === 0) return [];
       const groupCount = config.streamLanguages.length;
-      const denominator = Math.max(1, groupCount);
-      const groups = Array.from({ length: groupCount }, () => []);
-      const fallbackGroup = [];
+      const groups = Array.from({ length: groupCount + 1 }, () => []);
       for (const entry of pool) {
         if (
           entry.languageRank >= 0 &&
@@ -1572,7 +1608,7 @@ function createAddon({
         ) {
           groups[entry.languageRank].push(entry);
         } else {
-          fallbackGroup.push(entry);
+          groups[groupCount].push(entry);
         }
       }
       for (const group of groups) {
@@ -1582,22 +1618,16 @@ function createAddon({
             candidateReadinessPriority(left, runtimeMinutes)
         );
       }
-      fallbackGroup.sort(
-        (left, right) =>
-          candidateReadinessPriority(right, runtimeMinutes) -
-          candidateReadinessPriority(left, runtimeMinutes)
-      );
       const list = [];
       let remaining = groups.reduce((total, group) => total + group.length, 0);
       let cursor = 0;
       while (remaining > 0) {
-        const group = groups[cursor % denominator];
+        const group = groups[cursor % groups.length];
         cursor += 1;
         if (group.length === 0) continue;
         list.push(group.shift());
         remaining -= 1;
       }
-      for (const entry of fallbackGroup) list.push(entry);
       return list;
     };
     const tiers = pools.map(buildTier).filter((tier) => tier.length > 0);
@@ -1823,6 +1853,7 @@ function createAddon({
         const failed =
           task.failureReason === 'slow_rate' ||
           task.failureReason === 'short_response' ||
+          task.failureReason === 'implausible_size' ||
           task.failureReason === 'warm_failed' ||
           task.failureReason === 'metadata_failed';
         if (failed) {
@@ -2136,6 +2167,29 @@ function createAddon({
                 resolveProbe(false);
                 return;
               }
+              const declaredSizeBytes = parseSizeBytes(entry.candidate);
+              const effectiveSizeBytes =
+                task.transferNotified && task.totalBytes !== null
+                  ? task.totalBytes
+                  : declaredSizeBytes;
+              const runtime = Number(runtimeMinutes);
+              if (isImplausibleMediaSize(effectiveSizeBytes, runtime)) {
+                task.failureReason = 'implausible_size';
+                logger?.debug?.(
+                  'Readiness probe rejected implausible media size',
+                  {
+                    type,
+                    id,
+                    filename: entry.filename,
+                    sizeBytes: effectiveSizeBytes,
+                    declaredSizeBytes,
+                    totalBytes: task.totalBytes,
+                    runtimeMinutes: Number.isFinite(runtime) ? runtime : null
+                  }
+                );
+                resolveProbe(false);
+                return;
+              }
               const expectedBytes =
                 task.transferNotified &&
                 task.totalBytes !== null &&
@@ -2174,13 +2228,14 @@ function createAddon({
                   : warmElapsedMs;
               const measuredMbps =
                 ((actualReceived * 8) / (transferMs / 1000)) / 1e6;
-              const sizeBytes = parseSizeBytes(entry.candidate);
-              const runtime = Number(runtimeMinutes);
+              const computedRequiredMbps = computeMediaBitrateMbps(
+                effectiveSizeBytes,
+                runtime
+              );
               const requiredMbps =
-                sizeBytes !== null &&
-                Number.isFinite(runtime) &&
-                runtime > 0
-                  ? (sizeBytes * 8) / (runtime * 60) / 1e6
+                Number.isFinite(computedRequiredMbps) &&
+                computedRequiredMbps >= MIN_PLAUSIBLE_BITRATE_MBPS
+                  ? computedRequiredMbps
                   : minBitrateMbps;
               task.measuredMbps = measuredMbps;
               task.requiredMbps = requiredMbps;
