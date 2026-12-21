@@ -148,7 +148,8 @@ This is the `Quad-Plex/moisa-addon` fork of
   gate keeps refilling probes and collecting additional ready streams up to
   `STREAM_READINESS_READY_RESULTS` for that window instead of closing at the
   legacy 500 ms batch window; each probe's metadata lookup and warmup are capped
-  by `STREAM_READINESS_METADATA_TIMEOUT_MS` (default 12 s) and
+  by `STREAM_READINESS_METADATA_TIMEOUT_MS` (default 12 s; Pi 18 s to cover
+  cold TorrServer metadata) and
   `STREAM_READINESS_WARM_TIMEOUT_MS` (default 20 s; Pi 15 s), so dead swarms
   free their slot and healthy candidates behind them can still be probed.
   Probes aborted because the gate closed are not marked slow. Cancelled metadata lookups receive an AbortSignal (stopping
@@ -383,7 +384,7 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `STREAM_READINESS_HEAVY_BITRATE_MBPS` | `35` | Readiness-gate heavy fallback estimated bitrate threshold in Mbps from size and Cinemeta runtime (`0-1000`); REMUX/BDRemux titles are always classified heavy |
 | `STREAM_READINESS_PREFERRED_GRACE_MS` | `8000` | After a ready candidate appears, keep waiting up to this long while a higher-priority language candidate is still pending, so a slower German stream can outrank a fast English fallback (`0-30000`) |
 | `STREAM_READINESS_COLLECT_MS` | `0` | After the first ready stream, keep refilling probes and collecting more ready streams up to `STREAM_READINESS_READY_RESULTS` for up to this long (`0-30000`; `0` keeps the legacy 500 ms batch window; Pi unit uses `6000`) |
-| `STREAM_READINESS_METADATA_TIMEOUT_MS` | `12000` | Per-probe TorrServer metadata resolution timeout, capped by the gate deadline (`1000-60000`); dead swarms free their probe slot so queued healthy candidates can still be tried |
+| `STREAM_READINESS_METADATA_TIMEOUT_MS` | `12000` | Per-probe TorrServer metadata resolution timeout, capped by the gate deadline (`1000-60000`; Pi unit uses `18000` to cover cold metadata after restart/VPN reconnect); dead swarms free their probe slot so queued healthy candidates can still be tried |
 | `STREAM_READINESS_WARM_TIMEOUT_MS` | `20000` | Per-probe verified-byte warmup timeout, capped by the gate deadline (`1000-120000`; Pi unit uses `15000`) |
 | `STREAM_READINESS_READY_RESULTS` | `1` | Maximum verified-ready streams returned per request in ranking order (`1-10`; Pi unit uses `3`). With `STREAM_READINESS_COLLECT_MS=0` the gate waits only the legacy short 500 ms batch window for co-ready alternatives |
 | `STREAM_READINESS_MIN_BITRATE_MBPS` | `2` | Fallback sustained-rate floor when candidate size or Cinemeta runtime is unknown or implausible (`<1 MiB` or `<0.5 Mbps`; `0-1000`); measured post-first-byte rate must be at least 85% of this floor |
