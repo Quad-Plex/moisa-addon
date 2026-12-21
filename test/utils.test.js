@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { fetchJson, HttpError } = require('../src/utils/http');
+const { fetchJson, fetchText, HttpError } = require('../src/utils/http');
 const {
   validFilename,
   validId,
@@ -200,6 +200,38 @@ test('fetchJson aborts requests after the timeout, including during body reads',
             }
           }
         })
+      }),
+    /timed out after 20ms/
+  );
+});
+
+test('fetchText reads HTML with the requested accept header and timeout', async () => {
+  let request;
+  const text = await fetchText('https://example.com/search?q=test', {
+    timeoutMs: 1000,
+    headers: { Cookie: 'tgok=1', 'User-Agent': 'Browser' },
+    fetchImpl: async (url, init) => {
+      request = { url, init };
+      return jsonResponse('<html>ok</html>');
+    }
+  });
+  assert.equal(text, '<html>ok</html>');
+  assert.equal(request.init.headers.Accept, 'text/html');
+  assert.equal(request.init.headers.Cookie, 'tgok=1');
+  assert.equal(request.init.headers['User-Agent'], 'Browser');
+
+  await assert.rejects(
+    () =>
+      fetchText('https://example.com/slow', {
+        timeoutMs: 20,
+        fetchImpl: (_url, init) =>
+          new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          })
       }),
     /timed out after 20ms/
   );

@@ -1,7 +1,7 @@
 {
   "name": "moisa",
   "version": "2.10.0",
-  "description": "Stremio addon that resolves Torrentio and Comet streams through TorrServer with dedupe, filename-based file selection, cached codec probing, and zero runtime dependencies.",
+  "description": "Stremio addon that resolves Torrentio, Comet, optional MediaFusion, Knaben and TorrentGalaxy streams through TorrServer with dedupe, filename-based file selection, cached codec probing, and zero runtime dependencies.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",

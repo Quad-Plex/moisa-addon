@@ -5,6 +5,8 @@ const { createLogger } = require('./utils/logger');
 const { createTorrentioService } = require('./services/torrentio');
 const { createCometService } = require('./services/comet');
 const { createMediaFusionService } = require('./services/mediafusion');
+const { createKnabenService } = require('./services/knaben');
+const { createTorrentGalaxyService } = require('./services/torrentgalaxy');
 const { createMetadataService } = require('./services/metadata');
 const { createStreamSources } = require('./services/streamSources');
 const { createTorrServerResolver } = require('./services/torrserver');
@@ -76,7 +78,9 @@ function createApp({
     (config.streamTitleFilterEnabled ||
       config.streamInferOriginalLanguage ||
       comet ||
-      mediafusion)
+      mediafusion ||
+      config.knabenEnabled ||
+      config.torrentgalaxyEnabled)
       ? createMetadataService({
           baseUrl: config.cinemetaBase,
           timeoutMs: config.cinemetaTimeoutMs,
@@ -85,6 +89,32 @@ function createApp({
           now
         })
       : null;
+
+  const knaben = config.knabenEnabled
+    ? createKnabenService({
+        baseUrl: config.knabenBase,
+        timeoutMs: config.knabenTimeoutMs,
+        cacheTtlMs: config.knabenCacheTtlMs,
+        cacheMaxEntries: config.knabenCacheMaxEntries,
+        fetchImpl: requestFetch,
+        metadata,
+        logger,
+        now
+      })
+    : null;
+
+  const torrentgalaxy = config.torrentgalaxyEnabled
+    ? createTorrentGalaxyService({
+        baseUrl: config.torrentgalaxyBase,
+        timeoutMs: config.torrentgalaxyTimeoutMs,
+        cacheTtlMs: config.torrentgalaxyCacheTtlMs,
+        cacheMaxEntries: config.torrentgalaxyCacheMaxEntries,
+        fetchImpl: requestFetch,
+        metadata,
+        logger,
+        now
+      })
+    : null;
 
   const streamSources = createStreamSources({
     sources: [
@@ -97,6 +127,24 @@ function createApp({
               service: mediafusion,
               optional: true,
               timeoutMs: config.mediafusionTimeoutMs
+            }
+          ]
+        : []),
+      ...(knaben
+        ? [
+            {
+              name: 'knaben',
+              service: knaben,
+              timeoutMs: config.knabenTimeoutMs
+            }
+          ]
+        : []),
+      ...(torrentgalaxy
+        ? [
+            {
+              name: 'torrentgalaxy',
+              service: torrentgalaxy,
+              timeoutMs: config.torrentgalaxyTimeoutMs
             }
           ]
         : [])
@@ -169,6 +217,8 @@ function createApp({
     torrentio,
     comet,
     mediafusion,
+    knaben,
+    torrentgalaxy,
     metadata,
     streamSources,
     torrServer,

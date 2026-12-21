@@ -1491,3 +1491,31 @@ test('dedupeStreamCandidates preserves trackers supplied by a later duplicate so
   ]);
   assert.ok(streams[0].sources.includes('dht:' + hash));
 });
+
+test('dedupeStreamCandidates propagates IMDb-verified title identity from a later source', () => {
+  const hash = 'a'.repeat(40);
+  const primary = {
+    name: 'Torrentio\n4k',
+    title: 'Der Untergang 2004 2160p UHD BDRip German\n👤 28 💾 23.8 GB',
+    infoHash: hash,
+    behaviorHints: {},
+    sources: ['dht:' + hash]
+  };
+  const donor = {
+    name: 'TorrentGalaxy\n2160p',
+    title: 'Der Untergang 2004 2160p UHD BDRip German\n👤 28 💾 23.8 GB',
+    infoHash: hash,
+    behaviorHints: {},
+    source: 'torrentgalaxy',
+    trustedTitleMatch: true
+  };
+  const { streams } = dedupeStreamCandidates([primary, donor]);
+  assert.equal(streams.length, 1);
+  assert.equal(streams[0].name, 'Torrentio\n4k');
+  assert.equal(streams[0].trustedTitleMatch, true);
+  const filtered = filterCandidatesByTitle(streams, ['Downfall'], {
+    allowedAudioLanguages: ['ger', 'eng']
+  });
+  assert.equal(filtered.streams.length, 1);
+  assert.equal(filtered.streams[0].trustedTitleMatch, true);
+});

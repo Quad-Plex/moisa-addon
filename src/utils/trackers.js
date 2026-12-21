@@ -73,10 +73,39 @@ function buildMagnetLink(infoHash, trackers) {
     .join('')}`;
 }
 
+/**
+ * Extract and validate `tr` announce URLs from a magnet URI, as returned by
+ * torrent search APIs/HTML rows. Malformed entries are ignored.
+ */
+function extractMagnetTrackers(magnetUrl) {
+  if (typeof magnetUrl !== 'string') return [];
+  const trimmed = magnetUrl.trim();
+  if (!/^magnet:\?/i.test(trimmed)) return [];
+  const query = trimmed.slice(trimmed.indexOf('?') + 1);
+  if (!query) return [];
+  const trackers = [];
+  for (const part of query.split('&')) {
+    const separator = part.indexOf('=');
+    if (separator <= 0) continue;
+    let key;
+    let value;
+    try {
+      key = decodeURIComponent(part.slice(0, separator).replace(/\+/g, ' '));
+      value = decodeURIComponent(part.slice(separator + 1).replace(/\+/g, ' '));
+    } catch {
+      continue;
+    }
+    if (key.toLowerCase() !== 'tr') continue;
+    trackers.push(value);
+  }
+  return normalizeTrackerList(trackers);
+}
+
 module.exports = {
   MAX_TRACKERS,
   MAX_TRACKER_URL_LENGTH,
   buildMagnetLink,
+  extractMagnetTrackers,
   extractTrackerUrls,
   normalizeTrackerList,
   normalizeTrackerUrl

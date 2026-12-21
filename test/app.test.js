@@ -419,6 +419,110 @@ test('createApp enables MediaFusion as an optional third source and keeps its ne
   );
 });
 
+test('createApp wires Knaben and TorrentGalaxy movie sources and keeps trusted IMDb matches', async () => {
+  const HASH_TORRENTIO = 'e'.repeat(40);
+  const HASH_KNABEN = 'f'.repeat(40);
+  const HASH_TGX = '1'.repeat(40);
+  const requests = [];
+  const tgxRow = `<div class="tgxtablerow txlight">
+    <div class="tgxtablecell"><a href="/get-posts/category:Movies:time:10D"><small>Movies</small></a></div>
+    <div class="tgxtablecell"><a class="txlight" title="Der Untergang 2004 2160p UHD BDRip German DTS 5.1 MUSHR00M" href="/post-detail/abc/der-untergang/"><span><b>Der Untergang 2004 2160p UHD BDRip German DTS 5.1 MUSHR00M</b></span></a><a href="/imdb-detail/tt0363163/"><img /></a></div>
+    <div class="tgxtablecell"><a href="magnet:?xt=urn:btih:${HASH_TGX.toUpperCase()}&amp;tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"></a>
+      <span class="badge badge-secondary">23.8&nbsp;GB</span>
+      <span title="Seeders/Leechers"><font color="green"><b>28</b></font>/<font color="#ff0000"><b>3</b></font></span>
+    </div>
+  </div>`;
+  const app = createApp({
+    env: {
+      LOG_LEVEL: 'silent',
+      COMET_ENABLED: 'false',
+      MEDIAFUSION_ENABLED: 'false',
+      KNABEN_ENABLED: 'true',
+      TORRENTGALAXY_ENABLED: 'true',
+      STREAM_PREFETCH_COUNT: '0',
+      STREAM_RESULT_WAIT_MS: '0',
+      STREAM_READINESS_GATE_ENABLED: 'false',
+      CODEC_PROBE_ENABLED: 'false',
+      STREAM_MIN_SEEDERS: '1',
+      STREAM_MAX_RESULTS: '10'
+    },
+    fetchImpl: async (url, init) => {
+      const requestUrl = String(url);
+      requests.push({ url: requestUrl, init });
+      if (requestUrl.startsWith('https://torrentio.strem.fun/')) {
+        return jsonResponse({
+          streams: [
+            {
+              infoHash: HASH_TORRENTIO,
+              name: 'Torrentio\n1080p',
+              title: 'Downfall.2004.GERMAN.1080p.mkv\n👤 50 💾 4 GB',
+              behaviorHints: { filename: 'Downfall.2004.GERMAN.1080p.mkv' }
+            }
+          ]
+        });
+      }
+      if (requestUrl.startsWith('https://api.knaben.org/')) {
+        return jsonResponse({
+          hits: [
+            {
+              title: 'Downfall 2004 German 1080p BluRay x265 5.1 BONE',
+              category: 'Movies / HD',
+              hash: HASH_KNABEN.toUpperCase(),
+              seeders: 90,
+              liveSeeders: 85,
+              bytes: 3 * 1024 ** 3,
+              magnetUrl: `magnet:?xt=urn:btih:${HASH_KNABEN}&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce`
+            }
+          ]
+        });
+      }
+      if (requestUrl.startsWith('https://torrentgalaxy.one/')) {
+        return jsonResponse(tgxRow);
+      }
+      if (requestUrl.startsWith('https://v3-cinemeta.strem.io/')) {
+        return jsonResponse({
+          meta: { name: 'Downfall', year: '2004', country: 'Germany' }
+        });
+      }
+      throw new Error(`unexpected fetch: ${requestUrl}`);
+    }
+  });
+
+  assert.ok(app.knaben);
+  assert.ok(app.torrentgalaxy);
+  assert.ok(app.metadata);
+  const result = await app.addon.handleStream({
+    type: 'movie',
+    id: 'tt0363163',
+    extra: { _base: 'http://host' }
+  });
+  const hashes = result.streams.map((stream) =>
+    new URL(stream.url).searchParams.get('infoHash')
+  );
+  assert.ok(hashes.includes(HASH_TORRENTIO));
+  assert.ok(hashes.includes(HASH_KNABEN));
+  assert.ok(hashes.includes(HASH_TGX));
+  const knabenStream = result.streams.find(
+    (stream) => new URL(stream.url).searchParams.get('infoHash') === HASH_KNABEN
+  );
+  assert.equal(knabenStream.name, 'Knaben\n1080p');
+  assert.match(knabenStream.title, /Audio: 🇩🇪 German/);
+  const tgxStream = result.streams.find(
+    (stream) => new URL(stream.url).searchParams.get('infoHash') === HASH_TGX
+  );
+  assert.equal(tgxStream.name, 'TorrentGalaxy\n2160p');
+  assert.match(tgxStream.title, /^Der Untergang 2004/);
+  assert.match(tgxStream.title, /Audio: 🇩🇪 German/);
+  assert.ok(
+    requests.some((request) => request.url.startsWith('https://api.knaben.org/v2/search?'))
+  );
+  assert.ok(
+    requests.some((request) =>
+      request.url.startsWith('https://torrentgalaxy.one/get-posts/?')
+    )
+  );
+});
+
 test('createApp stays fail-open when the optional MediaFusion source fails', async () => {
   const app = createApp({
     env: {

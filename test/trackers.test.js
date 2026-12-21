@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   buildMagnetLink,
+  extractMagnetTrackers,
   extractTrackerUrls,
   normalizeTrackerList,
   normalizeTrackerUrl
@@ -48,6 +49,22 @@ test('buildMagnetLink adds encoded trackers only for valid hashes', () => {
   assert.ok(link.includes(encodeURIComponent('https://tracker.example/ann?x=1&y=2')));
   assert.equal(buildMagnetLink(hash, []), hash);
   assert.equal(buildMagnetLink('not-a-hash', ['udp://t.example:80/a']), 'not-a-hash');
+});
+
+test('extractMagnetTrackers decodes tr parameters and validates them', () => {
+  const magnet =
+    'magnet:?xt=urn:btih:' + 'A'.repeat(40) +
+    '&dn=Movie%20Name&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce' +
+    '&tr=https%3A%2F%2Ftracker.example%2Fann%3Fx%3D1%26y%3D2' +
+    '&tr=wss%3A%2F%2Fbad.example%2Fannounce' +
+    '&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce' +
+    '&tr=bad%ZZ';
+  assert.deepEqual(extractMagnetTrackers(magnet), [
+    'udp://tracker.opentrackr.org:1337/announce',
+    'https://tracker.example/ann?x=1&y=2'
+  ]);
+  assert.deepEqual(extractMagnetTrackers('not-a-magnet'), []);
+  assert.deepEqual(extractMagnetTrackers(null), []);
 });
 
 test('tracker normalization rejects websocket trackers and oversized URLs', () => {

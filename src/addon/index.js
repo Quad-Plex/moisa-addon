@@ -50,7 +50,7 @@ const MANIFEST = Object.freeze({
   version: pkg.version,
   name: 'Moisa',
   description:
-    'Stremio addon that resolves Torrentio, Comet and optional MediaFusion streams through TorrServer with filename-based file selection and caching.',
+    'Stremio addon that resolves Torrentio, Comet, optional MediaFusion, Knaben and TorrentGalaxy streams through TorrServer with filename-based file selection and caching.',
   resources: ['stream'],
   types: ['movie', 'series'],
   idPrefixes: ['tt'],

@@ -196,6 +196,9 @@ function dedupeStreamCandidates(candidates) {
     if (Array.isArray(candidate.trackers) || Array.isArray(candidate.sources)) {
       merged = mergeTrackerFields(merged, candidate);
     }
+    if (candidate.trustedTitleMatch === true && merged.trustedTitleMatch !== true) {
+      merged = { ...merged, trustedTitleMatch: true };
+    }
     streams[entry.index] = merged;
     entry.candidate = merged;
   };
@@ -651,6 +654,10 @@ function filterCandidatesByTitle(candidates, titles, options = {}) {
   let titleFilteredCount = 0;
   let titleFallbackCount = 0;
   for (const candidate of candidates) {
+    if (candidate && candidate.trustedTitleMatch === true) {
+      streams.push(candidate);
+      continue;
+    }
     if (
       candidate &&
       !candidateTitleMatches(
@@ -807,7 +814,12 @@ function createStreamSources({
     : [];
   const hasYearValidatedSource = sourceList.some((source) => {
     const name = source.name.toLowerCase();
-    return name === 'comet' || name === 'mediafusion';
+    return (
+      name === 'comet' ||
+      name === 'mediafusion' ||
+      name === 'knaben' ||
+      name === 'torrentgalaxy'
+    );
   });
   const graceMs =
     Number.isFinite(sourceGraceMs) && sourceGraceMs >= 0

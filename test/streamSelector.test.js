@@ -1801,6 +1801,34 @@ test('detectAudioLanguages handles many-audio-track releases and ignores DEU Tra
   assert.equal(germanTransferTag.languages.has('ger'), true);
 });
 
+test('DTS-HD.HR audio format tags do not count as Croatian language evidence', () => {
+  const stream = candidate({
+    infoHash: HASH('7'),
+    name: 'Torrentio\n4k',
+    title:
+      'Der Untergang 2004 2160p UHD BDRip HEVC 10bit HDR DTS-HD.HR.5.1 MUSHR00M\n' +
+      '👤 28 💾 23.8 GB',
+    behaviorHints: {}
+  });
+  const detected = detectAudioLanguages(stream);
+  assert.equal(detected.hasSignal, false);
+  assert.equal(detected.languages.size, 0);
+
+  const selected = selectStreamCandidates(
+    [stream],
+    {
+      languages: ['ger', 'eng'],
+      sortKeys: ['quality', 'seeders'],
+      maxResults: 10,
+      originalLanguage: 'ger',
+      inferOriginalLanguage: true
+    },
+    silentLogger()
+  );
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].infoHash, HASH('7'));
+});
+
 test('parseQualityBreakdown returns hdrRank 0 for CAM releases', () => {
   assert.deepEqual(
     parseQualityBreakdown(

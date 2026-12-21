@@ -5,9 +5,10 @@
 ## Moisa – Stremio addon for TorrServer
 
 Moisa is a small self-hosted Stremio addon that takes torrent stream
-candidates from Torrentio, Comet and optional MediaFusion and points playback
-at a TorrServer instance you control. Playback uses your own TorrServer for buffering, metadata, and 4K
-streaming.
+candidates from Torrentio, Comet, optional MediaFusion and the optional Knaben
+and TorrentGalaxy public torrent search sources and points playback at a
+TorrServer instance you control. Playback uses your own TorrServer for buffering,
+metadata, and 4K streaming.
 
 This is the `Quad-Plex/moisa-addon` fork of
 [peronecode/moisa-addon](https://github.com/peronecode/moisa-addon).
@@ -53,7 +54,8 @@ This is the `Quad-Plex/moisa-addon` fork of
   collapses all remaining metadata lines (Comet's emoji `📹`/`⭐`/`🏷️`/`💾`
   rows) into one long ` | `-separated line, and appends the Audio/Codec line
   last, so every stream uses at most three lines.
-- **Source union and dedupe:** Torrentio, Comet and optional MediaFusion are
+- **Source union and dedupe:** Torrentio, Comet, optional MediaFusion, Knaben
+  and TorrentGalaxy are
   queried in parallel (failures of one do not block the others), merged in
   source order, and deduplicated by infoHash + normalized filename before
   selection (MediaFusion duplicates collapse onto Torrentio/Comet candidates
@@ -76,6 +78,21 @@ This is the `Quad-Plex/moisa-addon` fork of
   MediaFusion contributes only torrents Torrentio/Comet lack. The public
   ElfHosted instance disables Direct P2P (`disabled_providers: ["p2p"]`), so
   the deployed config uses the P2P-enabled Midnight community instance.
+- **Optional Knaben and TorrentGalaxy search sources:** `KNABEN_ENABLED=true`
+  queries Knaben's public v2 search API by title (and series episode code) and
+  maps hits with trackers, size and live seeder counts into Moisa candidates.
+  `TORRENTGALAXY_ENABLED=true` queries TorrentGalaxy's HTML search (`tgok=1`
+  cookie) by IMDb ID plus title+German for movies and title+episode+German for
+  series, extracting magnets, sizes, seeders, categories and IMDb links. Both
+  trim candidates to the requested movie/series identity (including exact
+  series episode/title matching), preserve trackers, cache results, fail open
+  when an upstream query errors, and are deduplicated onto earlier sources.
+  They surface public German-dubbed / 5.1 movie releases (e.g. Downfall,
+  The Furious, Das Boot) that Torrentio/Comet alone may miss. TorrentGalaxy
+  IMDb-ID matches can mark a localized release's torrent hash as
+  identity-verified, so a matching earlier row is not discarded by the title
+  filter. Both sources are primary (awaited like Torrentio) and disabled by
+  default; the Pi unit enables them with 8 s timeouts and 5 min caches.
 - **Configurable stream selection:** candidates are ordered strictly by
   language group (`STREAM_LANGUAGES`, German before English by default), so
   every candidate in the preferred language precedes every later-language
@@ -300,7 +317,17 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `MEDIAFUSION_CACHE_TTL_MS` | `300000` | MediaFusion result cache TTL in ms; `0` disables caching (`0-3600000`) |
 | `MEDIAFUSION_CACHE_MAX_ENTRIES` | `100` | Maximum cached MediaFusion entries (`1-10000`) |
 | `MEDIAFUSION_CACHE_MAX_BYTES` | `33554432` | Maximum total cached MediaFusion JSON bytes (`1024-268435456`) |
-| `CINEMETA_ENABLED` | `true` | Enable cached Cinemeta metadata for Comet year validation, the title/original/alias filter and original-language inference; queried when Comet, `STREAM_TITLE_FILTER_ENABLED` or `STREAM_INFER_ORIGINAL_LANGUAGE` needs it |
+| `KNABEN_ENABLED` | `false` | Enable the optional Knaben public torrent search source (v2 API); the Pi unit sets `true` |
+| `KNABEN_BASE` | `https://api.knaben.org` | Knaben API base URL (http/https) |
+| `KNABEN_TIMEOUT_MS` | `8000` | Knaben query timeout (`100-120000`) |
+| `KNABEN_CACHE_TTL_MS` | `300000` | Knaben result cache TTL in ms; `0` disables caching (`0-3600000`) |
+| `KNABEN_CACHE_MAX_ENTRIES` | `100` | Maximum cached Knaben entries (`1-10000`) |
+| `TORRENTGALAXY_ENABLED` | `false` | Enable the optional TorrentGalaxy HTML search source; the Pi unit sets `true` |
+| `TORRENTGALAXY_BASE` | `https://torrentgalaxy.one` | TorrentGalaxy base URL (http/https) |
+| `TORRENTGALAXY_TIMEOUT_MS` | `8000` | TorrentGalaxy search timeout (`100-120000`) |
+| `TORRENTGALAXY_CACHE_TTL_MS` | `300000` | TorrentGalaxy result cache TTL in ms; `0` disables caching (`0-3600000`) |
+| `TORRENTGALAXY_CACHE_MAX_ENTRIES` | `100` | Maximum cached TorrentGalaxy entries (`1-10000`) |
+| `CINEMETA_ENABLED` | `true` | Enable cached Cinemeta metadata for Comet year validation, the title/original/alias filter and original-language inference; queried when Comet, MediaFusion, Knaben, TorrentGalaxy, `STREAM_TITLE_FILTER_ENABLED` or `STREAM_INFER_ORIGINAL_LANGUAGE` needs it |
 | `CINEMETA_BASE` | `https://v3-cinemeta.strem.io` | Cinemeta service base URL |
 | `CINEMETA_TIMEOUT_MS` | `2500` | Cinemeta request timeout (`100-30000`); failures fail open |
 | `TORRSERVER_URL` | `http://127.0.0.1:8090` | TorrServer URL returned to Stremio in `/play` redirects; absolute URL or root-relative path like `/ts` resolved per request |
@@ -643,6 +670,10 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `MEDIAFUSION_ENABLED`, `MEDIAFUSION_BASE`, `MEDIAFUSION_PATH_PREFIX`,
 `MEDIAFUSION_TIMEOUT_MS`, `MEDIAFUSION_CACHE_TTL_MS`,
 `MEDIAFUSION_CACHE_MAX_ENTRIES`, `MEDIAFUSION_CACHE_MAX_BYTES`,
+`KNABEN_ENABLED`, `KNABEN_BASE`, `KNABEN_TIMEOUT_MS`, `KNABEN_CACHE_TTL_MS`,
+`KNABEN_CACHE_MAX_ENTRIES`, `TORRENTGALAXY_ENABLED`, `TORRENTGALAXY_BASE`,
+`TORRENTGALAXY_TIMEOUT_MS`, `TORRENTGALAXY_CACHE_TTL_MS`,
+`TORRENTGALAXY_CACHE_MAX_ENTRIES`,
 `CINEMETA_ENABLED`, `CINEMETA_BASE`, `CINEMETA_TIMEOUT_MS`, and `LOG_LEVEL`. The 30-minute stale window
 for expired Torrentio/Comet cache entries is fixed; the TTL itself is controlled by
 `TORRENTIO_CACHE_TTL_MS` (Torrentio) and `COMET_CACHE_TTL_MS` (Comet).
@@ -696,6 +727,9 @@ src/services/streamSource.js  Shared cached fetch service (TTL/LRU/byte/concurre
 src/services/torrentio.js     Torrentio source adapter
 src/services/comet.js         Comet source adapter + stream normalization
 src/services/mediafusion.js   Optional MediaFusion source adapter + normalization
+src/services/knaben.js        Optional Knaben public search source adapter
+src/services/torrentgalaxy.js Optional TorrentGalaxy HTML search adapter
+src/services/titleSearchSource.js Shared title-search candidate/cache helpers
 src/services/metadata.js      Cached Cinemeta movie year/title lookup (fail-open)
 src/services/streamSources.js Parallel source merge, dedupe, year/size helpers
 src/services/torrserver.js    TorrServer metadata lookup, deadline, file-id picking
@@ -703,7 +737,7 @@ src/services/codecProbe.js    Loopback TorrServer + ffprobe codec probe/cache
 src/services/streamSelector.js Language/quality/seeder filtering and ranking
 src/http/handler.js           HTTP routes, streaming assets, validation, headers
 src/http/configure.html       Configuration/install page
-src/utils/http.js             Fetch JSON helper with timeout/byte limits
+src/utils/http.js             Fetch JSON/text helpers with timeout/byte limits
 src/utils/keepaliveFetch.js   Zero-dependency keep-alive HTTP(S) fetch transport
 src/utils/languages.js        Language aliases, flags, and token maps
 src/utils/logger.js           Leveled console logger

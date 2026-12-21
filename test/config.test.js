@@ -30,6 +30,16 @@ test('loadConfig returns validated defaults', () => {
     mediafusionCacheTtlMs: 300000,
     mediafusionCacheMaxEntries: 100,
     mediafusionCacheMaxBytes: 33554432,
+    knabenEnabled: false,
+    knabenBase: 'https://api.knaben.org',
+    knabenTimeoutMs: 8000,
+    knabenCacheTtlMs: 300000,
+    knabenCacheMaxEntries: 100,
+    torrentgalaxyEnabled: false,
+    torrentgalaxyBase: 'https://torrentgalaxy.one',
+    torrentgalaxyTimeoutMs: 8000,
+    torrentgalaxyCacheTtlMs: 300000,
+    torrentgalaxyCacheMaxEntries: 100,
     cinemetaEnabled: true,
     cinemetaBase: 'https://v3-cinemeta.strem.io',
     cinemetaTimeoutMs: 2500,
@@ -105,6 +115,16 @@ test('loadConfig parses and normalizes environment overrides', () => {
     COMET_CACHE_TTL_MS: '120000',
     COMET_CACHE_MAX_ENTRIES: '25',
     COMET_CACHE_MAX_BYTES: '2097152',
+    KNABEN_ENABLED: 'true',
+    KNABEN_BASE: 'https://knaben.example/',
+    KNABEN_TIMEOUT_MS: '7000',
+    KNABEN_CACHE_TTL_MS: '120000',
+    KNABEN_CACHE_MAX_ENTRIES: '50',
+    TORRENTGALAXY_ENABLED: 'true',
+    TORRENTGALAXY_BASE: 'https://tgx.example/',
+    TORRENTGALAXY_TIMEOUT_MS: '6500',
+    TORRENTGALAXY_CACHE_TTL_MS: '180000',
+    TORRENTGALAXY_CACHE_MAX_ENTRIES: '40',
     CINEMETA_ENABLED: 'true',
     CINEMETA_BASE: 'https://meta.example/',
     CINEMETA_TIMEOUT_MS: '2000',
@@ -168,6 +188,16 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.equal(config.cometCacheTtlMs, 120000);
   assert.equal(config.cometCacheMaxEntries, 25);
   assert.equal(config.cometCacheMaxBytes, 2097152);
+  assert.equal(config.knabenEnabled, true);
+  assert.equal(config.knabenBase, 'https://knaben.example');
+  assert.equal(config.knabenTimeoutMs, 7000);
+  assert.equal(config.knabenCacheTtlMs, 120000);
+  assert.equal(config.knabenCacheMaxEntries, 50);
+  assert.equal(config.torrentgalaxyEnabled, true);
+  assert.equal(config.torrentgalaxyBase, 'https://tgx.example');
+  assert.equal(config.torrentgalaxyTimeoutMs, 6500);
+  assert.equal(config.torrentgalaxyCacheTtlMs, 180000);
+  assert.equal(config.torrentgalaxyCacheMaxEntries, 40);
   assert.equal(config.cinemetaEnabled, true);
   assert.equal(config.cinemetaBase, 'https://meta.example');
   assert.equal(config.cinemetaTimeoutMs, 2000);
@@ -308,6 +338,18 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ COMET_CACHE_MAX_ENTRIES: '0' }, /COMET_CACHE_MAX_ENTRIES must be between/],
     [{ COMET_CACHE_MAX_BYTES: '100' }, /COMET_CACHE_MAX_BYTES must be between/],
     [{ COMET_ENABLED: 'maybe' }, /COMET_ENABLED must be a boolean/],
+    [{ KNABEN_BASE: 'ftp://example.com' }, /must use http or https/],
+    [{ KNABEN_BASE: '' }, /must not be empty/],
+    [{ KNABEN_TIMEOUT_MS: '10' }, /KNABEN_TIMEOUT_MS must be between/],
+    [{ KNABEN_CACHE_TTL_MS: '-1' }, /KNABEN_CACHE_TTL_MS/],
+    [{ KNABEN_CACHE_MAX_ENTRIES: '0' }, /KNABEN_CACHE_MAX_ENTRIES must be between/],
+    [{ KNABEN_ENABLED: 'maybe' }, /KNABEN_ENABLED must be a boolean/],
+    [{ TORRENTGALAXY_BASE: 'ftp://example.com' }, /must use http or https/],
+    [{ TORRENTGALAXY_BASE: '' }, /must not be empty/],
+    [{ TORRENTGALAXY_TIMEOUT_MS: '10' }, /TORRENTGALAXY_TIMEOUT_MS must be between/],
+    [{ TORRENTGALAXY_CACHE_TTL_MS: '-1' }, /TORRENTGALAXY_CACHE_TTL_MS/],
+    [{ TORRENTGALAXY_CACHE_MAX_ENTRIES: '0' }, /TORRENTGALAXY_CACHE_MAX_ENTRIES must be between/],
+    [{ TORRENTGALAXY_ENABLED: 'maybe' }, /TORRENTGALAXY_ENABLED must be a boolean/],
     [{ CINEMETA_BASE: 'ftp://example.com' }, /must use http or https/],
     [{ CINEMETA_TIMEOUT_MS: '50' }, /CINEMETA_TIMEOUT_MS must be between/],
     [{ CINEMETA_ENABLED: 'maybe' }, /CINEMETA_ENABLED must be a boolean/],

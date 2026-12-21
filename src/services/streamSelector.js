@@ -35,7 +35,7 @@ const FRENCH_RELEASE_MARKER_REGEX =
 // Russian/English tracks; strip it before language detection so it cannot
 // create a false German match.
 const NON_AUDIO_LANGUAGE_CONTEXT_REGEX =
-  /\b(?:deu|ger|german|deutsch|de)\s*[._-]?\s*(?:transfer|source)\b/gi;
+  /\b(?:(?:deu|ger|german|deutsch|de)\s*[._-]?\s*(?:transfer|source)|(?:dts(?:[-._\s]?hd)?|dts[-._\s]?x)[-._\s]*(?:hr|hra|ma))\b/gi;
 const SHORT_CODE_BRACKET_REGEX = /\[\s*[A-Z]{2}(?:\s*[-/,]\s*[A-Z]{2})*\s*\]/g;
 const BRACKET_CODE_REGEX =
   /\[\s*([A-Za-z]{2,3}(?:\s*[-/,]\s*[A-Za-z]{2,3})*)\s*\]/g;

@@ -95,11 +95,10 @@ async function readLimitedText(response, maxBytes, url) {
 }
 
 /**
- * Fetch JSON over HTTP(S) with a hard timeout, incrementally enforced byte
- * limit, and pooled native fetch connections. An optional tolerant mode lets
- * callers such as TorrServer treat empty/plain-text 2xx responses as null.
+ * Fetch a text body over HTTP(S) with a hard timeout, incrementally enforced
+ * byte limit, and pooled native fetch connections.
  */
-async function fetchJson(
+async function fetchResponseText(
   url,
   {
     method = 'GET',
@@ -108,8 +107,8 @@ async function fetchJson(
     timeoutMs = 10000,
     fetchImpl = globalThis.fetch,
     maxBytes = DEFAULT_MAX_BYTES,
-    tolerateInvalidJson = false,
-    signal
+    signal,
+    accept = 'application/json'
   } = {}
 ) {
   if (typeof fetchImpl !== 'function') {
@@ -134,7 +133,7 @@ async function fetchJson(
   }
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  const requestHeaders = { Accept: 'application/json', ...headers };
+  const requestHeaders = { Accept: accept, ...headers };
   const init = {
     method,
     headers: requestHeaders,
@@ -177,9 +176,8 @@ async function fetchJson(
       throw new HttpError(`Upstream HTTP ${status}`, { status, url });
     }
 
-    let text;
     try {
-      text = await readLimitedText(response, maxBytes, url);
+      return await readLimitedText(response, maxBytes, url);
     } catch (err) {
       if (err instanceof HttpError) {
         if (err.url === undefined) err.url = url;
@@ -200,21 +198,6 @@ async function fetchJson(
         cause: err
       });
     }
-
-    if (tolerateInvalidJson) {
-      if (!text || !text.trim()) return null;
-      try {
-        return JSON.parse(text);
-      } catch {
-        return null;
-      }
-    }
-
-    try {
-      return JSON.parse(text);
-    } catch {
-      throw new HttpError('Upstream returned invalid JSON', { url });
-    }
   } finally {
     clearTimeout(timer);
     if (signal) {
@@ -223,7 +206,43 @@ async function fetchJson(
   }
 }
 
+/**
+ * Fetch JSON over HTTP(S) with a hard timeout, incrementally enforced byte
+ * limit, and pooled native fetch connections. An optional tolerant mode lets
+ * callers such as TorrServer treat empty/plain-text 2xx responses as null.
+ */
+async function fetchJson(url, { tolerateInvalidJson = false, ...options } = {}) {
+  const text = await fetchResponseText(url, {
+    ...options,
+    accept: 'application/json'
+  });
+
+  if (tolerateInvalidJson) {
+    if (!text || !text.trim()) return null;
+    try {
+      return JSON.parse(text);
+    } catch {
+      return null;
+    }
+  }
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError('Upstream returned invalid JSON', { url });
+  }
+}
+
+/**
+ * Fetch a text/HTML body over HTTP(S) with the same timeout, byte-limit and
+ * cancellation guarantees as fetchJson.
+ */
+async function fetchText(url, { accept = 'text/html', ...options } = {}) {
+  return fetchResponseText(url, { ...options, accept });
+}
+
 module.exports = {
   HttpError,
-  fetchJson
+  fetchJson,
+  fetchText
 };

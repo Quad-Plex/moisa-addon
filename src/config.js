@@ -383,6 +383,44 @@ function loadConfig(env = process.env) {
       { min: 1024, max: 268435456 }
     ),
 
+    knabenEnabled: parseBoolean(env, 'KNABEN_ENABLED', false),
+    knabenBase: parseHttpUrl(env, 'KNABEN_BASE', 'https://api.knaben.org'),
+    knabenTimeoutMs: parseInteger(env, 'KNABEN_TIMEOUT_MS', 8000, {
+      min: 100,
+      max: 120000
+    }),
+    knabenCacheTtlMs: parseInteger(env, 'KNABEN_CACHE_TTL_MS', 300000, {
+      min: 0,
+      max: 3600000
+    }),
+    knabenCacheMaxEntries: parseInteger(env, 'KNABEN_CACHE_MAX_ENTRIES', 100, {
+      min: 1,
+      max: 10000
+    }),
+
+    torrentgalaxyEnabled: parseBoolean(env, 'TORRENTGALAXY_ENABLED', false),
+    torrentgalaxyBase: parseHttpUrl(
+      env,
+      'TORRENTGALAXY_BASE',
+      'https://torrentgalaxy.one'
+    ),
+    torrentgalaxyTimeoutMs: parseInteger(env, 'TORRENTGALAXY_TIMEOUT_MS', 8000, {
+      min: 100,
+      max: 120000
+    }),
+    torrentgalaxyCacheTtlMs: parseInteger(
+      env,
+      'TORRENTGALAXY_CACHE_TTL_MS',
+      300000,
+      { min: 0, max: 3600000 }
+    ),
+    torrentgalaxyCacheMaxEntries: parseInteger(
+      env,
+      'TORRENTGALAXY_CACHE_MAX_ENTRIES',
+      100,
+      { min: 1, max: 10000 }
+    ),
+
     cinemetaEnabled: parseBoolean(env, 'CINEMETA_ENABLED', true),
     cinemetaBase: parseHttpUrl(
       env,
