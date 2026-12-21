@@ -7,6 +7,7 @@ const {
   createTorrentGalaxyService,
   decodeHtmlEntities,
   isChallengePage,
+  parseTorrentGalaxyCount,
   parseTorrentGalaxyHtml
 } = require('../src/services/torrentgalaxy');
 const { detectAudioLanguages, parseSeederInfo } = require('../src/services/streamSelector');
@@ -61,6 +62,16 @@ test('decodeHtmlEntities and isChallengePage handle TorrentGalaxy markup', () =>
   assert.equal(isChallengePage('<div>normal search</div>'), false);
 });
 
+test('parseTorrentGalaxyCount normalizes formatted seeder counts', () => {
+  assert.equal(parseTorrentGalaxyCount('149'), 149);
+  assert.equal(parseTorrentGalaxyCount('1,234'), 1234);
+  assert.equal(parseTorrentGalaxyCount('1.2K'), 1200);
+  assert.equal(parseTorrentGalaxyCount('2M'), 2000000);
+  assert.equal(parseTorrentGalaxyCount('0'), 0);
+  assert.equal(parseTorrentGalaxyCount('abc'), undefined);
+  assert.equal(parseTorrentGalaxyCount(''), undefined);
+});
+
 test('parseTorrentGalaxyHtml maps rows, extracts trackers and rejects mismatched films', () => {
   const html = [
     '<html><body>',
@@ -96,11 +107,53 @@ test('parseTorrentGalaxyHtml maps rows, extracts trackers and rejects mismatched
       imdb: null,
       magnet: `magnet:?xt=urn:btih:${HASH_B}`
     }),
-    { type: 'movie', imdbId: 'tt0363163', kind: 'imdb', titles: [] }
+    {
+      type: 'movie',
+      imdbId: 'tt0363163',
+      kind: 'imdb',
+      titles: ['Downfall'],
+      expectedYear: 2004
+    }
   );
   assert.equal(idSearch.length, 1);
   assert.equal(idSearch[0].infoHash, HASH_B);
   assert.equal(idSearch[0].name, 'TorrentGalaxy\n1080p');
+  assert.equal(idSearch[0].trustedTitleMatch, true);
+
+  const unverifiedIdSearch = parseTorrentGalaxyHtml(
+    row({
+      title: 'Completely Unrelated Feature',
+      category: null,
+      imdb: null,
+      magnet: `magnet:?xt=urn:btih:${'e'.repeat(40)}`
+    }),
+    {
+      type: 'movie',
+      imdbId: 'tt0363163',
+      kind: 'imdb',
+      titles: ['Downfall'],
+      expectedYear: 2004
+    }
+  );
+  assert.deepEqual(unverifiedIdSearch, []);
+
+  const localizedYearMatch = parseTorrentGalaxyHtml(
+    row({
+      title: 'Der Untergang 2004 2160p UHD BDRip German DTS 5.1',
+      category: null,
+      imdb: null,
+      magnet: `magnet:?xt=urn:btih:${'f'.repeat(40)}`
+    }),
+    {
+      type: 'movie',
+      imdbId: 'tt0363163',
+      kind: 'imdb',
+      titles: ['Downfall'],
+      expectedYear: 2005
+    }
+  );
+  assert.equal(localizedYearMatch.length, 1);
+  assert.equal(localizedYearMatch[0].trustedTitleMatch, true);
 });
 
 test('parseTorrentGalaxyHtml enforces series title tokens and episode markers', () => {
@@ -128,6 +181,30 @@ test('parseTorrentGalaxyHtml enforces series title tokens and episode markers', 
       category: 'TV',
       imdb: 'tt5753856',
       magnet: `magnet:?xt=urn:btih:${'c'.repeat(40)}`
+    }),
+    row({
+      title: 'Dark S01E01-E02 Secrets 1080p GERMAN',
+      category: 'TV',
+      imdb: 'tt5753856',
+      magnet: `magnet:?xt=urn:btih:${'5'.repeat(40)}`
+    }),
+    row({
+      title: 'Dark S01E01.E02 Secrets 1080p GERMAN',
+      category: 'TV',
+      imdb: 'tt5753856',
+      magnet: `magnet:?xt=urn:btih:${'6'.repeat(40)}`
+    }),
+    row({
+      title: 'Dark S01E01-02 Secrets 1080p GERMAN',
+      category: 'TV',
+      imdb: 'tt5753856',
+      magnet: `magnet:?xt=urn:btih:${'7'.repeat(40)}`
+    }),
+    row({
+      title: 'Dark S01E01 - 1080p WEB-DL GERMAN',
+      category: 'TV',
+      imdb: 'tt5753856',
+      magnet: `magnet:?xt=urn:btih:${'8'.repeat(40)}`
     })
   ].join('\n');
   const candidates = parseTorrentGalaxyHtml(html, {
@@ -138,10 +215,47 @@ test('parseTorrentGalaxyHtml enforces series title tokens and episode markers', 
     season: 1,
     episode: 1
   });
-  assert.equal(candidates.length, 1);
+  assert.equal(candidates.length, 2);
   assert.match(candidates[0].title, /^Dark S01E01 Secrets/);
+  assert.match(candidates[1].title, /^Dark S01E01 - 1080p/);
   assert.equal(candidates[0].name, 'TorrentGalaxy\n1080p');
   assert.equal(candidates[0].trustedTitleMatch, true);
+
+  const englishGameRows = parseTorrentGalaxyHtml(
+    [
+      row({
+        title: 'The English Game S01E01 1080p GERMAN',
+        category: 'TV',
+        imdb: 'tt10000001',
+        magnet: `magnet:?xt=urn:btih:${'9'.repeat(40)}`
+      }),
+      row({
+        title: 'The French Connection S01E01 1080p GERMAN',
+        category: 'TV',
+        imdb: 'tt10000001',
+        magnet: `magnet:?xt=urn:btih:${'0'.repeat(40)}`
+      })
+    ].join('\n'),
+    {
+      type: 'series',
+      imdbId: 'tt10000001',
+      kind: 'title',
+      titles: ['The English Game'],
+      season: 1,
+      episode: 1
+    }
+  );
+  assert.equal(englishGameRows.length, 1);
+  assert.match(englishGameRows[0].title, /^The English Game/);
+});
+
+test('parseTorrentGalaxyHtml normalizes formatted seeder counts', () => {
+  const candidates = parseTorrentGalaxyHtml(
+    row({ seeders: '1.2K' }),
+    { type: 'movie', imdbId: 'tt0363163', kind: 'title', titles: ['Downfall'] }
+  );
+  assert.equal(candidates.length, 1);
+  assert.deepEqual(parseSeederInfo(candidates[0]), { known: true, count: 1200 });
 });
 
 test('buildTorrentGalaxyQueries adds IMDb and German title searches', () => {
@@ -257,4 +371,54 @@ test('createTorrentGalaxyService rejects verification pages and fail-open partia
   const streams = await partial.getStreams({ type: 'movie', id: 'tt0363163' });
   assert.equal(streams.length, 1);
   assert.equal(streams[0].infoHash, HASH_A);
+});
+
+test('createTorrentGalaxyService does not cache empty results while metadata is unavailable', async () => {
+  let info = null;
+  let metadataCalls = 0;
+  let fetches = 0;
+  const service = createTorrentGalaxyService({
+    cacheTtlMs: 60000,
+    metadata: {
+      async getTitleInfo() {
+        metadataCalls += 1;
+        return info;
+      }
+    },
+    fetchImpl: async () => {
+      fetches += 1;
+      return jsonResponse(
+        row({
+          title: 'Dark S01E01 Secrets 1080p DUAL',
+          category: 'TV',
+          imdb: 'tt5753856',
+          magnet: `magnet:?xt=urn:btih:${'a'.repeat(40)}`
+        })
+      );
+    },
+    logger: silentLogger(),
+    now: () => 1000
+  });
+  assert.deepEqual(
+    await service.getStreams({ type: 'series', id: 'tt5753856:1:1' }),
+    []
+  );
+  assert.equal(fetches, 0);
+  assert.equal(metadataCalls, 1);
+
+  info = { name: 'Dark', titles: ['Dark'] };
+  const streams = await service.getStreams({
+    type: 'series',
+    id: 'tt5753856:1:1'
+  });
+  assert.equal(streams.length, 1);
+  assert.equal(fetches, 1);
+  assert.equal(metadataCalls, 2);
+
+  const cached = await service.getStreams({
+    type: 'series',
+    id: 'tt5753856:1:1'
+  });
+  assert.equal(cached, streams);
+  assert.equal(fetches, 1);
 });

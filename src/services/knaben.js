@@ -104,13 +104,19 @@ function createKnabenService({
   const base = String(baseUrl).replace(/\/+$/, '');
 
   async function load({ type, id }) {
-    if (!metadata || typeof metadata.getTitleInfo !== 'function') return [];
+    if (!metadata || typeof metadata.getTitleInfo !== 'function') {
+      return { streams: [], cacheable: false };
+    }
     const series =
       type === 'series' ? parseSeriesId(id) : { season: undefined, episode: undefined };
-    if (type === 'series' && !series) return [];
+    if (type === 'series' && !series) {
+      return { streams: [], cacheable: false };
+    }
     const info = await metadata.getTitleInfo({ type, id });
     const titles = uniqueTitles(info, 3);
-    if (titles.length === 0) return [];
+    if (titles.length === 0) {
+      return { streams: [], cacheable: false };
+    }
 
     const queries = buildKnabenQueries({
       type,
@@ -168,7 +174,10 @@ function createKnabenService({
     if (succeeded === 0) {
       throw lastError || new Error('Knaben queries failed');
     }
-    return dedupeCandidateList(candidates);
+    return {
+      streams: dedupeCandidateList(candidates),
+      cacheable: succeeded === queries.length
+    };
   }
 
   return createCachedTitleService({

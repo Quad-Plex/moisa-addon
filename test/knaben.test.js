@@ -122,6 +122,24 @@ test('normalizeKnabenHits keeps only the requested series episode and exact titl
       category: 'TV / HD',
       hash: 'd'.repeat(40),
       seeders: 20
+    },
+    {
+      title: 'Dark S01E01-E02 Secrets 1080p NF WEB-DL DUAL DDP5 1 Atmos',
+      category: 'TV / HD',
+      hash: '5'.repeat(40),
+      seeders: 20
+    },
+    {
+      title: 'Dark S01E01.E02 Secrets 1080p NF WEB-DL DUAL DDP5 1 Atmos',
+      category: 'TV / HD',
+      hash: '6'.repeat(40),
+      seeders: 20
+    },
+    {
+      title: 'Dark S01E01-02 Secrets 1080p NF WEB-DL DUAL DDP5 1 Atmos',
+      category: 'TV / HD',
+      hash: '7'.repeat(40),
+      seeders: 20
     }
   ];
   const candidates = normalizeKnabenHits(hits, {
@@ -133,6 +151,31 @@ test('normalizeKnabenHits keeps only the requested series episode and exact titl
   assert.equal(candidates.length, 1);
   assert.equal(candidates[0].infoHash, 'a'.repeat(40));
   assert.equal(candidates[0].name, 'Knaben\n1080p');
+});
+
+test('normalizeKnabenHits matches series titles containing release-keyword words', () => {
+  const hits = [
+    {
+      title: 'The English Game S01E01 1080p GERMAN',
+      category: 'TV / HD',
+      hash: 'a'.repeat(40),
+      seeders: 20
+    },
+    {
+      title: 'The French Connection S01E01 1080p GERMAN',
+      category: 'TV / HD',
+      hash: 'b'.repeat(40),
+      seeders: 30
+    }
+  ];
+  const candidates = normalizeKnabenHits(hits, {
+    type: 'series',
+    titles: ['The English Game'],
+    season: 1,
+    episode: 1
+  });
+  assert.equal(candidates.length, 1);
+  assert.match(candidates[0].title, /^The English Game/);
 });
 
 test('buildKnabenQueries asks for series episodes and uses movie titles directly', () => {
@@ -222,6 +265,59 @@ test('createKnabenService queries the v2 API, caches results and rejects failed 
   const cached = await service.getStreams({ type: 'movie', id: 'tt0363163' });
   assert.equal(cached, streams);
   assert.equal(fetches, 4);
+});
+
+test('createKnabenService does not cache empty results while metadata is unavailable', async () => {
+  let info = null;
+  let metadataCalls = 0;
+  let fetches = 0;
+  const service = createKnabenService({
+    cacheTtlMs: 60000,
+    metadata: {
+      async getTitleInfo() {
+        metadataCalls += 1;
+        return info;
+      }
+    },
+    fetchImpl: async () => {
+      fetches += 1;
+      return jsonResponse({
+        hits: [
+          {
+            title: 'Dark S01E01 Secrets 1080p GERMAN',
+            category: 'TV / HD',
+            hash: 'a'.repeat(40),
+            seeders: 20,
+            bytes: 2 * 1024 ** 3,
+            magnetUrl: `magnet:?xt=urn:btih:${'a'.repeat(40)}`
+          }
+        ]
+      });
+    },
+    now: () => 1000
+  });
+  assert.deepEqual(
+    await service.getStreams({ type: 'series', id: 'tt5753856:1:1' }),
+    []
+  );
+  assert.equal(fetches, 0);
+  assert.equal(metadataCalls, 1);
+
+  info = { name: 'Dark', titles: ['Dark'] };
+  const streams = await service.getStreams({
+    type: 'series',
+    id: 'tt5753856:1:1'
+  });
+  assert.equal(streams.length, 1);
+  assert.equal(fetches, 1);
+  assert.equal(metadataCalls, 2);
+
+  const cached = await service.getStreams({
+    type: 'series',
+    id: 'tt5753856:1:1'
+  });
+  assert.equal(cached, streams);
+  assert.equal(fetches, 1);
 });
 
 test('createKnabenService returns no candidates without metadata or series episode info', async () => {

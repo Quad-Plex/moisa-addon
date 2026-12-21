@@ -116,51 +116,104 @@ function looksLikeEpisodeRelease(title) {
 function hasEpisodeMarker(title, season, episode) {
   const value = String(title || '');
   const pattern = /(?:^|[^a-z0-9])s(\d{1,2})[\s._-]*e(\d{1,3})(?![0-9])/gi;
-  for (const match of value.matchAll(pattern)) {
-    if (Number(match[1]) !== season || Number(match[2]) !== episode) continue;
-    const endIndex = match.index + match[0].length;
-    // Reject multi-episode packs such as S01E01E02: TorrServer would select
-    // one file from the pack and could play a different episode.
-    if (/^\s*e\d{1,3}(?![0-9])/i.test(value.slice(endIndex))) continue;
-    return true;
+  const matches = [...value.matchAll(pattern)];
+  if (matches.length !== 1) return false;
+  const match = matches[0];
+  if (Number(match[1]) !== season || Number(match[2]) !== episode) return false;
+  const endIndex = match.index + match[0].length;
+  // Reject multi-episode packs/ranges such as S01E01E02, S01E01-E02,
+  // S01E01.E02, S01E01-02 and S01E01-S01E02: without a filename hint
+  // TorrServer would select one file from the pack and could play the wrong
+  // episode. A normal title tag like "S01E01 - 1080p" does not match the
+  // numeric-range branch because 1080p is not a short standalone number.
+  if (
+    /^\s*(?:(?:[-._]\s*)?(?:e\d{1,3}|s\d{1,2}[\s._-]*e\d{1,3})(?![0-9])|[-._]\s*\d{1,3}(?![0-9a-z]))/i.test(
+      value.slice(endIndex)
+    )
+  ) {
+    return false;
   }
-  return false;
+  return true;
 }
 
 const RELEASE_BOUNDARY_REGEX =
   /^(?:\d{3,4}p|4k|uhd|hdr(?:10\+?)?|dv|dolby|remux|bluray|bdremux|bdrip|brrip|web|webrip|hdtv|hdtvrip|dvdrip|dvd|xvid|divx|x264|x265|h264|hevc|av1|\d{1,2}bit|aac\d*|ac3|eac3|ddp\d*|dd\d*|dts|truehd|atmos|flac|opus|dual|multi|subbed|subs?|german|deutsch|english|eng|ger|french|fra|fre|italian|ita|spanish|spa|portuguese|por|russian|rus|japanese|jpn|korean|kor|chinese|chi|complete|repack|proper|internal|extended|unrated|directors?|cut|s\d{1,2}(?:e\d{1,3})?|season|episode|e\d{1,3})$/i;
 const RELEASE_YEAR_REGEX = /^(?:18|19|20)\d{2}$/;
+const TITLE_STOPWORDS = new Set([
+  'a',
+  'an',
+  'and',
+  'at',
+  'by',
+  'das',
+  'de',
+  'der',
+  'des',
+  'die',
+  'du',
+  'el',
+  'en',
+  'et',
+  'for',
+  'from',
+  'in',
+  'la',
+  'le',
+  'les',
+  'of',
+  'on',
+  'the',
+  'to',
+  'un',
+  'una',
+  'und',
+  'une',
+  'with'
+]);
 
-function strictTitlePrefixTokens(value) {
-  const cleaned = String(value || '')
+function normalizedTitleTokens(value) {
+  const normalized = String(value || '')
     .replace(/^\s*(?:(?:\[[^\]]*\]|\([^)]*\))\s*)+/, '')
     .replace(/\.(?:mkv|mp4|avi|mov|webm|m4v|ts|m2ts|mpg|mpeg|wmv)$/i, '')
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase();
-  const tokens = [];
-  for (const token of cleaned.match(/[\p{L}\p{N}]+/gu) || []) {
-    if (
-      tokens.length > 0 &&
-      (RELEASE_YEAR_REGEX.test(token) || RELEASE_BOUNDARY_REGEX.test(token))
-    ) {
-      break;
-    }
-    tokens.push(token);
-  }
-  return tokens;
+  return normalized.match(/[\p{L}\p{N}]+/gu) || [];
+}
+
+function movieTitleMatchesTitles(releaseTitle, titles) {
+  const releaseTokens = new Set(normalizedTitleTokens(releaseTitle));
+  if (releaseTokens.size === 0) return false;
+  return (Array.isArray(titles) ? titles : []).some((title) => {
+    const expected = normalizedTitleTokens(title);
+    const meaningful = expected.filter((token) => !TITLE_STOPWORDS.has(token));
+    const required = meaningful.length > 0 ? meaningful : expected;
+    return (
+      required.length > 0 &&
+      required.every((token) => releaseTokens.has(token))
+    );
+  });
 }
 
 function releaseMatchesSeries(candidate, titles, season, episode) {
   const releaseTitle = String(candidate.title || '').split(/\r?\n/)[0];
   if (!hasEpisodeMarker(releaseTitle, season, episode)) return false;
-  const candidateTokens = strictTitlePrefixTokens(releaseTitle);
-  if (candidateTokens.length === 0) return false;
-  const candidateKey = candidateTokens.join(' ');
-  return titles.some(
-    (title) =>
-      strictTitlePrefixTokens(title).join(' ') === candidateKey
-  );
+  const releaseTokens = normalizedTitleTokens(releaseTitle);
+  if (releaseTokens.length === 0) return false;
+  return (Array.isArray(titles) ? titles : []).some((title) => {
+    const expected = normalizedTitleTokens(title);
+    if (expected.length === 0 || releaseTokens.length <= expected.length) {
+      return false;
+    }
+    for (let index = 0; index < expected.length; index += 1) {
+      if (releaseTokens[index] !== expected[index]) return false;
+    }
+    const afterTitle = releaseTokens[expected.length];
+    return (
+      RELEASE_YEAR_REGEX.test(afterTitle) ||
+      RELEASE_BOUNDARY_REGEX.test(afterTitle)
+    );
+  });
 }
 
 function dedupeCandidateList(candidates) {
@@ -177,25 +230,48 @@ function dedupeCandidateList(candidates) {
   return result;
 }
 
+const DEFAULT_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const DEFAULT_MAX_INFLIGHT = 16;
+
 function createCachedTitleService({
   name,
   load,
   cacheTtlMs = 300000,
   cacheMaxEntries = 100,
+  cacheMaxBytes = DEFAULT_CACHE_MAX_BYTES,
+  maxInflight = DEFAULT_MAX_INFLIGHT,
   logger,
   now = Date.now
 }) {
   const cache = new Map();
   const inflight = new Map();
+  let cacheBytes = 0;
+
+  function estimateBytes(streams) {
+    try {
+      return Buffer.byteLength(JSON.stringify(streams), 'utf8');
+    } catch {
+      return Infinity;
+    }
+  }
+
+  function deleteCacheEntry(key) {
+    const entry = cache.get(key);
+    if (!entry) return;
+    cache.delete(key);
+    cacheBytes -= entry.sizeBytes;
+    if (cacheBytes < 0) cacheBytes = 0;
+  }
 
   function cacheGet(key) {
     if (!(cacheTtlMs > 0)) return undefined;
     const entry = cache.get(key);
     if (!entry) return undefined;
     if (entry.expiresAt <= now()) {
-      cache.delete(key);
+      deleteCacheEntry(key);
       return undefined;
     }
+    // Refresh recency for bounded-LRU eviction without changing byte count.
     cache.delete(key);
     cache.set(key, entry);
     return entry.streams;
@@ -203,13 +279,23 @@ function createCachedTitleService({
 
   function cacheSet(key, streams) {
     if (!(cacheTtlMs > 0)) return;
-    if (cache.has(key)) cache.delete(key);
-    while (cache.size > 0 && cache.size >= cacheMaxEntries) {
+    const sizeBytes = estimateBytes(streams);
+    if (!Number.isFinite(sizeBytes) || sizeBytes > cacheMaxBytes) return;
+    deleteCacheEntry(key);
+    while (
+      cache.size > 0 &&
+      (cache.size >= cacheMaxEntries || cacheBytes + sizeBytes > cacheMaxBytes)
+    ) {
       const oldestKey = cache.keys().next().value;
       if (oldestKey === undefined) break;
-      cache.delete(oldestKey);
+      deleteCacheEntry(oldestKey);
     }
-    cache.set(key, { streams, expiresAt: now() + cacheTtlMs });
+    cache.set(key, {
+      streams,
+      sizeBytes,
+      expiresAt: now() + cacheTtlMs
+    });
+    cacheBytes += sizeBytes;
   }
 
   async function getStreams({ type, id } = {}) {
@@ -222,15 +308,27 @@ function createCachedTitleService({
     }
     const pending = inflight.get(key);
     if (pending) return pending;
+    if (inflight.size >= maxInflight) {
+      logger?.warn?.(`${name} concurrency limit reached`, { type, id });
+      return [];
+    }
     const request = Promise.resolve()
       .then(() => load({ type, id }))
-      .then((streams) => {
-        const normalized = Array.isArray(streams) ? streams : [];
-        cacheSet(key, normalized);
+      .then((result) => {
+        const wrapped =
+          result && typeof result === 'object' && !Array.isArray(result);
+        const normalized = Array.isArray(result)
+          ? result
+          : wrapped && Array.isArray(result.streams)
+            ? result.streams
+            : [];
+        const cacheable = !(wrapped && result.cacheable === false);
+        if (cacheable) cacheSet(key, normalized);
         logger?.info?.(`fetch${name}Streams response`, {
           type,
           id,
-          count: normalized.length
+          count: normalized.length,
+          cacheable
         });
         return normalized;
       });
@@ -253,6 +351,8 @@ module.exports = {
   formatBytes,
   hasEpisodeMarker,
   looksLikeEpisodeRelease,
+  movieTitleMatchesTitles,
+  normalizedTitleTokens,
   padTwo,
   parseSeriesId,
   qualityLabel,

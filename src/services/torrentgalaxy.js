@@ -3,12 +3,14 @@
 const { fetchText } = require('../utils/http');
 const { validInfoHash } = require('../utils/validation');
 const { extractMagnetTrackers } = require('../utils/trackers');
+const { extractYears } = require('./streamSources');
 const {
   BROWSER_USER_AGENT,
   buildCandidate,
   createCachedTitleService,
   dedupeCandidateList,
   looksLikeEpisodeRelease,
+  movieTitleMatchesTitles,
   padTwo,
   parseSeriesId,
   releaseMatchesSeries,
@@ -62,7 +64,34 @@ function isChallengePage(html) {
   );
 }
 
-function extractRowCandidates(segment, { type, imdbId, kind, titles, season, episode }) {
+function parseTorrentGalaxyCount(value) {
+  const raw = String(value ?? '')
+    .trim()
+    .replace(/[\s\u00a0]+/g, '');
+  if (!raw) return undefined;
+  const suffixMatch = /([kKmM])$/.exec(raw);
+  const multiplier = suffixMatch
+    ? suffixMatch[1].toLowerCase() === 'm'
+      ? 1_000_000
+      : 1_000
+    : 1;
+  let base = suffixMatch ? raw.slice(0, -1) : raw;
+  if (/^\d{1,3}(?:,\d{3})+$/.test(base)) {
+    base = base.replace(/,/g, '');
+  } else if (/^\d+(?:[.,]\d+)?$/.test(base)) {
+    base = base.replace(',', '.');
+  } else {
+    return undefined;
+  }
+  const parsed = Number(base);
+  if (!Number.isFinite(parsed) || parsed < 0) return undefined;
+  return Math.round(parsed * multiplier);
+}
+
+function extractRowCandidates(
+  segment,
+  { type, imdbId, kind, titles, season, episode, expectedYear }
+) {
   const anchor = /<a\b[^>]*\bhref="\/post-detail\/[^"]*"[^>]*>/i.exec(segment);
   if (!anchor) return null;
   const titleAttr = /\btitle="([^"]*)"/i.exec(anchor[0]);
@@ -95,13 +124,24 @@ function extractRowCandidates(segment, { type, imdbId, kind, titles, season, epi
   if (imdbMatch && imdbId && imdbMatch[1].toLowerCase() !== imdbId.toLowerCase()) {
     return null;
   }
-  const trustedTitleMatch =
-    kind === 'imdb' ||
-    Boolean(
-      imdbMatch &&
-        imdbId &&
-        imdbMatch[1].toLowerCase() === imdbId.toLowerCase()
-    );
+  const imdbLinkMatches = Boolean(
+    imdbMatch && imdbId && imdbMatch[1].toLowerCase() === imdbId.toLowerCase()
+  );
+  let trustedTitleMatch = imdbLinkMatches;
+  if (kind === 'imdb' && !trustedTitleMatch) {
+    // ID-search pages omit the per-row IMDb link because the whole listing
+    // is scoped to that IMDb id. Still require identity evidence (matching
+    // title tokens or the expected release year ±1) before trusting a row
+    // and bypassing the movie title filter; a featured/fallback unrelated row
+    // must not be admitted as the requested film.
+    const titleEvidence = movieTitleMatchesTitles(releaseTitle, titles);
+    const releaseYears = extractYears(releaseTitle);
+    const yearEvidence =
+      Number.isSafeInteger(expectedYear) &&
+      releaseYears.some((year) => Math.abs(year - expectedYear) <= 1);
+    if (!titleEvidence && !yearEvidence) return null;
+    trustedTitleMatch = true;
+  }
 
   let infoHash = '';
   let trackers = [];
@@ -123,14 +163,15 @@ function extractRowCandidates(segment, { type, imdbId, kind, titles, season, epi
   const seedTitleIndex = segment.search(/title="Seeders\/Leechers"/i);
   if (seedTitleIndex >= 0) {
     const seedSection = segment.slice(seedTitleIndex, seedTitleIndex + 400);
-    const seedMatch = /<b>\s*(\d+)\s*<\/b>/i.exec(seedSection);
-    if (seedMatch) seeders = Number(seedMatch[1]);
+    const seedMatch = /<b>\s*([^<]+?)\s*<\/b>/i.exec(seedSection);
+    if (seedMatch) seeders = parseTorrentGalaxyCount(seedMatch[1]);
   }
   if (seeders === undefined) {
-    const green = /<font\b[^>]*color="green"[^>]*>\s*<b>\s*(\d+)\s*<\/b>/i.exec(
-      segment
-    );
-    if (green) seeders = Number(green[1]);
+    const green =
+      /<font\b[^>]*color="green"[^>]*>\s*<b>\s*([^<]+?)\s*<\/b>/i.exec(
+        segment
+      );
+    if (green) seeders = parseTorrentGalaxyCount(green[1]);
   }
 
   let sizeText = '';
@@ -165,7 +206,15 @@ function extractRowCandidates(segment, { type, imdbId, kind, titles, season, epi
 
 function parseTorrentGalaxyHtml(
   html,
-  { type, imdbId = '', kind = 'title', titles = [], season, episode } = {}
+  {
+    type,
+    imdbId = '',
+    kind = 'title',
+    titles = [],
+    season,
+    episode,
+    expectedYear
+  } = {}
 ) {
   const value = String(html || '');
   const starts = [];
@@ -187,7 +236,8 @@ function parseTorrentGalaxyHtml(
       kind,
       titles,
       season,
-      episode
+      episode,
+      expectedYear
     });
     if (candidate) candidates.push(candidate);
   }
@@ -234,14 +284,24 @@ function createTorrentGalaxyService({
     const baseId = String(id).split(':')[0];
     const series =
       type === 'series' ? parseSeriesId(id) : { season: undefined, episode: undefined };
-    if (type === 'series' && !series) return [];
+    if (type === 'series' && !series) {
+      return { streams: [], cacheable: false };
+    }
     let titles = [];
+    let metadataAvailable = false;
+    let expectedYear;
     if (metadata && typeof metadata.getTitleInfo === 'function') {
       const info = await metadata.getTitleInfo({ type, id });
       titles = uniqueTitles(info, MAX_TITLE_QUERIES);
+      metadataAvailable = titles.length > 0;
+      if (Number.isSafeInteger(info?.year)) expectedYear = info.year;
     }
-    if (type === 'series' && titles.length === 0) return [];
-    if (type === 'movie' && titles.length === 0 && !baseId) return [];
+    if (type === 'series' && titles.length === 0) {
+      return { streams: [], cacheable: false };
+    }
+    if (type === 'movie' && titles.length === 0 && !baseId) {
+      return { streams: [], cacheable: false };
+    }
 
     const queries = buildTorrentGalaxyQueries({
       type,
@@ -250,7 +310,9 @@ function createTorrentGalaxyService({
       season: series.season,
       episode: series.episode
     });
-    if (queries.length === 0) return [];
+    if (queries.length === 0) {
+      return { streams: [], cacheable: false };
+    }
 
     const fetchQuery = async ({ keywords, kind }) => {
       const url = `${base}/get-posts/?keywords=${encodeURIComponent(keywords)}`;
@@ -270,7 +332,8 @@ function createTorrentGalaxyService({
         kind,
         titles,
         season: series.season,
-        episode: series.episode
+        episode: series.episode,
+        expectedYear
       });
       if (candidates.length === 0 && isChallengePage(html)) {
         throw new Error('TorrentGalaxy returned a verification page');
@@ -301,7 +364,10 @@ function createTorrentGalaxyService({
     if (succeeded === 0) {
       throw lastError || new Error('TorrentGalaxy queries failed');
     }
-    return dedupeCandidateList(candidates);
+    return {
+      streams: dedupeCandidateList(candidates),
+      cacheable: metadataAvailable && succeeded === queries.length
+    };
   }
 
   return createCachedTitleService({
@@ -322,5 +388,6 @@ module.exports = {
   createTorrentGalaxyService,
   decodeHtmlEntities,
   isChallengePage,
+  parseTorrentGalaxyCount,
   parseTorrentGalaxyHtml
 };
