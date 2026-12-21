@@ -4146,6 +4146,103 @@ test('readiness gate considers normal candidates outside the top maxStreams sele
   assert.ok(result.streams[0].url.includes(readyHash));
 });
 
+test('readiness gate probes a plausible healthy English fallback before a tiny placeholder-size row', async () => {
+  const germanHash = 'e1'.repeat(20);
+  const tinyHash = 'e2'.repeat(20);
+  const healthyHash = 'e3'.repeat(20);
+  const fileIds = new Map([
+    [germanHash, 1],
+    [tinyHash, 2],
+    [healthyHash, 3]
+  ]);
+  const warmCalls = [];
+  const addon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 300,
+      streamReadinessProbeCount: 2,
+      streamReadinessReadyBytes: 1024,
+      streamReadinessPreferredGraceMs: 50,
+      streamReadinessReadyResults: 1,
+      codecProbeWaitMs: 0,
+      maxStreams: 10
+    }),
+    metadata: {
+      async getTitleInfo() {
+        return {
+          name: 'Movie',
+          year: 2024,
+          titles: ['Movie'],
+          originalLanguage: 'eng',
+          runtimeMinutes: 167
+        };
+      }
+    },
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: germanHash,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2024.1080p.WEB-DL.HEVC.GERMAN\n👤 15 💾 4.13 GB\n🇩🇪',
+          behaviorHints: { filename: 'Movie.2024.1080p.WEB-DL.HEVC.GERMAN.mkv' }
+        },
+        {
+          infoHash: tinyHash,
+          name: 'Torrentio\n2160p',
+          title: 'Movie.2024.2160p.WEB-DL.HEVC.ENGLISH\n👤 47 💾 622 KB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.2024.2160p.WEB-DL.HEVC.ENGLISH.mkv' }
+        },
+        {
+          infoHash: healthyHash,
+          name: 'Torrentio\n2160p',
+          title: 'Movie.2024.2160p.WEB-DL.HEVC.ENGLISH\n👤 190 💾 3.46 GB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.2024.2160p.WEB-DL.HEVC.ENGLISH.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash, filename) {
+        return {
+          id: fileIds.get(infoHash),
+          status: {
+            file_stats: [{ id: fileIds.get(infoHash), path: filename }],
+            active_peers: 3,
+            total_peers: 5,
+            connected_seeders: 2
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ infoHash, signal }) {
+        warmCalls.push(infoHash);
+        if (infoHash === healthyHash) return Promise.resolve(true);
+        return new Promise((resolve) => {
+          const fail = () => resolve(false);
+          if (signal && signal.aborted) fail();
+          else if (signal) signal.addEventListener('abort', fail, { once: true });
+        });
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+
+  assert.equal(result.streams.length, 1);
+  assert.ok(result.streams[0].url.includes(healthyHash));
+  assert.equal(
+    warmCalls.includes(tinyHash),
+    false,
+    'placeholder sub-MB size must not outrank a real encoded English fallback'
+  );
+  assert.ok(warmCalls.includes(germanHash));
+});
+
 test('readiness gate prefers compatible normal encodes over demoted TV codecs', async () => {
   const av1Hash = '4'.repeat(40);
   const h264Hash = '5'.repeat(40);

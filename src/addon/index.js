@@ -43,6 +43,8 @@ const LATE_PREFETCH_QUEUE_TTL_MS = PREFETCH_TTL_MS;
 const WARMUP_MAX_CONCURRENCY = 2;
 const WARMUP_QUEUE_LIMIT = 32;
 const MAX_AUDIO_LANGUAGE_LABELS = 6;
+const DEFAULT_PRIORITY_BITRATE_MBPS = 10;
+const MIN_PLAUSIBLE_BITRATE_MBPS = 0.5;
 const FLAG_CHAR_REGEX = /[\u{1F1E6}-\u{1F1FF}]{2}/u;
 
 const MANIFEST = Object.freeze({
@@ -1472,10 +1474,20 @@ function createAddon({
     const qualityWeight = Math.pow(quality, 3);
     const sizeBytes = parseSizeBytes(candidate);
     const runtime = Number(runtimeMinutes);
-    const bitrateMbps =
+    const computedBitrateMbps =
       sizeBytes !== null && Number.isFinite(runtime) && runtime > 0
         ? (sizeBytes * 8) / (runtime * 60) / 1e6
-        : 10;
+        : null;
+    // Broken source rows can report a sub-MB size for a feature film (e.g.
+    // Comet placeholder sizes like "622 KB"). Dividing by that near-zero
+    // bitrate made those rows outrank real, well-seeded encodes and consumed
+    // readiness probe slots before healthy English fallbacks. Treat
+    // implausibly low bitrates like unknown sizes instead of boosting them.
+    const bitrateMbps =
+      Number.isFinite(computedBitrateMbps) &&
+      computedBitrateMbps >= MIN_PLAUSIBLE_BITRATE_MBPS
+        ? computedBitrateMbps
+        : DEFAULT_PRIORITY_BITRATE_MBPS;
     const readiness = getReadinessEntry(entry.key);
     const readinessWeight =
       readiness?.status === 'ready'

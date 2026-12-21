@@ -127,7 +127,9 @@ This is the `Quad-Plex/moisa-addon` fork of
   priority uses log-compressed advertised seeders, strongly resolution-weighted
   quality, estimated bitrate and recently persisted readiness results, so a
   dead 480p DVDRip with inflated seeder counts cannot crowd out a healthy
-  1080p/4K stream. A stream is ready **only**
+  1080p/4K stream; implausibly low estimated bitrates (e.g. broken Comet rows
+  reporting a sub-MB feature film) are treated as unknown instead of boosting
+  placeholder rows ahead of real encodes. A stream is ready **only**
   after TorrServer actually transfers `STREAM_READINESS_READY_BYTES` (default
   4 MiB; Pi 8 MiB) within `STREAM_READINESS_WAIT_MS` (Pi 30 s), short/truncated
   responses are rejected, and the post-first-byte rate is at least 85% of its
