@@ -183,6 +183,24 @@ function dedupeStreamCandidates(candidates) {
       continue;
     }
 
+    if (
+      typeof candidate.source === 'string' &&
+      candidate.source.toLowerCase() === 'mediafusion'
+    ) {
+      // MediaFusion's behaviorHints.filename is often the torrent display
+      // name/truncated title rather than the exact video filename, and most of
+      // its rows duplicate Torrentio/Comet. Keep the earlier source's more
+      // reliable filename for an existing hash and only merge its trackers;
+      // MediaFusion contributes torrents that Torrentio/Comet do not have.
+      if (Array.isArray(candidate.trackers) || Array.isArray(candidate.sources)) {
+        const merged = mergeTrackerFields(existing.candidate, candidate);
+        streams[existing.index] = merged;
+        existing.candidate = merged;
+      }
+      dedupedCount += 1;
+      continue;
+    }
+
     if (fileKey === null) {
       if (Array.isArray(candidate.trackers) || Array.isArray(candidate.sources)) {
         const merged = mergeTrackerFields(existing.candidate, candidate);
@@ -745,9 +763,10 @@ function createStreamSources({
         (source) => source && typeof source.name === 'string' && source.service
       )
     : [];
-  const hasCometSource = sourceList.some(
-    (source) => source.name.toLowerCase() === 'comet'
-  );
+  const hasYearValidatedSource = sourceList.some((source) => {
+    const name = source.name.toLowerCase();
+    return name === 'comet' || name === 'mediafusion';
+  });
   const graceMs =
     Number.isFinite(sourceGraceMs) && sourceGraceMs >= 0
       ? sourceGraceMs
@@ -839,7 +858,7 @@ function createStreamSources({
     const metadataEntry =
       metadata &&
       type === 'movie' &&
-      (titleFilterEnabled || hasCometSource)
+      (titleFilterEnabled || hasYearValidatedSource)
         ? { result: undefined, promise: null }
         : null;
     if (metadataEntry) {

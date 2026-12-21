@@ -4,6 +4,7 @@ const { loadConfig } = require('./config');
 const { createLogger } = require('./utils/logger');
 const { createTorrentioService } = require('./services/torrentio');
 const { createCometService } = require('./services/comet');
+const { createMediaFusionService } = require('./services/mediafusion');
 const { createMetadataService } = require('./services/metadata');
 const { createStreamSources } = require('./services/streamSources');
 const { createTorrServerResolver } = require('./services/torrserver');
@@ -56,11 +57,26 @@ function createApp({
       })
     : null;
 
+  const mediafusion = config.mediafusionEnabled
+    ? createMediaFusionService({
+        baseUrl: config.mediafusionBase,
+        pathPrefix: config.mediafusionPathPrefix,
+        timeoutMs: config.mediafusionTimeoutMs,
+        cacheTtlMs: config.mediafusionCacheTtlMs,
+        cacheMaxEntries: config.mediafusionCacheMaxEntries,
+        cacheMaxBytes: config.mediafusionCacheMaxBytes,
+        fetchImpl: requestFetch,
+        logger,
+        now
+      })
+    : null;
+
   const metadata =
     config.cinemetaEnabled &&
     (config.streamTitleFilterEnabled ||
       config.streamInferOriginalLanguage ||
-      comet)
+      comet ||
+      mediafusion)
       ? createMetadataService({
           baseUrl: config.cinemetaBase,
           timeoutMs: config.cinemetaTimeoutMs,
@@ -73,7 +89,17 @@ function createApp({
   const streamSources = createStreamSources({
     sources: [
       { name: 'torrentio', service: torrentio },
-      ...(comet ? [{ name: 'comet', service: comet, optional: true, timeoutMs: config.cometTimeoutMs }] : [])
+      ...(comet ? [{ name: 'comet', service: comet, optional: true, timeoutMs: config.cometTimeoutMs }] : []),
+      ...(mediafusion
+        ? [
+            {
+              name: 'mediafusion',
+              service: mediafusion,
+              optional: true,
+              timeoutMs: config.mediafusionTimeoutMs
+            }
+          ]
+        : [])
     ],
     metadata,
     logger,
@@ -142,6 +168,7 @@ function createApp({
     logger,
     torrentio,
     comet,
+    mediafusion,
     metadata,
     streamSources,
     torrServer,

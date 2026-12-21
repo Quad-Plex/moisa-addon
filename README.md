@@ -63,6 +63,17 @@ This is the `Quad-Plex/moisa-addon` fork of
   release name are not falsely filtered. Comet rows whose title/filename carry
   conflicting wrong years are rejected by the year check instead of slipping
   through the single-year ±1 tolerance.
+- **Optional MediaFusion third source:** `MEDIAFUSION_ENABLED=true` adds
+  MediaFusion (`MEDIAFUSION_BASE` + encrypted user-data `MEDIAFUSION_PATH_PREFIX`,
+  optional and fail-open). Torrent entries are normalized (description mapped
+  to title, `🌐` language lines parsed by the existing detector, `📦` sizes and
+  `👤` seeders parsed, trackers preserved). Because MediaFusion filenames are
+  often the torrent display name and most rows duplicate Torrentio/Comet,
+  MediaFusion duplicates with an existing infoHash are collapsed onto the
+  earlier source's candidate (keeping its filename and merging trackers);
+  MediaFusion contributes only torrents Torrentio/Comet lack. The public
+  ElfHosted instance disables Direct P2P (`disabled_providers: ["p2p"]`), so
+  the deployed config uses the P2P-enabled Midnight community instance.
 - **Configurable stream selection:** candidates are ordered strictly by
   language group (`STREAM_LANGUAGES`, German before English by default), so
   every candidate in the preferred language precedes every later-language
@@ -280,6 +291,13 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `COMET_CACHE_TTL_MS` | `300000` | Comet result cache TTL in ms; `0` disables caching (`0-3600000`) |
 | `COMET_CACHE_MAX_ENTRIES` | `100` | Maximum cached Comet entries (`1-10000`) |
 | `COMET_CACHE_MAX_BYTES` | `33554432` | Maximum total cached Comet JSON bytes (`1024-268435456`) |
+| `MEDIAFUSION_ENABLED` | `false` | Enable the optional MediaFusion torrent source alongside Torrentio/Comet; the Pi unit sets `true` with the Midnight P2P-enabled instance |
+| `MEDIAFUSION_BASE` | `https://mediafusionfortheweebs.midnightignite.me` | MediaFusion base URL (http/https); the public ElfHosted instance disables Direct P2P |
+| `MEDIAFUSION_PATH_PREFIX` | empty | Encrypted MediaFusion user-data config path generated with `POST /encrypt-user-data` (P2P-only config, no credentials) |
+| `MEDIAFUSION_TIMEOUT_MS` | `10000` | MediaFusion request timeout (`100-120000`) |
+| `MEDIAFUSION_CACHE_TTL_MS` | `300000` | MediaFusion result cache TTL in ms; `0` disables caching (`0-3600000`) |
+| `MEDIAFUSION_CACHE_MAX_ENTRIES` | `100` | Maximum cached MediaFusion entries (`1-10000`) |
+| `MEDIAFUSION_CACHE_MAX_BYTES` | `33554432` | Maximum total cached MediaFusion JSON bytes (`1024-268435456`) |
 | `CINEMETA_ENABLED` | `true` | Enable cached Cinemeta metadata for Comet year validation, the title/original/alias filter and original-language inference; queried when Comet, `STREAM_TITLE_FILTER_ENABLED` or `STREAM_INFER_ORIGINAL_LANGUAGE` needs it |
 | `CINEMETA_BASE` | `https://v3-cinemeta.strem.io` | Cinemeta service base URL |
 | `CINEMETA_TIMEOUT_MS` | `2500` | Cinemeta request timeout (`100-30000`); failures fail open |
@@ -620,6 +638,9 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `STREAM_TITLE_FILTER_ENABLED`,
 `COMET_ENABLED`, `COMET_BASE`, `COMET_PATH_PREFIX`, `COMET_TIMEOUT_MS`,
 `COMET_CACHE_TTL_MS`, `COMET_CACHE_MAX_ENTRIES`, `COMET_CACHE_MAX_BYTES`,
+`MEDIAFUSION_ENABLED`, `MEDIAFUSION_BASE`, `MEDIAFUSION_PATH_PREFIX`,
+`MEDIAFUSION_TIMEOUT_MS`, `MEDIAFUSION_CACHE_TTL_MS`,
+`MEDIAFUSION_CACHE_MAX_ENTRIES`, `MEDIAFUSION_CACHE_MAX_BYTES`,
 `CINEMETA_ENABLED`, `CINEMETA_BASE`, `CINEMETA_TIMEOUT_MS`, and `LOG_LEVEL`. The 30-minute stale window
 for expired Torrentio/Comet cache entries is fixed; the TTL itself is controlled by
 `TORRENTIO_CACHE_TTL_MS` (Torrentio) and `COMET_CACHE_TTL_MS` (Comet).
@@ -672,6 +693,7 @@ src/addon/index.js            Manifest, stream handler, /play URL resolution
 src/services/streamSource.js  Shared cached fetch service (TTL/LRU/byte/concurrency)
 src/services/torrentio.js     Torrentio source adapter
 src/services/comet.js         Comet source adapter + stream normalization
+src/services/mediafusion.js   Optional MediaFusion source adapter + normalization
 src/services/metadata.js      Cached Cinemeta movie year/title lookup (fail-open)
 src/services/streamSources.js Parallel source merge, dedupe, year/size helpers
 src/services/torrserver.js    TorrServer metadata lookup, deadline, file-id picking

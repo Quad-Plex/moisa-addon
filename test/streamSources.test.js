@@ -1330,6 +1330,54 @@ test('filterCometByYear rejects a conflicting part marker in the selected filena
   assert.equal(result.streams.length, 0);
 });
 
+test('dedupeStreamCandidates collapses MediaFusion duplicates onto earlier sources and keeps new hashes', () => {
+  const hash = 'a'.repeat(40);
+  const newHash = 'b'.repeat(40);
+  const primary = {
+    name: 'Torrentio\n4k HDR',
+    title: 'Movie.2009.2160p.REMUX.GERMAN\n👤 5 💾 20 GB',
+    infoHash: hash,
+    behaviorHints: { filename: 'Movie.2009.2160p.REMUX.GERMAN.mkv' },
+    sources: ['dht:' + hash]
+  };
+  const mediafusionDuplicate = {
+    name: 'MediaFusion\n2160p',
+    title:
+      '📄 Movie 2009 2160p REMUX German\n📺 BluRay REMUX\n📦 20 GB 👤 5\n🌐 English + German',
+    infoHash: hash,
+    source: 'mediafusion',
+    behaviorHints: { filename: 'Movie 2009 2160p REMUX German' },
+    trackers: ['udp://tracker.opentrackr.org:1337/announce']
+  };
+  const mediafusionNew = {
+    name: 'MediaFusion\n1080p',
+    title:
+      '📄 Other.2009.1080p.WEB-DL.mkv\n📺 WEB-DL\n📦 4 GB\n🌐 English',
+    infoHash: newHash,
+    source: 'mediafusion',
+    behaviorHints: { filename: 'Other.2009.1080p.WEB-DL.mkv' },
+    trackers: ['udp://tracker.opentrackr.org:1337/announce']
+  };
+  const { streams, dedupedCount } = dedupeStreamCandidates([
+    primary,
+    mediafusionDuplicate,
+    mediafusionNew
+  ]);
+  assert.equal(streams.length, 2);
+  assert.equal(dedupedCount, 1);
+  assert.equal(streams[0].infoHash, hash);
+  assert.equal(streams[0].name, 'Torrentio\n4k HDR');
+  assert.equal(
+    streams[0].behaviorHints.filename,
+    'Movie.2009.2160p.REMUX.GERMAN.mkv'
+  );
+  assert.deepEqual(streams[0].trackers, [
+    'udp://tracker.opentrackr.org:1337/announce'
+  ]);
+  assert.equal(streams[1].infoHash, newHash);
+  assert.equal(streams[1].source, 'mediafusion');
+});
+
 test('dedupeStreamCandidates preserves trackers supplied by a later duplicate source', () => {
   const hash = 'a'.repeat(40);
   const primary = {

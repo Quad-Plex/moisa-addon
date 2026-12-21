@@ -349,6 +349,40 @@ function loadConfig(env = process.env) {
       max: 268435456
     }),
 
+    mediafusionEnabled: parseBoolean(env, 'MEDIAFUSION_ENABLED', false),
+    mediafusionBase: parseHttpUrl(
+      env,
+      'MEDIAFUSION_BASE',
+      'https://mediafusionfortheweebs.midnightignite.me'
+    ),
+    mediafusionPathPrefix: parsePathPrefix(
+      env,
+      'MEDIAFUSION_PATH_PREFIX',
+      ''
+    ),
+    mediafusionTimeoutMs: parseInteger(env, 'MEDIAFUSION_TIMEOUT_MS', 10000, {
+      min: 100,
+      max: 120000
+    }),
+    mediafusionCacheTtlMs: parseInteger(
+      env,
+      'MEDIAFUSION_CACHE_TTL_MS',
+      300000,
+      { min: 0, max: 3600000 }
+    ),
+    mediafusionCacheMaxEntries: parseInteger(
+      env,
+      'MEDIAFUSION_CACHE_MAX_ENTRIES',
+      100,
+      { min: 1, max: 10000 }
+    ),
+    mediafusionCacheMaxBytes: parseInteger(
+      env,
+      'MEDIAFUSION_CACHE_MAX_BYTES',
+      33554432,
+      { min: 1024, max: 268435456 }
+    ),
+
     cinemetaEnabled: parseBoolean(env, 'CINEMETA_ENABLED', true),
     cinemetaBase: parseHttpUrl(
       env,

@@ -1039,6 +1039,14 @@ test('parseSizeBytes reads Torrentio/Comet byte sizes and videoSize fallback', (
   assert.equal(parseSizeBytes({ title: 'Movie\n💾 nope GB' }), null);
   assert.equal(parseSizeBytes({ title: 'Movie\n💾 0 GB' }), null);
   assert.equal(parseSizeBytes({ title: 'Movie', behaviorHints: { videoSize: -1 } }), null);
+  assert.equal(
+    parseSizeBytes({ title: 'Movie\n📺 BluRay\n📦 75.20 GB 👤 1\n🌐 English + German' }),
+    Math.round(75.2 * 1024 ** 3)
+  );
+  assert.equal(
+    parseSizeBytes({ title: 'Movie\n📦 14.12 GB' }),
+    Math.round(14.12 * 1024 ** 3)
+  );
 });
 
 test('unknown seeder counts pass minSeeders and skip seeder floors, explicit zero is filtered', () => {

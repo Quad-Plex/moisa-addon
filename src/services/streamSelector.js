@@ -533,7 +533,8 @@ function parseSeeders(candidate) {
 
 function parseSizeBytes(candidate) {
   const title = String(candidate?.title || '');
-  const match = /💾\s*([\d.,]+)\s*(KB|MB|GB|TB)/iu.exec(title);
+  // Torrentio/Comet use 💾; MediaFusion uses 📦 for the same size field.
+  const match = /(?:💾|📦)\s*([\d.,]+)\s*(KB|MB|GB|TB)/iu.exec(title);
   if (match) {
     let raw = match[1];
     if (raw.includes(',') && raw.includes('.')) {

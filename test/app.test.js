@@ -339,3 +339,82 @@ test('createApp wires persistent readiness state path into the readiness store',
   assert.equal(app.readinessStore.filePath, statePath);
   assert.equal(typeof app.readinessStore.get, 'function');
 });
+
+test('createApp enables MediaFusion as an optional third source and keeps its new torrents', async () => {
+  const HASH_TORRENTIO = 'a'.repeat(40);
+  const HASH_MEDIAFUSION = 'b'.repeat(40);
+  const requests = [];
+  const app = createApp({
+    env: {
+      LOG_LEVEL: 'silent',
+      COMET_ENABLED: 'false',
+      MEDIAFUSION_ENABLED: 'true',
+      MEDIAFUSION_BASE: 'https://mediafusion.example',
+      MEDIAFUSION_PATH_PREFIX: 'token123',
+      STREAM_PREFETCH_COUNT: '0',
+      STREAM_MAX_RESULTS: '10'
+    },
+    fetchImpl: async (url) => {
+      const requestUrl = String(url);
+      requests.push(requestUrl);
+      if (requestUrl.startsWith('https://torrentio.strem.fun/')) {
+        return jsonResponse({
+          streams: [
+            {
+              infoHash: HASH_TORRENTIO,
+              name: 'Torrentio\n1080p',
+              title: 'Movie.2009.1080p.German\n👤 5 💾 4 GB\n🇩🇪',
+              behaviorHints: { filename: 'Movie.2009.1080p.German.mkv' }
+            }
+          ]
+        });
+      }
+      if (requestUrl.startsWith('https://mediafusion.example/token123/')) {
+        return jsonResponse({
+          streams: [
+            {
+              name: 'MediaFusion | Midnight 🧲  ⏳ 1080p',
+              description: '📺 BluRay\n📦 4 GB 👤 5\n🌐 German\n🔗 Example',
+              infoHash: HASH_TORRENTIO,
+              behaviorHints: { filename: 'Movie 2009 1080p German' }
+            },
+            {
+              name: 'MediaFusion | Midnight 🧲  ⏳ 720p',
+              description: '📺 WEB-DL\n📦 2 GB 👤 8\n🌐 German\n🔗 Example',
+              infoHash: HASH_MEDIAFUSION,
+              behaviorHints: {
+                filename: 'Movie.2009.720p.German.mkv',
+                videoSize: 2 * 1024 ** 3
+              },
+              sources: ['tracker:udp://tracker.opentrackr.org:1337/announce']
+            }
+          ]
+        });
+      }
+      if (requestUrl.startsWith('https://v3-cinemeta.strem.io/')) {
+        return jsonResponse({
+          meta: { name: 'Movie', year: '2009' }
+        });
+      }
+      throw new Error(`unexpected fetch: ${requestUrl}`);
+    }
+  });
+
+  assert.ok(app.mediafusion);
+  const result = await app.addon.handleStream({
+    type: 'movie',
+    id: 'tt1234567',
+    extra: { _base: 'http://host' }
+  });
+  const hashes = result.streams.map((stream) =>
+    new URL(stream.url).searchParams.get('infoHash')
+  );
+  assert.equal(new Set(hashes).size, hashes.length);
+  assert.ok(hashes.includes(HASH_TORRENTIO));
+  assert.ok(hashes.includes(HASH_MEDIAFUSION));
+  assert.ok(
+    requests.some((url) =>
+      url.startsWith('https://mediafusion.example/token123/stream/movie/tt1234567.json')
+    )
+  );
+});
