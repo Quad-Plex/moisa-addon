@@ -125,7 +125,7 @@ test('parseFfprobeOutput bounds and deduplicates audio streams', () => {
   const streams = [
     { codec_type: 'video', codec_name: 'hevc', width: 1920, height: 1080, pix_fmt: 'yuv420p' }
   ];
-  for (let i = 0; i < 30; i += 1) {
+  for (let i = 0; i < 70; i += 1) {
     streams.push({
       codec_type: 'audio',
       codec_name: 'aac',
@@ -134,9 +134,28 @@ test('parseFfprobeOutput bounds and deduplicates audio streams', () => {
     });
   }
   const parsed = parseFfprobeOutput(ffprobeJson(streams));
-  assert.equal(parsed.audio.length, 16);
+  assert.equal(parsed.audio.length, 64);
   assert.equal(parsed.audio[0].layout, '0.0');
-  assert.equal(parsed.audio[15].layout, '15.0');
+  assert.equal(parsed.audio[63].layout, '63.0');
+});
+
+test('parseFfprobeOutput keeps a German track late in a many-audio-track remux', () => {
+  const streams = [
+    { codec_type: 'video', codec_name: 'hevc', width: 3840, height: 2160, pix_fmt: 'yuv420p10le' }
+  ];
+  for (let i = 0; i < 20; i += 1) {
+    streams.push({
+      codec_type: 'audio',
+      codec_name: 'ac3',
+      channels: 6,
+      channel_layout: `${i + 1}.1`,
+      tags: { language: i === 19 ? 'ger' : 'rus' }
+    });
+  }
+  const parsed = parseFfprobeOutput(ffprobeJson(streams));
+  assert.equal(parsed.audio.length, 20);
+  assert.equal(parsed.audio[19].language, 'ger');
+  assert.equal(parsed.audio[19].layout, '20.1');
 });
 
 test('inferBitDepth and normalizeLayout handle common ffprobe formats', () => {

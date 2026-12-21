@@ -30,6 +30,12 @@ const STANDALONE_SUBTITLE_LINE_REGEX =
   /^\s*(?:(?:multi\s+)?subs?|subtitles?|subbed|subtitled)\s*(?::|-)?\s*$/i;
 const FRENCH_RELEASE_MARKER_REGEX =
   /\b(?:vff|vfq|vf2|truefrench|vostfr|french)\b/i;
+// "[DEU Transfer]" / "DE Transfer" describes the video transfer/source, not
+// German audio. Russian multi-audio remuxes use this tag while carrying only
+// Russian/English tracks; strip it before language detection so it cannot
+// create a false German match.
+const NON_AUDIO_LANGUAGE_CONTEXT_REGEX =
+  /\b(?:deu|ger|german|deutsch|de)\s*[._-]?\s*(?:transfer|source)\b/gi;
 const SHORT_CODE_BRACKET_REGEX = /\[\s*[A-Z]{2}(?:\s*[-/,]\s*[A-Z]{2})*\s*\]/g;
 const BRACKET_CODE_REGEX =
   /\[\s*([A-Za-z]{2,3}(?:\s*[-/,]\s*[A-Za-z]{2,3})*)\s*\]/g;
@@ -331,7 +337,7 @@ function detectAudioLanguagesUncached(candidate, options = {}) {
 
   for (const rawLine of lines) {
     if (!rawLine) continue;
-    let line = rawLine;
+    let line = rawLine.replace(NON_AUDIO_LANGUAGE_CONTEXT_REGEX, ' ');
     const hasAudioKeyword = AUDIO_KEYWORD_REGEX.test(line);
     const hasSubtitleKeyword = SUBTITLE_KEYWORD_REGEX.test(line);
     const isMultiAudioLine =
@@ -609,7 +615,8 @@ function parseQualityBreakdown(candidate) {
   return {
     qualityScore: resolutionTier * 100 + sourceRank * 10 + hdrRank,
     resolutionTier,
-    sourceRank
+    sourceRank,
+    hdrRank
   };
 }
 
@@ -1037,6 +1044,7 @@ module.exports = {
   detectAudioLanguages,
   isHeavyRemuxCandidate,
   normalizeVideoCodec,
+  parseQualityBreakdown,
   parseQualityScore,
   parseSeederInfo,
   parseSeeders,

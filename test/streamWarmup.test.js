@@ -362,6 +362,37 @@ test('stream warmup reports first bytes once and supports external cancellation'
   assert.equal(aborted, true);
 });
 
+test('stream warmup honors a shorter per-call timeout override', async () => {
+  let aborted = false;
+  const warmup = createStreamWarmup({
+    baseUrl: 'http://127.0.0.1:8090',
+    timeoutMs: 5000,
+    fetchImpl: async (url, init) =>
+      new Promise((resolve, reject) => {
+        const fail = () => {
+          aborted = true;
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        };
+        if (init.signal.aborted) {
+          fail();
+          return;
+        }
+        init.signal.addEventListener('abort', fail, { once: true });
+      })
+  });
+  const started = Date.now();
+  const ok = await warmup.warm({
+    infoHash: HASH,
+    filename: 'Movie.mkv',
+    index: 1,
+    bytes: 2048,
+    timeoutMs: 30
+  });
+  assert.equal(ok, false);
+  assert.equal(aborted, true);
+  assert.ok(Date.now() - started < 1000);
+});
+
 test('stream warmup reports actual received bytes and total size through onComplete', async () => {
   let completion;
   const warmup = createStreamWarmup({

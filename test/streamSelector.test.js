@@ -1752,3 +1752,42 @@ test('detectAudioLanguages does not treat ordinary uppercase DE or a lone flag o
   );
   assert.equal(bracketedGerman.languages.has('ger'), true);
 });
+
+test('detectAudioLanguages handles many-audio-track releases and ignores DEU Transfer source tags', () => {
+  const ivaMultiAudio = detectAudioLanguages(
+    candidate({
+      name: 'Torrentio\n4k',
+      title:
+        'Harry.Potter.and.the.Prisoner.of.Azkaban.2004.2160p.BluRay.REMUX.HEVC.DTS-X.7.1.IVA(3xRUS.3xUKR.ENG.GER).mkv\n' +
+        '👤 10 💾 70.05 GB ⚙️ TorrentGalaxy\n' +
+        '🇬🇧 / 🇩🇪'
+    })
+  );
+  assert.equal(ivaMultiAudio.languages.has('ger'), true);
+  assert.equal(ivaMultiAudio.languages.has('eng'), true);
+
+  const russianDubsOnly = detectAudioLanguages(
+    candidate({
+      name: 'Torrentio\n1080p',
+      title:
+        'Побег из Шоушенка / The Shawshank redemption [1994 BDRemux 1080p] [DEU Transfer] ' +
+        '2x Dub (Кириллица IVI) + 6x MVO (Киномания LDV Союз Видео ОРТ СТС РТР) + ' +
+        '2x DVO (Videogram Видеофильм) + 9x AVO (Гаврилов Живов) + Sub (Rus Eng) + Original (Eng)\n' +
+        '👤 7 💾 54.05 GB ⚙️ Torrentio\n' +
+        '🇬🇧 / 🇷🇺 / 🇩🇪',
+      behaviorHints: { filename: 'Побег из Шоушенка (1994) BDRemux 1080p.mkv' }
+    })
+  );
+  assert.equal(russianDubsOnly.languages.has('ger'), false);
+  assert.equal(russianDubsOnly.languages.has('eng'), true);
+  assert.equal(russianDubsOnly.languages.has('other'), true);
+
+  const germanTransferTag = detectAudioLanguages(
+    candidate({
+      title:
+        'Movie.1994.1080p.BluRay.DEU.Transfer.DUAL.GER.ENG\n👤 5 💾 8 GB'
+    })
+  );
+  // The explicit GER audio tag still counts; only the transfer tag is ignored.
+  assert.equal(germanTransferTag.languages.has('ger'), true);
+});

@@ -11,6 +11,7 @@ const {
   detectAudioLanguages,
   isHeavyRemuxCandidate,
   normalizeVideoCodec,
+  parseQualityBreakdown,
   parseQualityScore,
   parseSeederInfo,
   parseSizeBytes,
@@ -41,6 +42,7 @@ const LATE_PREFETCH_QUEUE_LIMIT = 32;
 const LATE_PREFETCH_QUEUE_TTL_MS = PREFETCH_TTL_MS;
 const WARMUP_MAX_CONCURRENCY = 2;
 const WARMUP_QUEUE_LIMIT = 32;
+const MAX_AUDIO_LANGUAGE_LABELS = 6;
 const FLAG_CHAR_REGEX = /[\u{1F1E6}-\u{1F1FF}]{2}/u;
 
 const MANIFEST = Object.freeze({
@@ -162,23 +164,55 @@ function probedAudioLanguageInfo(codec) {
   return { languages, complete: !untagged };
 }
 
+function orderProbedAudioLanguages(languages, configuredLanguages) {
+  const preferred =
+    Array.isArray(configuredLanguages) && configuredLanguages.length > 0
+      ? configuredLanguages
+      : ['ger', 'eng'];
+  const ordered = [];
+  for (const target of preferred) {
+    for (const language of languages) {
+      const canonical = canonicalAudioLanguageTag(language);
+      if ((canonical === target || language === target) && !ordered.includes(language)) {
+        ordered.push(language);
+      }
+    }
+  }
+  for (const language of languages) {
+    if (!ordered.includes(language)) ordered.push(language);
+  }
+  return ordered;
+}
+
 function formatAudioLine(candidate, codec, options = {}) {
   const probed = probedAudioLanguageInfo(codec);
   if (probed) {
     const labels = [];
-    for (const language of probed.languages) {
+    const ordered = orderProbedAudioLanguages(
+      probed.languages,
+      options && options.languages
+    );
+    for (const language of ordered) {
       const label = formatAudioLanguageTag(language);
       if (label && !labels.includes(label)) labels.push(label);
     }
     if (labels.length > 0) {
-      return `Audio: ${labels.join(' / ')}${formatCodecSummary(codec)}`;
+      const shown =
+        labels.length > MAX_AUDIO_LANGUAGE_LABELS
+          ? `${labels.slice(0, MAX_AUDIO_LANGUAGE_LABELS).join(' / ')} (+${labels.length - MAX_AUDIO_LANGUAGE_LABELS})`
+          : labels.join(' / ');
+      return `Audio: ${shown}${formatCodecSummary(codec)}`;
     }
   }
   const ignoreTitles = options && options.ignoreTitles;
   const originalLanguage = options && options.originalLanguage;
   const detected = detectAudioLanguages(candidate, { ignoreTitles });
   const labels = [];
-  for (const language of ['ger', 'eng']) {
+  const configured =
+    options && Array.isArray(options.languages) && options.languages.length > 0
+      ? options.languages
+      : ['ger', 'eng'];
+  for (const language of configured) {
     if (detected.languages.has(language)) {
       const label = formatAudioLanguageTag(language);
       if (label && !labels.includes(label)) labels.push(label);
@@ -289,6 +323,7 @@ function buildStremioStreams({
   codecs,
   ignoreTitles = [],
   originalLanguage = null,
+  languages = ['ger', 'eng'],
   logger
 }) {
   const streams = [];
@@ -323,7 +358,7 @@ function buildStremioStreams({
       codecs instanceof Map
         ? codecs.get(codecCacheKey(infoHash, filename))
         : undefined,
-      { ignoreTitles, originalLanguage }
+      { ignoreTitles, originalLanguage, languages }
     );
     const name =
       candidate.name || (filename ? `Moisa • ${filename}` : 'Moisa');
@@ -1390,12 +1425,20 @@ function createAddon({
     const seeds = seedInfo.known ? Math.max(0, seedInfo.count) : 0;
     // Raw seed counts are noisy and linear weighting lets tiny, heavily seeded
     // encodes permanently crowd out 4K/5.1 releases. Compress the seeder term
-    // and let quality/source/audio evidence matter while bitrate remains a
-    // feasibility preference rather than a hard quality veto.
+    // and strongly prefer higher resolution/source quality (matching the
+    // selector's quality-first order) so a dead 480p DVDRip with inflated
+    // seeder counts cannot crowd out a healthy 1080p/4K German stream; bitrate
+    // remains a feasibility preference rather than a hard quality veto.
     const seedWeight = Math.log2(2 + seeds);
     const unknownSeedWeight = seedInfo.known ? 1 : 0.35;
-    const quality = Math.max(1, parseQualityScore(candidate));
-    const qualityWeight = Math.pow(quality, 1.25);
+    const breakdown = parseQualityBreakdown(candidate);
+    const quality = Math.max(
+      1,
+      breakdown.resolutionTier * 100 +
+        breakdown.sourceRank * 2 +
+        breakdown.hdrRank * 10
+    );
+    const qualityWeight = Math.pow(quality, 3);
     const sizeBytes = parseSizeBytes(candidate);
     const runtime = Number(runtimeMinutes);
     const bitrateMbps =
@@ -1587,6 +1630,25 @@ function createAddon({
     const minBitrateMbps = Number.isFinite(configuredMinBitrate)
       ? Math.max(0, configuredMinBitrate)
       : 2;
+    const configuredCollect = Number(config.streamReadinessCollectMs);
+    const collectMs = Number.isFinite(configuredCollect)
+      ? Math.max(0, configuredCollect)
+      : 0;
+    const configuredMetadataTimeout = Number(
+      config.streamReadinessMetadataTimeoutMs
+    );
+    const metadataTimeoutMs =
+      Number.isFinite(configuredMetadataTimeout) &&
+      configuredMetadataTimeout > 0
+        ? configuredMetadataTimeout
+        : 12000;
+    const configuredWarmTimeout = Number(
+      config.streamReadinessWarmTimeoutMs
+    );
+    const warmTimeoutMs =
+      Number.isFinite(configuredWarmTimeout) && configuredWarmTimeout > 0
+        ? configuredWarmTimeout
+        : 20000;
     const BATCH_GRACE_MS = 500;
     let gateClosed = false;
     let deadlineTimer = null;
@@ -1785,6 +1847,20 @@ function createAddon({
       return false;
     };
 
+    const hasQueuedProbeWork = () => {
+      if (readyTasks.size === 0) return false;
+      let readyTier = Infinity;
+      for (const task of readyTasks.values()) {
+        if (task.tier < readyTier) readyTier = task.tier;
+      }
+      if (tasks.some((task) => !task.settled && !task.ready)) return true;
+      const maxQueueTier = Math.min(currentTier, readyTier);
+      for (let tier = 0; tier <= maxQueueTier; tier += 1) {
+        if (tierQueues[tier] && tierQueues[tier].length > 0) return true;
+      }
+      return false;
+    };
+
     const recomputeGrace = () => {
       if (gateClosed || readyTasks.size === 0) return;
       if (graceTimer) {
@@ -1796,16 +1872,23 @@ function createAddon({
         closeGate('deadline');
         return;
       }
-      let target;
+      if (readyTasks.size < maxReadyResults) refillDuringGrace();
+      let target = now();
       if (pendingPreferredExists()) {
-        target = preferredGraceDeadline;
+        target = Math.max(target, preferredGraceDeadline);
+      }
+      if (
+        readyTasks.size < maxReadyResults &&
+        collectMs > 0 &&
+        hasQueuedProbeWork()
+      ) {
+        target = Math.max(target, firstReadyAt + collectMs);
       } else if (
+        collectMs <= 0 &&
         readyTasks.size < maxReadyResults &&
         tasks.some((task) => !task.settled)
       ) {
-        target = batchDeadline;
-      } else {
-        target = now();
+        target = Math.max(target, batchDeadline);
       }
       const delay = Math.max(0, Math.min(target - now(), remaining));
       if (delay <= 0) {
@@ -1814,16 +1897,18 @@ function createAddon({
       }
       graceTimer = setTimeout(() => {
         if (gateClosed) return;
-        if (pendingPreferredExists() && now() < preferredGraceDeadline) {
-          recomputeGrace();
-          return;
-        }
-        closeGate('ready');
+        recomputeGrace();
       }, delay);
     };
 
     const refillDuringGrace = () => {
-      if (gateClosed || readyTasks.size === 0) return;
+      if (
+        gateClosed ||
+        readyTasks.size === 0 ||
+        readyTasks.size >= maxReadyResults
+      ) {
+        return;
+      }
       let readyTier = Infinity;
       for (const task of readyTasks.values()) {
         if (task.tier < readyTier) readyTier = task.tier;
@@ -1933,7 +2018,10 @@ function createAddon({
       const metadataPromise = Promise.resolve().then(() =>
         resolveFileWithHealth(entry.infoHash, entry.filename, {
           signal: controller.signal,
-          timeoutMs: Math.max(1, deadlineAt - now())
+          timeoutMs: Math.max(
+            1,
+            Math.min(metadataTimeoutMs, deadlineAt - now())
+          )
         })
       );
       const chain = metadataPromise
@@ -1963,6 +2051,10 @@ function createAddon({
                 filename: entry.filename,
                 index,
                 bytes: readyBytes,
+                timeoutMs: Math.max(
+                  1,
+                  Math.min(warmTimeoutMs, deadlineAt - now())
+                ),
                 signal: controller.signal,
                 onFirstByte: () => {
                   if (gateClosed || task.firstByteMs !== null) return;
@@ -2382,6 +2474,54 @@ function createAddon({
             });
           }
           if (codecs instanceof Map && codecs.size > 0) {
+            const candidateLanguageRankAfterProbe = (candidate) => {
+              const infoHash =
+                typeof candidate?.infoHash === 'string'
+                  ? candidate.infoHash.trim().toLowerCase()
+                  : '';
+              const filename = candidateFilename(candidate);
+              const probed = lookupProbedLanguageInfo(
+                infoHash,
+                filename,
+                codecs
+              );
+              if (
+                probed &&
+                Array.isArray(probed.languages) &&
+                probed.languages.length > 0
+              ) {
+                const canonical = new Set(
+                  probed.languages
+                    .map((language) => canonicalAudioLanguageTag(language))
+                    .filter(Boolean)
+                );
+                if (probed.complete) {
+                  const rank = config.streamLanguages.findIndex((language) =>
+                    canonical.has(language)
+                  );
+                  if (rank !== -1) return rank;
+                } else {
+                  const detected = detectAudioLanguages(candidate, {
+                    ignoreTitles
+                  });
+                  const combined = new Set([
+                    ...detected.languages,
+                    ...canonical
+                  ]);
+                  const rank = config.streamLanguages.findIndex((language) =>
+                    combined.has(language)
+                  );
+                  if (rank !== -1) return rank;
+                }
+              }
+              return candidateReadinessLanguageRank(
+                candidate,
+                ignoreTitles,
+                originalLanguage,
+                infoHash,
+                filename
+              );
+            };
             const compatible = [];
             const demoted = [];
             for (const candidate of selectedCandidates) {
@@ -2420,6 +2560,16 @@ function createAddon({
               }
               compatible.push(candidate);
             }
+            compatible.sort(
+              (left, right) =>
+                candidateLanguageRankAfterProbe(left) -
+                candidateLanguageRankAfterProbe(right)
+            );
+            demoted.sort(
+              (left, right) =>
+                candidateLanguageRankAfterProbe(left) -
+                candidateLanguageRankAfterProbe(right)
+            );
             selectedCandidates = [...compatible, ...demoted];
             if (!selectedCandidates.length) {
               logger?.warn?.(
@@ -2915,6 +3065,7 @@ function createAddon({
         codecs,
         ignoreTitles,
         originalLanguage,
+        languages: config.streamLanguages,
         logger
       });
 

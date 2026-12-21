@@ -8,6 +8,7 @@ const {
   buildPlayProxyUrl,
   buildStremioStreams,
   createAddon,
+  formatAudioLine,
   parseSeriesInfo
 } = require('../src/addon');
 const { createTorrServerResolver } = require('../src/services/torrserver');
@@ -5351,4 +5352,350 @@ test('readiness gate does not drop pre-existing or still-resolving probe torrent
   assert.equal(result.streams.length, 1);
   assert.equal(signals.get(preExistingHash)?.aborted, true);
   assert.deepEqual(dropped, []);
+});
+
+test('formatAudioLine prioritizes German/English and caps long probed language lists', () => {
+  const line = formatAudioLine(
+    {
+      name: 'Comet',
+      title: 'Movie.2024.Multi',
+      behaviorHints: { filename: 'Movie.mkv' }
+    },
+    {
+      status: 'ok',
+      video: { codec: 'hevc', width: 3840, height: 2160, bitDepth: 10 },
+      audio: [
+        { codec: 'ac3', layout: '5.1', language: 'rus' },
+        { codec: 'ac3', layout: '5.1', language: 'ukr' },
+        { codec: 'ac3', layout: '5.1', language: 'fre' },
+        { codec: 'ac3', layout: '5.1', language: 'spa' },
+        { codec: 'ac3', layout: '5.1', language: 'ita' },
+        { codec: 'ac3', layout: '5.1', language: 'por' },
+        { codec: 'dts', layout: '5.1', language: 'ger' },
+        { codec: 'dts', layout: '7.1', language: 'eng' }
+      ]
+    },
+    { languages: ['ger', 'eng'] }
+  );
+  assert.equal(
+    line,
+    'Audio: 🇩🇪 German / 🇬🇧 English / 🇷🇺 Russian / 🇺🇦 Ukrainian / 🇫🇷 French / 🇪🇸 Spanish (+2) · Video: HEVC 10-bit 3840x2160 · Audio codec: AC-3 5.1, DTS 5.1, DTS 7.1'
+  );
+});
+
+test('readiness gate collects additional ready streams within the configured collect window', async () => {
+  const germanHash = 'c1'.repeat(20);
+  const englishOneHash = 'c2'.repeat(20);
+  const englishTwoHash = 'c3'.repeat(20);
+  const fileIds = new Map([
+    [germanHash, 1],
+    [englishOneHash, 2],
+    [englishTwoHash, 3]
+  ]);
+  const addon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 1000,
+      streamReadinessProbeCount: 3,
+      streamReadinessReadyBytes: 1024,
+      streamReadinessReadyResults: 3,
+      streamReadinessPreferredGraceMs: 0,
+      streamReadinessCollectMs: 300,
+      maxStreams: 15
+    }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: germanHash,
+          name: 'Torrentio\n4k',
+          title: 'Movie.2009.2160p.WEB-DL.HEVC.GERMAN\n👤 7 💾 20 GB\n🇩🇪',
+          behaviorHints: { filename: 'Movie.German.mkv' }
+        },
+        {
+          infoHash: englishOneHash,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2009.1080p.WEB-DL.H264.ENGLISH\n👤 80 💾 4 GB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.English.One.mkv' }
+        },
+        {
+          infoHash: englishTwoHash,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2009.1080p.WEB-DL.H264.ENGLISH\n👤 60 💾 4 GB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.English.Two.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash, filename) {
+        return {
+          id: fileIds.get(infoHash),
+          status: {
+            file_stats: [{ id: fileIds.get(infoHash), path: filename }],
+            active_peers: 3,
+            total_peers: 5,
+            connected_seeders: 2
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ infoHash, onFirstByte, onComplete }) {
+        const delay = infoHash === germanHash ? 0 : infoHash === englishOneHash ? 30 : 60;
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            if (typeof onFirstByte === 'function') onFirstByte();
+            if (typeof onComplete === 'function') {
+              onComplete({ received: 1024, totalBytes: 8 * 1024 * 1024 });
+            }
+            resolve(true);
+          }, delay);
+        });
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 3);
+  assert.ok(result.streams[0].url.includes(germanHash));
+  assert.ok(result.streams[1].url.includes(englishOneHash));
+  assert.ok(result.streams[2].url.includes(englishTwoHash));
+});
+
+test('readiness gate priority prefers a healthy 1080p stream over a 480p high-seed DVDRip', async () => {
+  const lowResHash = 'c4'.repeat(20);
+  const highResHash = 'c5'.repeat(20);
+  const warmCalls = [];
+  const fileIds = new Map([
+    [lowResHash, 1],
+    [highResHash, 2]
+  ]);
+  const addon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 300,
+      streamReadinessProbeCount: 1,
+      streamReadinessReadyBytes: 1024,
+      streamReadinessReadyResults: 1,
+      streamReadinessPreferredGraceMs: 0,
+      maxStreams: 15
+    }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: lowResHash,
+          name: 'Torrentio\n480p',
+          title: 'Movie.1994.German.DVDRip.480p\n👤 1400 💾 0.74 GB\n🇩🇪',
+          behaviorHints: { filename: 'Movie.1994.480p.avi' }
+        },
+        {
+          infoHash: highResHash,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.1994.1080p.BluRay.German\n👤 2 💾 27 GB\n🇩🇪',
+          behaviorHints: { filename: 'Movie.1994.1080p.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash, filename) {
+        return {
+          id: fileIds.get(infoHash),
+          status: {
+            file_stats: [{ id: fileIds.get(infoHash), path: filename }],
+            active_peers: 2,
+            total_peers: 4,
+            connected_seeders: 1
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ infoHash, onFirstByte, onComplete }) {
+        warmCalls.push(infoHash);
+        if (typeof onFirstByte === 'function') onFirstByte();
+        if (typeof onComplete === 'function') {
+          onComplete({ received: 1024, totalBytes: 8 * 1024 * 1024 });
+        }
+        return Promise.resolve(true);
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.ok(result.streams[0].url.includes(highResHash));
+  assert.equal(warmCalls[0], highResHash);
+  assert.equal(warmCalls.includes(lowResHash), false);
+});
+
+test('readiness gate caps per-probe metadata and warmup timeouts by configuration', async () => {
+  const hash = 'c6'.repeat(20);
+  let observedMetadataTimeoutMs = null;
+  let observedWarmTimeoutMs = null;
+  const addon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 30000,
+      streamReadinessProbeCount: 1,
+      streamReadinessReadyBytes: 1024,
+      streamReadinessMetadataTimeoutMs: 5000,
+      streamReadinessWarmTimeoutMs: 7000,
+      maxStreams: 15
+    }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: hash,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2009.1080p.GERMAN\n👤 10 💾 4 GB\n🇩🇪',
+          behaviorHints: { filename: 'Movie.Metadata.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash, filename, options) {
+        observedMetadataTimeoutMs = options && options.timeoutMs;
+        return {
+          id: 1,
+          status: {
+            file_stats: [{ id: 1, path: filename }],
+            active_peers: 2,
+            total_peers: 3,
+            connected_seeders: 1
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ timeoutMs, onFirstByte, onComplete }) {
+        observedWarmTimeoutMs = timeoutMs;
+        if (typeof onFirstByte === 'function') onFirstByte();
+        if (typeof onComplete === 'function') {
+          onComplete({ received: 1024, totalBytes: 8 * 1024 * 1024 });
+        }
+        return Promise.resolve(true);
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 1);
+  assert.ok(
+    observedMetadataTimeoutMs > 0 && observedMetadataTimeoutMs <= 5000,
+    `metadata timeout was ${observedMetadataTimeoutMs}`
+  );
+  assert.ok(
+    observedWarmTimeoutMs > 0 && observedWarmTimeoutMs <= 7000,
+    `warm timeout was ${observedWarmTimeoutMs}`
+  );
+});
+
+test('readiness gate reorders ready winners using probe-confirmed audio languages', async () => {
+  const germanMetadataHash = 'c7'.repeat(20);
+  const englishMetadataHash = 'c8'.repeat(20);
+  const fileIds = new Map([
+    [germanMetadataHash, 1],
+    [englishMetadataHash, 2]
+  ]);
+  const addon = createAddon({
+    config: baseConfig({
+      streamReadinessGateEnabled: true,
+      streamReadinessWaitMs: 500,
+      streamReadinessProbeCount: 2,
+      streamReadinessReadyBytes: 1024,
+      streamReadinessReadyResults: 2,
+      streamReadinessPreferredGraceMs: 0,
+      streamReadinessCollectMs: 200,
+      streamReadinessCodecProbeWaitMs: 200,
+      maxStreams: 15
+    }),
+    torrentio: {
+      getStreams: async () => [
+        {
+          infoHash: germanMetadataHash,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2009.1080p.GERMAN\n👤 20 💾 5 GB\n🇩🇪',
+          behaviorHints: { filename: 'Movie.MetadataGerman.mkv' }
+        },
+        {
+          infoHash: englishMetadataHash,
+          name: 'Torrentio\n1080p',
+          title: 'Movie.2009.1080p.ENGLISH\n👤 15 💾 5 GB\n🇬🇧',
+          behaviorHints: { filename: 'Movie.MetadataEnglish.mkv' }
+        }
+      ]
+    },
+    torrServer: {
+      async resolveFileIdWithStatus(infoHash, filename) {
+        return {
+          id: fileIds.get(infoHash),
+          status: {
+            file_stats: [{ id: fileIds.get(infoHash), path: filename }],
+            active_peers: 3,
+            total_peers: 5,
+            connected_seeders: 2
+          }
+        };
+      }
+    },
+    streamWarmup: {
+      warm({ onFirstByte, onComplete }) {
+        if (typeof onFirstByte === 'function') onFirstByte();
+        if (typeof onComplete === 'function') {
+          onComplete({ received: 1024, totalBytes: 8 * 1024 * 1024 });
+        }
+        return Promise.resolve(true);
+      }
+    },
+    codecProbe: {
+      setResolveObserver() {},
+      getVersion: () => 0,
+      async probeCandidates() {
+        return new Map([
+          [
+            `${germanMetadataHash}:Movie.MetadataGerman.mkv`,
+            {
+              status: 'ok',
+              video: { codec: 'h264', width: 1920, height: 1080 },
+              audio: [{ codec: 'ac3', layout: '5.1', language: 'eng' }]
+            }
+          ],
+          [
+            `${englishMetadataHash}:Movie.MetadataEnglish.mkv`,
+            {
+              status: 'ok',
+              video: { codec: 'h264', width: 1920, height: 1080 },
+              audio: [{ codec: 'ac3', layout: '5.1', language: 'ger' }]
+            }
+          ]
+        ]);
+      }
+    },
+    logger: silentLogger()
+  });
+
+  const result = await addon.handleStream({
+    type: 'movie',
+    id: 'tt1',
+    extra: { _base: 'http://host' }
+  });
+  assert.equal(result.streams.length, 2);
+  assert.ok(result.streams[0].url.includes(englishMetadataHash));
+  assert.match(result.streams[0].title, /Audio: 🇩🇪 German/);
+  assert.ok(result.streams[1].url.includes(germanMetadataHash));
+  assert.match(result.streams[1].title, /Audio: 🇬🇧 English/);
 });

@@ -7,6 +7,7 @@ const {
   normalizeCometName,
   normalizeCometStreams
 } = require('../src/services/comet');
+const { detectAudioLanguages } = require('../src/services/streamSelector');
 const { jsonResponse, silentLogger } = require('./helpers');
 
 const HASH = 'b3b549fe0096f613d668813987702a6a9177e034';
@@ -137,6 +138,67 @@ test('normalizeCometStreams trims whitespace-only fields to safe fallbacks', () 
   assert.equal(streams.length, 1);
   assert.equal(streams[0].name, 'Comet');
   assert.equal(streams[0].title, 'Comet');
+});
+
+test('normalizeCometStreams strips Comet emoji language lines that mislabel foreign titles', () => {
+  const streams = normalizeCometStreams([
+    {
+      name: '[TORRENT🧲] Comet 2160p',
+      description:
+        '📄 Um.Sonho.de.Liberdade.1994.2160p.Bluray.DD5.1.H265.Dual-andrehsa.mkv\n' +
+        '📹 hevc | 🔊 Dolby Digital • 5.1\n' +
+        '⭐ BluRay | 🏷️ andrehsa\n' +
+        '💾 6.7 GB 🔎 StremThru\n' +
+        '🌎/🇩🇪',
+      infoHash: HASH,
+      behaviorHints: {
+        filename: 'Um.Sonho.de.Liberdade.1994.2160p.Bluray.DD5.1.H265.Dual-andrehsa.mkv'
+      }
+    },
+    {
+      name: '[TORRENT🧲] Comet 1080p',
+      description:
+        '📄 Sueños.De.Fuga.1994.1080P-Dual-Lat.mkv\n' +
+        '💾 2.3 GB 🔎 StremThru\n' +
+        '🌎/💃🏻/🇩🇪',
+      infoHash: 'c'.repeat(40),
+      behaviorHints: { filename: 'Sueños.De.Fuga.1994.1080P-Dual-Lat.mkv' }
+    },
+    {
+      name: '[TORRENT🧲] Comet 1080p',
+      description:
+        '📄 Harry.Potter.et.les.Reliques.de.la.Mort.Part.1.(2010).MULTI.1080p.BluRay.x264.mkv\n' +
+        '🌎/🇩🇪',
+      infoHash: 'd'.repeat(40),
+      behaviorHints: {
+        filename: 'Harry.Potter.et.les.Reliques.de.la.Mort.Part.1.(2010).MULTI.1080p.BluRay.x264.mkv'
+      }
+    },
+    {
+      name: '[TORRENT🧲] Comet 2160p',
+      description:
+        '📄 Movie.2004.2160p.BluRay.GERMAN.ENG.HEVC.mkv\n' +
+        '🌎/🇩🇪',
+      infoHash: 'e'.repeat(40),
+      behaviorHints: {
+        filename: 'Movie.2004.2160p.BluRay.GERMAN.ENG.HEVC.mkv'
+      }
+    }
+  ]);
+
+  assert.equal(streams.length, 4);
+  for (const index of [0, 1, 2]) {
+    assert.equal(streams[index].title.includes('🌎'), false);
+    const detected = detectAudioLanguages(streams[index]);
+    assert.equal(
+      detected.languages.has('ger'),
+      false,
+      `Comet emoji line must not mark row ${index} German`
+    );
+  }
+  const explicit = detectAudioLanguages(streams[3]);
+  assert.equal(explicit.languages.has('ger'), true);
+  assert.equal(explicit.languages.has('eng'), true);
 });
 
 test('normalizeCometStreams preserves tracker lists for TorrServer magnet adds', () => {

@@ -82,6 +82,7 @@ function createStreamWarmup({
     filename,
     index,
     bytes,
+    timeoutMs: callTimeoutMs,
     onFirstByte,
     onComplete,
     signal
@@ -107,8 +108,13 @@ function createStreamWarmup({
     const url =
       `${base}/stream/${safeName}` +
       `?link=${encodeURIComponent(infoHash)}&index=${index}&play&warmup`;
+    const requestedTimeoutMs = Number(callTimeoutMs);
+    const effectiveCallTimeoutMs =
+      Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs > 0
+        ? Math.min(requestedTimeoutMs, effectiveTimeoutMs)
+        : effectiveTimeoutMs;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
+    const timer = setTimeout(() => controller.abort(), effectiveCallTimeoutMs);
     const abortFromExternal = () => controller.abort();
     if (signal) {
       if (signal.aborted) controller.abort();

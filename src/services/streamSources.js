@@ -661,11 +661,40 @@ function filterCometByYear(
     : []) {
     for (const part of extractPartNumbers(title)) expectedParts.add(part);
   }
+  const yearIdentityFails = (text) => {
+    const years = extractYears(text).filter(
+      (year) => !ignoredTitleYears.has(year)
+    );
+    if (years.length === 0) return false;
+    const distinctYears = new Set(years);
+    const exactMatch = distinctYears.has(expectedYear);
+    const rangeCoversExpected = extractYearRanges(text).some(
+      ([start, end]) => expectedYear >= start && expectedYear <= end
+    );
+    const singleYearWithinTolerance =
+      expectedParts.size === 0 &&
+      distinctYears.size === 1 &&
+      years.some((year) => Math.abs(year - expectedYear) <= 1);
+    return !exactMatch && !rangeCoversExpected && !singleYearWithinTolerance;
+  };
+  const partIdentityFails = (text) => {
+    if (expectedParts.size === 0) return false;
+    const candidateParts = extractPartNumbers(text);
+    return (
+      candidateParts.length > 0 &&
+      !candidateParts.some((part) => expectedParts.has(part))
+    );
+  };
   const streams = [];
   let yearFilteredCount = 0;
   for (const candidate of candidates) {
     if (candidate) {
       const text = candidateIdentityText(candidate);
+      const filenameText =
+        candidate.behaviorHints &&
+        typeof candidate.behaviorHints.filename === 'string'
+          ? candidate.behaviorHints.filename
+          : '';
       const imdbIds = extractExplicitImdbIds(text);
       if (
         expectedId &&
@@ -675,33 +704,19 @@ function filterCometByYear(
         yearFilteredCount += 1;
         continue;
       }
-      if (expectedParts.size > 0) {
-        const candidateParts = extractPartNumbers(text);
-        if (
-          candidateParts.length > 0 &&
-          !candidateParts.some((part) => expectedParts.has(part))
-        ) {
-          yearFilteredCount += 1;
-          continue;
-        }
+      if (partIdentityFails(text) || partIdentityFails(filenameText)) {
+        yearFilteredCount += 1;
+        continue;
       }
-      const years = extractYears(text).filter(
-        (year) => !ignoredTitleYears.has(year)
-      );
-      if (years.length > 0) {
-        const distinctYears = new Set(years);
-        const exactMatch = distinctYears.has(expectedYear);
-        const rangeCoversExpected = extractYearRanges(text).some(
-          ([start, end]) => expectedYear >= start && expectedYear <= end
-        );
-        const singleYearWithinTolerance =
-          expectedParts.size === 0 &&
-          distinctYears.size === 1 &&
-          years.some((year) => Math.abs(year - expectedYear) <= 1);
-        if (!exactMatch && !rangeCoversExpected && !singleYearWithinTolerance) {
-          yearFilteredCount += 1;
-          continue;
-        }
+      // Check the filename separately from the title line: multi-file
+      // collections can have a title line naming the requested movie while
+      // Comet's behaviorHints.filename points at another file in the same
+      // torrent (e.g. Harry Potter collection -> HP7 Part 1 for an HP1
+      // request). Playback resolves by filename, so a conflicting filename
+      // year/part must reject the candidate even when the title line matches.
+      if (yearIdentityFails(text) || yearIdentityFails(filenameText)) {
+        yearFilteredCount += 1;
+        continue;
       }
     }
     streams.push(candidate);

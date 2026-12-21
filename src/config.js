@@ -510,6 +510,24 @@ function loadConfig(env = process.env) {
       8000,
       { min: 0, max: 30000 }
     ),
+    streamReadinessCollectMs: parseInteger(
+      env,
+      'STREAM_READINESS_COLLECT_MS',
+      0,
+      { min: 0, max: 30000 }
+    ),
+    streamReadinessMetadataTimeoutMs: parseInteger(
+      env,
+      'STREAM_READINESS_METADATA_TIMEOUT_MS',
+      12000,
+      { min: 1000, max: 60000 }
+    ),
+    streamReadinessWarmTimeoutMs: parseInteger(
+      env,
+      'STREAM_READINESS_WARM_TIMEOUT_MS',
+      20000,
+      { min: 1000, max: 120000 }
+    ),
     streamReadinessReadyResults: parseInteger(
       env,
       'STREAM_READINESS_READY_RESULTS',

@@ -1274,6 +1274,62 @@ test('filterCandidatesByTitle keeps fully localized configured-language releases
   assert.equal(summary[2].titleFilteredCount, 0);
 });
 
+test('filterCometByYear rejects a conflicting behaviorHints filename in a multi-file collection', () => {
+  const hp1WrongFile = candidate({
+    infoHash: HASH('a'),
+    title:
+      '📄 Harry.Potter.à.l’école.des.sorciers.(2001).MULTI.4k.10Bits.UHDLight.x265.KiRA.mkv\n' +
+      '📹 hevc\n👤 41 💾 11.7 GB 🔎 Torrentio|Torrent9',
+    behaviorHints: {
+      filename:
+        'Harry.Potter.et.les.Reliques.de.la.Mort.Part.1.(2010).MULTI.4k.10Bits.UHDLight.x265.KiRA.mkv'
+    }
+  });
+  const matchingCollection = candidate({
+    infoHash: HASH('b'),
+    title:
+      'Harry Potter Complete Collection 2001-2011 MULTi 4k 10Bits UHDLight x265 KiRA\n' +
+      'Harry.Potter.à.l’école.des.sorciers.(2001).MULTI.4k.10Bits.UHDLight.x265.KiRA.mkv\n' +
+      '👤 48 💾 11.68 GB',
+    behaviorHints: {
+      filename:
+        'Harry.Potter.à.l’école.des.sorciers.(2001).MULTI.4k.10Bits.UHDLight.x265.KiRA.mkv'
+    }
+  });
+  const result = filterCometByYear(
+    [hp1WrongFile, matchingCollection],
+    2001,
+    [],
+    { expectedId: 'tt0241527', expectedTitles: ["Harry Potter and the Sorcerer's Stone"] }
+  );
+  assert.equal(result.yearFilteredCount, 1);
+  assert.equal(result.streams.length, 1);
+  assert.equal(result.streams[0].infoHash, HASH('b'));
+});
+
+test('filterCometByYear rejects a conflicting part marker in the selected filename', () => {
+  const wrongPartFile = candidate({
+    infoHash: HASH('c'),
+    title:
+      'Harry Potter and the Deathly Hallows Part 1 (2010) MULTI 1080p\n' +
+      'Harry.Potter.Deathly.Hallows.Part.2.2011.mkv',
+    behaviorHints: {
+      filename: 'Harry.Potter.Deathly.Hallows.Part.2.2011.mkv'
+    }
+  });
+  const result = filterCometByYear(
+    [wrongPartFile],
+    2010,
+    [],
+    {
+      expectedId: 'tt0926084',
+      expectedTitles: ['Harry Potter and the Deathly Hallows: Part 1']
+    }
+  );
+  assert.equal(result.yearFilteredCount, 1);
+  assert.equal(result.streams.length, 0);
+});
+
 test('dedupeStreamCandidates preserves trackers supplied by a later duplicate source', () => {
   const hash = 'a'.repeat(40);
   const primary = {

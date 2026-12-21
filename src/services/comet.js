@@ -5,6 +5,31 @@ const { validInfoHash } = require('../utils/validation');
 const { extractTrackerUrls } = require('../utils/trackers');
 
 const MAX_COMET_RESPONSE_BYTES = 4 * 1024 * 1024;
+const COMET_LANGUAGE_LINE_EMOJI_REGEX =
+  /[\u{1F1E6}-\u{1F1FF}\u{1F30E}\u{1F483}]/u;
+const COMET_LANGUAGE_LINE_TEXT_REGEX = /[\p{L}\p{N}]/u;
+
+/**
+ * Comet appends its parsed language list as a trailing emoji-only line such as
+ * "🌎/🇩🇪" or "🇩🇪". Comet's parser (RTN) mistakes ordinary Spanish/Portuguese/
+ * French words like "de" and "la" for German/Latino language codes and alias
+ * matching can also add codes without audio evidence, so trusting that line
+ * mislabels foreign releases as German. Moisa detects languages from the
+ * release filename/title itself; strip the emoji-only language line so it is
+ * not parsed as a lone plain language flag.
+ */
+function stripCometLanguageLine(description) {
+  const lines = String(description || '').split(/\r?\n/);
+  if (lines.length <= 1) return description;
+  const filtered = lines.filter((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return false;
+    if (!COMET_LANGUAGE_LINE_EMOJI_REGEX.test(trimmed)) return true;
+    return COMET_LANGUAGE_LINE_TEXT_REGEX.test(trimmed);
+  });
+  const result = filtered.join('\n').trim();
+  return result || description;
+}
 
 function normalizeCometName(value) {
   const trimmed = typeof value === 'string' ? value.trim() : '';
@@ -36,12 +61,15 @@ function normalizeCometStreams(streams) {
         : '';
     if (!validInfoHash(infoHash)) continue;
 
-    const description =
+    const rawDescription =
       typeof stream.description === 'string' && stream.description.trim()
         ? stream.description.trim()
         : typeof stream.title === 'string' && stream.title.trim()
           ? stream.title.trim()
           : '';
+    const description = rawDescription
+      ? stripCometLanguageLine(rawDescription)
+      : '';
     const name = normalizeCometName(stream.name);
     const hints =
       stream.behaviorHints && typeof stream.behaviorHints === 'object'
@@ -92,5 +120,6 @@ module.exports = {
   MAX_COMET_RESPONSE_BYTES,
   createCometService,
   normalizeCometName,
-  normalizeCometStreams
+  normalizeCometStreams,
+  stripCometLanguageLine
 };

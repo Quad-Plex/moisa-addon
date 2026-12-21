@@ -15,7 +15,10 @@ const DEFAULT_CACHE_MAX_ENTRIES = 500;
 const DEFAULT_QUEUE_LIMIT = 128;
 const MAX_FFPROBE_STDOUT_BYTES = 512 * 1024;
 const MAX_FFPROBE_STDERR_BYTES = 16 * 1024;
-const MAX_AUDIO_STREAMS = 16;
+// Many-audio-track remuxes (Russian/Ukrainian dub packs, multi-language
+// hybrids) can carry 20+ distinct codec/layout/language combinations; keep a
+// high cap so German/English tracks late in the list are still identified.
+const MAX_AUDIO_STREAMS = 64;
 
 const FFPROBE_ARGS = Object.freeze([
   '-v',
