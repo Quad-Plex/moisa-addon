@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { fetchJson } = require('../utils/http');
 const {
   buildMagnetLink,
@@ -117,6 +118,7 @@ function createTorrServerResolver({
   function persistTrackerState(timestamp = now()) {
     if (!trackerStatePath || trackerCacheTtlMs <= 0) return;
     let tempPath = null;
+    let fd = null;
     try {
       pruneTrackerCache(timestamp);
       const directory = path.dirname(trackerStatePath);
@@ -131,8 +133,18 @@ function createTorrServerResolver({
           expiresAt: entry.expiresAt
         }))
       });
-      tempPath = `${trackerStatePath}.tmp.${process.pid}`;
-      fs.writeFileSync(tempPath, payload, { mode: 0o600 });
+      tempPath = `${trackerStatePath}.tmp.${process.pid}.${crypto
+        .randomBytes(6)
+        .toString('hex')}`;
+      fd = fs.openSync(tempPath, 'wx', 0o600);
+      fs.writeFileSync(fd, payload);
+      try {
+        fs.fchmodSync(fd, 0o600);
+      } catch {
+        // best effort mode hardening
+      }
+      fs.closeSync(fd);
+      fd = null;
       fs.renameSync(tempPath, trackerStatePath);
       tempPath = null;
       lastTrackerPersistAt = timestamp;
@@ -140,6 +152,13 @@ function createTorrServerResolver({
       logger?.debug?.('Tracker state persist failed', {
         message: err?.message || String(err)
       });
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
       if (tempPath) {
         try {
           fs.unlinkSync(tempPath);
@@ -152,61 +171,98 @@ function createTorrServerResolver({
 
   function loadTrackerState() {
     if (trackerStateLoaded) return;
-    trackerStateLoaded = true;
-    if (!trackerStatePath || trackerCacheTtlMs <= 0) return;
+    if (!trackerStatePath || trackerCacheTtlMs <= 0) {
+      trackerStateLoaded = true;
+      return;
+    }
+    let raw;
     try {
-      const data = JSON.parse(fs.readFileSync(trackerStatePath, 'utf8'));
-      const list =
-        data && Array.isArray(data.entries)
-          ? data.entries
-          : Array.isArray(data)
-            ? data
-            : [];
-      const timestamp = now();
-      let changed = false;
-      for (const item of list) {
-        if (!item || typeof item !== 'object') {
-          changed = true;
-          continue;
-        }
-        const hash =
-          typeof item.hash === 'string'
-            ? item.hash.trim().toLowerCase()
-            : typeof item.key === 'string'
-              ? item.key.trim().toLowerCase()
-              : '';
-        const expiresAt = Number(item.expiresAt);
-        const trackers = normalizeTrackerList(item.trackers);
+      raw = fs.readFileSync(trackerStatePath, 'utf8');
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        trackerStateLoaded = true;
+        return;
+      }
+      logger?.debug?.('Tracker state load failed', {
+        message: err?.message || String(err)
+      });
+      return;
+    }
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch (err) {
+      logger?.debug?.('Tracker state load failed', {
+        message: err?.message || String(err)
+      });
+      trackerStateLoaded = true;
+      return;
+    }
+    trackerStateLoaded = true;
+    const list =
+      data && Array.isArray(data.entries)
+        ? data.entries
+        : Array.isArray(data)
+          ? data
+          : [];
+    const timestamp = now();
+    let changed = !data || typeof data !== 'object';
+    for (const item of list) {
+      if (!item || typeof item !== 'object') {
+        changed = true;
+        continue;
+      }
+      const hash =
+        typeof item.hash === 'string'
+          ? item.hash.trim().toLowerCase()
+          : typeof item.key === 'string'
+            ? item.key.trim().toLowerCase()
+            : '';
+      const expiresAt = Number(item.expiresAt);
+      const trackers = normalizeTrackerList(item.trackers);
+      if (
+        !/^[0-9a-f]{40}$/.test(hash) ||
+        trackers.length === 0 ||
+        !Number.isFinite(expiresAt) ||
+        expiresAt <= timestamp
+      ) {
+        changed = true;
+        continue;
+      }
+      const cappedExpiry = Math.min(expiresAt, timestamp + trackerCacheTtlMs);
+      const existing = trackerCache.get(hash);
+      if (existing) {
+        const merged = normalizeTrackerList([
+          ...existing.trackers,
+          ...trackers
+        ]);
+        const mergedExpiry = Math.max(existing.expiresAt, cappedExpiry);
         if (
-          !/^[0-9a-f]{40}$/.test(hash) ||
-          trackers.length === 0 ||
-          !Number.isFinite(expiresAt) ||
-          expiresAt <= timestamp
+          merged.length !== existing.trackers.length ||
+          merged.some((tracker, index) => tracker !== existing.trackers[index]) ||
+          mergedExpiry !== existing.expiresAt
         ) {
           changed = true;
-          continue;
         }
-        trackerCache.delete(hash);
+        trackerCache.set(hash, {
+          trackers: merged,
+          expiresAt: mergedExpiry
+        });
+      } else {
         trackerCache.set(hash, {
           trackers,
-          expiresAt: Math.min(expiresAt, timestamp + trackerCacheTtlMs)
-        });
-      }
-      while (trackerCache.size > trackerCacheMaxEntries) {
-        const oldest = trackerCache.keys().next().value;
-        if (oldest === undefined) break;
-        trackerCache.delete(oldest);
-        changed = true;
-      }
-      if (changed) persistTrackerState(timestamp);
-      lastTrackerPersistAt = timestamp;
-    } catch (err) {
-      if (err?.code !== 'ENOENT') {
-        logger?.debug?.('Tracker state load failed', {
-          message: err?.message || String(err)
+          expiresAt: cappedExpiry
         });
       }
     }
+    while (trackerCache.size > trackerCacheMaxEntries) {
+      const oldest = trackerCache.keys().next().value;
+      if (oldest === undefined) break;
+      trackerCache.delete(oldest);
+      changed = true;
+    }
+    if (changed) persistTrackerState(timestamp);
+    lastTrackerPersistAt = timestamp;
   }
 
   function applyRememberTrackers(infoHash, trackers, timestamp) {
@@ -214,6 +270,9 @@ function createTorrServerResolver({
     if (!/^[0-9a-f]{40}$/.test(hash)) return { length: 0, changed: false };
     const normalized = normalizeTrackerList(trackers);
     if (normalized.length === 0) return { length: 0, changed: false };
+    if (trackerCacheTtlMs <= 0) {
+      return { length: normalized.length, changed: false };
+    }
     if (
       trackerCache.size >= trackerCacheMaxEntries &&
       !trackerCache.has(hash)

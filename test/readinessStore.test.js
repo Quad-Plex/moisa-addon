@@ -139,3 +139,42 @@ test('readiness store omits null metrics and setMany persists a batch', () => {
   assert.equal(ready.startupMs, 12);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('readiness store canonicalizes malformed shapes, duplicate keys and unknown/null fields', () => {
+  const dir = tempDir();
+  const filePath = path.join(dir, 'readiness.json');
+  let time = 2000;
+  fs.writeFileSync(filePath, JSON.stringify({ entries: 'bad' }));
+  const malformed = createReadinessStore({ filePath, now: () => time });
+  assert.equal(malformed.get('missing'), null);
+  assert.deepEqual(JSON.parse(fs.readFileSync(filePath, 'utf8')).entries, []);
+  assert.deepEqual(fs.readdirSync(dir), ['readiness.json']);
+
+  fs.writeFileSync(
+    filePath,
+    JSON.stringify({
+      version: 1,
+      entries: [
+        {
+          key: 'dup',
+          status: 'ready',
+          checkedAt: 1000,
+          startupMs: null,
+          extra: 'drop-me'
+        },
+        { key: 'dup', status: 'slow', checkedAt: 1500, startupMs: 42 }
+      ]
+    })
+  );
+  const canonical = createReadinessStore({
+    filePath,
+    ttlMs: 5000,
+    now: () => time
+  });
+  assert.equal(canonical.get('dup').status, 'slow');
+  const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  assert.deepEqual(raw.entries, [
+    { key: 'dup', status: 'slow', checkedAt: 1500, startupMs: 42 }
+  ]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

@@ -970,3 +970,88 @@ test('rememberTrackersMany applies a batch with a single persisted state update'
   assert.equal(saved.entries.length, 2);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('tracker state load prunes malformed/expired entries, merges duplicates and caps size', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'moisa-trackers-load-'));
+  const statePath = path.join(dir, 'trackers.json');
+  const hashA = '1'.repeat(40);
+  const hashB = '2'.repeat(40);
+  const hashC = '3'.repeat(40);
+  const hashD = '4'.repeat(40);
+  fs.writeFileSync(
+    statePath,
+    JSON.stringify({
+      version: 1,
+      entries: [
+        {
+          hash: hashA,
+          trackers: ['udp://tracker.a.example:80/announce'],
+          expiresAt: 100000
+        },
+        {
+          hash: hashA,
+          trackers: ['https://tracker.b.example/announce'],
+          expiresAt: 200000
+        },
+        {
+          hash: hashB,
+          trackers: ['udp://tracker.expired.example:80/announce'],
+          expiresAt: 1000
+        },
+        { hash: 'bad-hash', trackers: ['udp://x.example:80/a'], expiresAt: 100000 },
+        { hash: hashC, trackers: '', expiresAt: 100000 }
+      ]
+    })
+  );
+  const resolver = makeResolver(
+    async () => jsonResponse({ status: 'ok' }),
+    {
+      trackerStatePath: statePath,
+      trackerCacheTtlMs: 500000,
+      trackerCacheMaxEntries: 2,
+      now: () => 5000
+    }
+  );
+  resolver.rememberTrackers(hashD, ['udp://tracker.d.example:80/announce']);
+  const raw = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.equal(raw.entries.length, 2);
+  const a = raw.entries.find((entry) => entry.hash === hashA);
+  assert.deepEqual(a.trackers, [
+    'udp://tracker.a.example:80/announce',
+    'https://tracker.b.example/announce'
+  ]);
+  assert.ok(raw.entries.some((entry) => entry.hash === hashD));
+  assert.equal(fs.readdirSync(dir).some((name) => name.includes('.tmp.')), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('tracker cache with zero TTL is not persisted or inserted', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'moisa-trackers-zero-'));
+  const statePath = path.join(dir, 'trackers.json');
+  const calls = [];
+  let getCount = 0;
+  const resolver = makeResolver(
+    async (_url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push(body);
+      if (body.action === 'get') {
+        getCount += 1;
+        return getCount === 1
+          ? jsonResponse({ error: 'missing' }, { status: 404 })
+          : jsonResponse({ file_stats: FILES });
+      }
+      return jsonResponse({ status: 'ok' });
+    },
+    { trackerStatePath: statePath, trackerCacheTtlMs: 0 }
+  );
+  const hash = '5'.repeat(40);
+  assert.equal(
+    resolver.rememberTrackers(hash, ['udp://tracker.x.example:80/a']),
+    1
+  );
+  assert.equal(fs.existsSync(statePath), false);
+  await resolver.resolveFileIdWithStatus(hash, 'test.mkv');
+  const add = calls.find((call) => call.action === 'add');
+  assert.equal(add.link, hash);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

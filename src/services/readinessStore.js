@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 const DEFAULT_TTL_MS = 5 * 60_000;
 const DEFAULT_MAX_ENTRIES = 300;
@@ -67,6 +68,7 @@ function createReadinessStore({
   function persist() {
     if (!filePath) return;
     let tempPath = null;
+    let fd = null;
     try {
       const directory = path.dirname(filePath);
       if (directory && directory !== '.') {
@@ -79,14 +81,31 @@ function createReadinessStore({
           ...entry
         }))
       });
-      tempPath = `${filePath}.tmp.${process.pid}`;
-      fsImpl.writeFileSync(tempPath, payload, { mode: 0o600 });
+      tempPath = `${filePath}.tmp.${process.pid}.${crypto
+        .randomBytes(6)
+        .toString('hex')}`;
+      fd = fsImpl.openSync(tempPath, 'wx', 0o600);
+      fsImpl.writeFileSync(fd, payload);
+      try {
+        fsImpl.fchmodSync(fd, 0o600);
+      } catch {
+        // best effort mode hardening
+      }
+      fsImpl.closeSync(fd);
+      fd = null;
       fsImpl.renameSync(tempPath, filePath);
       tempPath = null;
     } catch (err) {
       logger?.debug?.('Readiness state persist failed', {
         message: err?.message || String(err)
       });
+      if (fd !== null) {
+        try {
+          fsImpl.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
       if (tempPath) {
         try {
           fsImpl.unlinkSync(tempPath);
@@ -111,47 +130,76 @@ function createReadinessStore({
 
   function load() {
     if (loaded) return;
-    loaded = true;
-    if (!filePath) return;
+    if (!filePath) {
+      loaded = true;
+      return;
+    }
+    let raw;
     try {
-      const raw = fsImpl.readFileSync(filePath, 'utf8');
-      const data = JSON.parse(raw);
-      const list = Array.isArray(data)
-        ? data
-        : Array.isArray(data?.entries)
-          ? data.entries
-          : [];
-      const timestamp = now();
-      let changed = false;
-      for (const item of list) {
-        if (!item || typeof item !== 'object') {
-          changed = true;
-          continue;
-        }
-        const key = typeof item.key === 'string' ? item.key : '';
-        const entry = key
-          ? normalizeEntry(item, timestamp, effectiveTtlMs)
-          : null;
-        if (!key || !entry) {
-          changed = true;
-          continue;
-        }
-        entries.set(key, entry);
+      raw = fsImpl.readFileSync(filePath, 'utf8');
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        loaded = true;
+        return;
       }
-      while (entries.size > effectiveMaxEntries) {
-        const oldestKey = entries.keys().next().value;
-        if (oldestKey === undefined) break;
-        entries.delete(oldestKey);
+      logger?.debug?.('Readiness state load failed', {
+        message: err?.message || String(err)
+      });
+      return;
+    }
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch (err) {
+      logger?.debug?.('Readiness state load failed', {
+        message: err?.message || String(err)
+      });
+      loaded = true;
+      return;
+    }
+    loaded = true;
+    let changed = false;
+    let list;
+    if (Array.isArray(data)) {
+      list = data;
+    } else if (
+      data &&
+      typeof data === 'object' &&
+      Array.isArray(data.entries)
+    ) {
+      list = data.entries;
+    } else {
+      list = [];
+      changed = true;
+    }
+    const timestamp = now();
+    for (const item of list) {
+      if (!item || typeof item !== 'object') {
+        changed = true;
+        continue;
+      }
+      const key = typeof item.key === 'string' ? item.key : '';
+      const entry = key
+        ? normalizeEntry(item, timestamp, effectiveTtlMs)
+        : null;
+      if (!key || !entry) {
+        changed = true;
+        continue;
+      }
+      if (entries.has(key)) changed = true;
+      const allowedKeys = new Set(['key', ...Object.keys(entry)]);
+      if (Object.keys(item).some((field) => !allowedKeys.has(field))) {
         changed = true;
       }
-      if (changed) persist();
-    } catch (err) {
-      if (err?.code !== 'ENOENT') {
-        logger?.debug?.('Readiness state load failed', {
-          message: err?.message || String(err)
-        });
-      }
+      entries.set(key, entry);
     }
+    while (entries.size > effectiveMaxEntries) {
+      const oldestKey = entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      entries.delete(oldestKey);
+      changed = true;
+    }
+    if (changed) persist();
   }
 
   function get(key, timestamp = now()) {
