@@ -74,6 +74,31 @@ test('readiness store tolerates a missing or corrupt state file', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('readiness store rewrites the state file when load prunes expired entries', () => {
+  const dir = tempDir();
+  const filePath = path.join(dir, 'readiness.json');
+  fs.writeFileSync(
+    filePath,
+    JSON.stringify({
+      version: 1,
+      entries: [
+        { key: 'expired', status: 'ready', checkedAt: 1000 },
+        { key: 'fresh', status: 'ready', checkedAt: 9000 }
+      ]
+    })
+  );
+  const store = createReadinessStore({
+    filePath,
+    ttlMs: 5000,
+    now: () => 10000,
+    logger: silentLogger()
+  });
+  assert.ok(store.get('fresh'));
+  const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  assert.deepEqual(raw.entries.map((entry) => entry.key), ['fresh']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('readiness store omits null metrics and setMany persists a batch', () => {
   const dir = tempDir();
   const filePath = path.join(dir, 'readiness.json');

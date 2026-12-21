@@ -41,6 +41,7 @@ services:
       - TORRSERVER_INTERNAL_URL=${TORRSERVER_INTERNAL_URL:-http://torrserver:8090}
       - TORRSERVER_POLL_INTERVAL_MS=${TORRSERVER_POLL_INTERVAL_MS:-100}
       - TORRSERVER_PLAY_METADATA_WAIT_MS=${TORRSERVER_PLAY_METADATA_WAIT_MS:-22000}
+      - TORRSERVER_TRACKER_STATE_PATH=${TORRSERVER_TRACKER_STATE_PATH-}
       # Codec probing is off by default here because the stock TorrServer image
       # lacks the loopback ?probe patch and this image has no ffprobe.
       - FFPROBE_PATH=${FFPROBE_PATH:-/usr/bin/ffprobe}

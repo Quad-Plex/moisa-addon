@@ -951,13 +951,10 @@ function createAddon({
   }
 
   function registerCandidateTrackers(candidates) {
-    if (
-      !torrServer ||
-      typeof torrServer.rememberTrackers !== 'function' ||
-      !Array.isArray(candidates)
-    ) {
-      return;
-    }
+    if (!torrServer || !Array.isArray(candidates)) return;
+    const hasBatch = typeof torrServer.rememberTrackersMany === 'function';
+    if (!hasBatch && typeof torrServer.rememberTrackers !== 'function') return;
+    const byHash = new Map();
     for (const candidate of candidates) {
       if (!candidate || typeof candidate !== 'object') continue;
       const infoHash =
@@ -969,8 +966,20 @@ function createAddon({
         ...(Array.isArray(candidate.trackers) ? candidate.trackers : []),
         ...extractTrackerUrls(candidate.sources)
       ];
-      if (trackers.length > 0) {
-        torrServer.rememberTrackers(infoHash, trackers);
+      if (trackers.length === 0) continue;
+      const existing = byHash.get(infoHash) || [];
+      byHash.set(infoHash, existing.concat(trackers));
+    }
+    if (byHash.size === 0) return;
+    const entries = [...byHash.entries()].map(([infoHash, trackers]) => ({
+      infoHash,
+      trackers: [...new Set(trackers)]
+    }));
+    if (hasBatch) {
+      torrServer.rememberTrackersMany(entries);
+    } else {
+      for (const entry of entries) {
+        torrServer.rememberTrackers(entry.infoHash, entry.trackers);
       }
     }
   }

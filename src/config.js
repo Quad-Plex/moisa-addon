@@ -380,6 +380,10 @@ function loadConfig(env = process.env) {
       22000,
       { min: 0, max: 120000 }
     ),
+    torrServerTrackerStatePath: parseOptionalPath(
+      env,
+      'TORRSERVER_TRACKER_STATE_PATH'
+    ),
     ffprobePath: parseFfprobePath(env),
     codecProbeEnabled: parseBoolean(env, 'CODEC_PROBE_ENABLED', false),
     codecProbeWaitMs: parseInteger(env, 'CODEC_PROBE_WAIT_MS', 3000, {

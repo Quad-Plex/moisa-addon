@@ -41,7 +41,7 @@ test('stream warmup reads an exact 206 range to completion without cancelling th
   assert.ok(request.url.startsWith('http://127.0.0.1:8090/stream/Movie%20Name.mkv?'));
   assert.ok(request.url.includes(`link=${HASH}`));
   assert.ok(request.url.includes('index=2'));
-  assert.ok(request.url.endsWith('&play'));
+  assert.ok(request.url.endsWith('&play&warmup'));
   assert.equal(request.init.method, 'GET');
   assert.equal(request.init.headers.Range, 'bytes=0-2047');
   assert.equal(request.init.headers['Accept-Encoding'], 'identity');

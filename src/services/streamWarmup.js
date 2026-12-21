@@ -106,7 +106,7 @@ function createStreamWarmup({
     );
     const url =
       `${base}/stream/${safeName}` +
-      `?link=${encodeURIComponent(infoHash)}&index=${index}&play`;
+      `?link=${encodeURIComponent(infoHash)}&index=${index}&play&warmup`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
     const abortFromExternal = () => controller.abort();

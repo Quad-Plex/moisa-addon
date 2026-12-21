@@ -2,6 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const {
   createTorrServerResolver,
   selectFileId
@@ -71,6 +74,9 @@ function makeResolver(fetchImpl, overrides = {}) {
     requestTimeoutMs: overrides.requestTimeoutMs ?? 500,
     pollIntervalMs: overrides.pollIntervalMs ?? 10,
     resolveTimeoutMs: overrides.resolveTimeoutMs ?? 50,
+    trackerStatePath: overrides.trackerStatePath,
+    trackerCacheTtlMs: overrides.trackerCacheTtlMs,
+    trackerCacheMaxEntries: overrides.trackerCacheMaxEntries,
     fileCacheTtlMs:
       overrides.fileCacheTtlMs === undefined
         ? 60_000
@@ -890,4 +896,77 @@ test('aborting a short waiter keeps an extended waiter on the same shared job', 
   assert.equal(longResult.id, 2);
   assert.equal(adds, 1);
   assert.ok(calls >= 5);
+});
+
+
+test('tracker state persists and reloads into magnet adds after resolver restart', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'moisa-trackers-'));
+  const statePath = path.join(dir, 'trackers.json');
+  const hash = 'c'.repeat(40);
+  const now = () => 1000;
+  const first = makeResolver(async () => jsonResponse({ status: 'ok' }), {
+    trackerStatePath: statePath,
+    now
+  });
+  assert.equal(
+    first.rememberTrackers(hash, [
+      'udp://tracker.opentrackr.org:1337/announce'
+    ]),
+    1
+  );
+  assert.equal(fs.statSync(statePath).mode & 0o777, 0o600);
+  const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.equal(saved.version, 1);
+  assert.equal(saved.entries.length, 1);
+  assert.equal(saved.entries[0].hash, hash);
+
+  const calls = [];
+  let getCount = 0;
+  const second = makeResolver(
+    async (_url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push(body);
+      if (body.action === 'get') {
+        getCount += 1;
+        return getCount === 1
+          ? jsonResponse({ error: 'missing' }, { status: 404 })
+          : jsonResponse({ file_stats: FILES });
+      }
+      return jsonResponse({ status: 'ok' });
+    },
+    { trackerStatePath: statePath, now: () => 2000 }
+  );
+  const result = await second.resolveFileIdWithStatus(
+    hash,
+    'Harry.Potter.und.der.Halbblutprinz.2009.2160p.HDR.mkv'
+  );
+  assert.equal(result.id, 2);
+  const add = calls.find((call) => call.action === 'add');
+  assert.ok(add.link.startsWith(`magnet:?xt=urn:btih:${hash}&tr=`));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('rememberTrackersMany applies a batch with a single persisted state update', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'moisa-trackers-batch-'));
+  const statePath = path.join(dir, 'trackers.json');
+  const resolver = makeResolver(async () => jsonResponse({ status: 'ok' }), {
+    trackerStatePath: statePath,
+    now: () => 1000
+  });
+  assert.equal(
+    resolver.rememberTrackersMany([
+      {
+        infoHash: 'd'.repeat(40),
+        trackers: ['udp://tracker.opentrackr.org:1337/announce']
+      },
+      {
+        infoHash: 'e'.repeat(40),
+        trackers: ['https://bt.example/ann']
+      }
+    ]),
+    2
+  );
+  const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.equal(saved.entries.length, 2);
+  fs.rmSync(dir, { recursive: true, force: true });
 });

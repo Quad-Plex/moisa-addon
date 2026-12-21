@@ -122,19 +122,29 @@ function createReadinessStore({
           ? data.entries
           : [];
       const timestamp = now();
+      let changed = false;
       for (const item of list) {
-        if (!item || typeof item !== 'object') continue;
+        if (!item || typeof item !== 'object') {
+          changed = true;
+          continue;
+        }
         const key = typeof item.key === 'string' ? item.key : '';
-        if (!key) continue;
-        const entry = normalizeEntry(item, timestamp, effectiveTtlMs);
-        if (!entry) continue;
+        const entry = key
+          ? normalizeEntry(item, timestamp, effectiveTtlMs)
+          : null;
+        if (!key || !entry) {
+          changed = true;
+          continue;
+        }
         entries.set(key, entry);
       }
       while (entries.size > effectiveMaxEntries) {
         const oldestKey = entries.keys().next().value;
         if (oldestKey === undefined) break;
         entries.delete(oldestKey);
+        changed = true;
       }
+      if (changed) persist();
     } catch (err) {
       if (err?.code !== 'ENOENT') {
         logger?.debug?.('Readiness state load failed', {

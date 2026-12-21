@@ -32,6 +32,7 @@ test('loadConfig returns validated defaults', () => {
     torrServerPollIntervalMs: 100,
     torrServerResolveTimeoutMs: 8000,
     torrServerPlayMetadataWaitMs: 22000,
+    torrServerTrackerStatePath: undefined,
     ffprobePath: '/usr/bin/ffprobe',
     codecProbeEnabled: false,
     codecProbeWaitMs: 3000,
@@ -101,6 +102,7 @@ test('loadConfig parses and normalizes environment overrides', () => {
     TORRSERVER_INTERNAL_URL: 'http://127.0.0.1:8090/',
     TORRSERVER_POLL_INTERVAL_MS: '250',
     TORRSERVER_PLAY_METADATA_WAIT_MS: '15000',
+    TORRSERVER_TRACKER_STATE_PATH: '/var/lib/torrent-vpn/moisa-trackers.json',
     FFPROBE_PATH: '/opt/custom/ffprobe',
     CODEC_PROBE_ENABLED: 'true',
     CODEC_PROBE_WAIT_MS: '2500',
@@ -190,6 +192,10 @@ test('loadConfig parses and normalizes environment overrides', () => {
   assert.deepEqual(config.streamSortKeys, ['seeders', 'quality']);
   assert.equal(config.torrServerPollIntervalMs, 250);
   assert.equal(config.torrServerPlayMetadataWaitMs, 15000);
+  assert.equal(
+    config.torrServerTrackerStatePath,
+    '/var/lib/torrent-vpn/moisa-trackers.json'
+  );
   assert.equal(config.streamPrefetchCount, 3);
   assert.equal(config.streamPrefetchBytes, 262144);
   assert.equal(config.streamPrefetchWarmupTimeoutMs, 30000);
@@ -332,6 +338,7 @@ test('loadConfig rejects invalid values with ConfigError', () => {
     [{ STREAM_PREFETCH_BYTES: 'abc' }, /STREAM_PREFETCH_BYTES must be an integer/],
     [{ STREAM_READINESS_CODEC_PROBE_WAIT_MS: '15001' }, /STREAM_READINESS_CODEC_PROBE_WAIT_MS must be between/],
     [{ STREAM_READINESS_STATE_PATH: '/tmp/bad\u0000path' }, /STREAM_READINESS_STATE_PATH must not contain control characters/],
+    [{ TORRSERVER_TRACKER_STATE_PATH: '/tmp/bad\u0000path' }, /TORRSERVER_TRACKER_STATE_PATH must not contain control characters/],
     [{ MAX_STREAMS: '101' }, /MAX_STREAMS must be between/],
     [{ STREAM_MAX_RESULTS: '0' }, /STREAM_MAX_RESULTS must be between/],
     [{ STREAM_LANGUAGES: '' }, /at least one language/],

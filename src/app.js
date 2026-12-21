@@ -88,6 +88,7 @@ function createApp({
     requestTimeoutMs: config.torrServerRequestTimeoutMs,
     pollIntervalMs: config.torrServerPollIntervalMs,
     resolveTimeoutMs: config.torrServerResolveTimeoutMs,
+    trackerStatePath: config.torrServerTrackerStatePath,
     fetchImpl: requestFetch,
     logger,
     now,

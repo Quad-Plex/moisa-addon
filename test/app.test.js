@@ -325,12 +325,17 @@ test('createApp wires persistent readiness state path into the readiness store',
     env: {
       LOG_LEVEL: 'silent',
       STREAM_READINESS_STATE_PATH: statePath,
-      STREAM_READINESS_CODEC_PROBE_WAIT_MS: '2500'
+      STREAM_READINESS_CODEC_PROBE_WAIT_MS: '2500',
+      TORRSERVER_TRACKER_STATE_PATH: '/var/lib/torrent-vpn/moisa-trackers.json'
     },
     fetchImpl: async () => jsonResponse({ streams: [] })
   });
   assert.equal(app.config.streamReadinessStatePath, statePath);
   assert.equal(app.config.streamReadinessCodecProbeWaitMs, 2500);
+  assert.equal(
+    app.config.torrServerTrackerStatePath,
+    '/var/lib/torrent-vpn/moisa-trackers.json'
+  );
   assert.equal(app.readinessStore.filePath, statePath);
   assert.equal(typeof app.readinessStore.get, 'function');
 });

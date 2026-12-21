@@ -111,7 +111,9 @@ This is the `Quad-Plex/moisa-addon` fork of
   its first 8 MiB cached for an immediate `/play` click. A brief foreground
   codec probe (`STREAM_READINESS_CODEC_PROBE_WAIT_MS`, default 3 s; Pi 5 s)
   runs only on the gate-selected winner(s), so rows show actual labels such as
-  `Video: HEVC 10-bit 3840x1600 · Audio codec: DTS 5.1, DTS 7.1`. Readiness
+  `Video: HEVC 10-bit 3840x1600 · Audio codec: DTS 5.1, DTS 7.1`. Gate warmup
+  requests carry `&warmup`; the patched Pi TorrServer caps their read-ahead to
+  `TS_WARMUP_READAHEAD_MB=8` while keeping verified-piece semantics. Readiness
   health persists across restarts via `STREAM_READINESS_STATE_PATH` (atomic
   JSON temp+rename, TTL-pruned, max 300 entries). Candidate tracker lists from
   Torrentio/Comet `sources` are passed to TorrServer as magnet `&tr=` entries
@@ -265,6 +267,7 @@ files automatically; use your shell, systemd unit, container runtime, or
 | `TORRSERVER_INTERNAL_URL` | `http://127.0.0.1:8090` | TorrServer API URL called by Moisa to resolve file IDs (must be reachable from Moisa) |
 | `TORRSERVER_POLL_INTERVAL_MS` | `100` | Poll interval while waiting for TorrServer metadata after adding a torrent (`25-5000`) |
 | `TORRSERVER_PLAY_METADATA_WAIT_MS` | `22000` | When `/play` finds metadata still pending and peers connected, wait up to this long longer (on top of the initial lookup timeout, default 8 s) before returning a retryable `503` instead of guessing a file index (`0-120000`); `0` returns `503` after the initial lookup timeout |
+| `TORRSERVER_TRACKER_STATE_PATH` | unset | Optional JSON path to persist source tracker lists (1 h TTL, max 1000 hashes, atomic temp+rename mode 600, batched per candidate fetch, load-pruned) so magnet `&tr=` adds survive Moisa restarts; unset keeps them in memory. The Pi unit uses `/var/lib/torrent-vpn/moisa-trackers.json` |
 | `FFPROBE_PATH` | `/usr/bin/ffprobe` | ffprobe executable used when codec probing is enabled |
 | `CODEC_PROBE_ENABLED` | `false` | Probe actual video/audio codecs for every listed stream and append them to the `Audio:` line (the deployed Pi unit sets `true`) |
 | `CODEC_PROBE_WAIT_MS` | `3000` | Legacy top-stream foreground probe wait (`0-30000`), used only when `STREAM_RESULT_WAIT_MS=0`; unfinished probes keep running in the background and fill the cache for the next listing |
@@ -572,6 +575,7 @@ explicitly empty value stays empty), `TORRENTIO_TIMEOUT_MS`,
 `TORRENTIO_CACHE_MAX_BYTES`, `TORRSERVER_URL`,
 `TORRSERVER_INTERNAL_URL` (defaults to `http://torrserver:8090`),
 `TORRSERVER_POLL_INTERVAL_MS`, `TORRSERVER_PLAY_METADATA_WAIT_MS`,
+`TORRSERVER_TRACKER_STATE_PATH`,
 `SELF_BASE_URL`, `STREAM_LANGUAGES`,
 `STREAM_INFER_ORIGINAL_LANGUAGE`, `STREAM_ALLOW_UNKNOWN_LANGUAGES`,
 `STREAM_LANGUAGE_FALLBACK_ONLY`,
